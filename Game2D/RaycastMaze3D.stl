@@ -1,0 +1,191 @@
+// 3D лабіринт на STL + Game2D (рейкастинг)
+// Рух: W (105) / S (101)
+// Поворот: A (83) / D (86)
+
+import Game2D dll
+
+function isWall(x y) {
+	if (x < 0.4 || y < 0.4 || x > 13.6 || y > 13.6) {
+		return 1
+	}
+
+	if (x > 2.0 && x < 2.4 && y > 0.4 && y < 11.6) { return 1 }
+	if (y > 11.2 && y < 11.6 && x > 2.0 && x < 9.6) { return 1 }
+	if (x > 9.2 && x < 9.6 && y > 3.2 && y < 11.6) { return 1 }
+	if (y > 3.2 && y < 3.6 && x > 4.0 && x < 9.6) { return 1 }
+	if (x > 4.0 && x < 4.4 && y > 3.2 && y < 9.6) { return 1 }
+	if (y > 8.8 && y < 9.2 && x > 4.0 && x < 12.0) { return 1 }
+	if (x > 11.6 && x < 12.0 && y > 6.0 && y < 13.6) { return 1 }
+	if (y > 6.0 && y < 6.4 && x > 6.0 && x < 11.6) { return 1 }
+	if (x > 6.0 && x < 6.4 && y > 6.0 && y < 13.6) { return 1 }
+	if (y > 12.0 && y < 12.4 && x > 6.0 && x < 10.8) { return 1 }
+	if (x > 10.4 && x < 10.8 && y > 10.0 && y < 12.4) { return 1 }
+
+	return 0
+}
+
+Create("STL Raycast Maze" 800 600)
+
+playerX = 1.2
+playerY = 1.2
+playerAngle = 0
+
+moveSpeed = 2.4
+turnSpeed = 2.1
+playerRadius = 0.16
+
+fov = 1.05
+rayCount = 160
+maxDist = 20
+deltaSmooth = 0.016
+
+won = 0
+
+while (!ShouldClose()) {
+	PollEvents()
+	rawDelta = GetDeltaTime()
+	if (rawDelta > 0.04) {
+		rawDelta = 0.04
+	}
+	deltaSmooth = deltaSmooth * 0.88 + rawDelta * 0.12
+	deltaTime = deltaSmooth
+
+	if (!won) {
+		if (KeyDown(83)) {
+			playerAngle = playerAngle - turnSpeed * deltaTime
+		}
+		if (KeyDown(86)) {
+			playerAngle = playerAngle + turnSpeed * deltaTime
+		}
+
+		moveDir = 0
+		if (KeyDown(105)) {
+			moveDir = moveDir + 1
+		}
+		if (KeyDown(101)) {
+			moveDir = moveDir - 1
+		}
+
+		step = moveDir * moveSpeed * deltaTime
+		forwardX = cos(playerAngle)
+		forwardY = sin(playerAngle)
+		tryX = playerX + forwardX * step
+		tryY = playerY + forwardY * step
+
+		if (!isWall(tryX playerY) &&
+			!isWall(tryX + playerRadius playerY) &&
+			!isWall(tryX - playerRadius playerY)) {
+			playerX = tryX
+		}
+
+		if (!isWall(playerX tryY) &&
+			!isWall(playerX tryY + playerRadius) &&
+			!isWall(playerX tryY - playerRadius)) {
+			playerY = tryY
+		}
+
+		if (playerX > 12.1 && playerX < 13.2 && playerY > 12.1 && playerY < 13.2) {
+			won = 1
+		}
+	}
+
+	BeginFrame(0.03 0.03 0.05)
+
+	DrawRectangle(0 0 800 300 0.08 0.12 0.18)
+	DrawRectangle(0 300 800 300 0.12 0.10 0.08)
+
+	rayStride = 1
+	coarseStep = 0.08
+	fineStep = 0.02
+	refineDist = 10
+	if (deltaTime > 0.022) {
+		rayStride = 2
+		coarseStep = 0.11
+		fineStep = 0.03
+		refineDist = 8
+	}
+	if (deltaTime > 0.028) {
+		rayStride = 2
+		coarseStep = 0.13
+		fineStep = 0.035
+		refineDist = 7
+	}
+
+	ray = 0
+	while (ray < rayCount) {
+		ratio = ray / rayCount
+		rayOffset = (ratio - 0.5) * fov
+		rayAngle = playerAngle + rayOffset
+
+		rayDirX = cos(rayAngle)
+		rayDirY = sin(rayAngle)
+
+		dist = 0.05
+		hit = 0
+		while (dist < maxDist && !hit) {
+			testX = playerX + rayDirX * dist
+			testY = playerY + rayDirY * dist
+			if (isWall(testX testY)) {
+				hit = 1
+			} else {
+				dist = dist + coarseStep
+			}
+		}
+
+		if (hit && dist < refineDist) {
+			dist = dist - coarseStep
+			if (dist < 0.05) {
+				dist = 0.05
+			}
+			hit = 0
+			while (dist < maxDist && !hit) {
+				testX = playerX + rayDirX * dist
+				testY = playerY + rayDirY * dist
+				if (isWall(testX testY)) {
+					hit = 1
+				} else {
+					dist = dist + fineStep
+				}
+			}
+		}
+
+		if (!hit) {
+			dist = maxDist
+		}
+
+		corrected = dist * cos(rayOffset)
+		if (corrected < 0.001) {
+			corrected = 0.001
+		}
+
+		lineH = 520 / corrected
+		if (lineH > 600) {
+			lineH = 600
+		}
+		top = 300 - lineH / 2
+
+		shade = 1 - corrected / maxDist
+		if (shade < 0.15) {
+			shade = 0.15
+		}
+
+		wallR = 0.20 * shade
+		wallG = 0.82 * shade
+		wallB = 0.95 * shade
+
+		colX = ray * (800 / rayCount)
+		colW = (800 / rayCount) * rayStride + 1
+
+		DrawRectangle(colX top colW lineH wallR wallG wallB)
+
+		ray = ray + rayStride
+	}
+
+	if (won) {
+		DrawRectangle(0 0 800 600 0.12 0.35 0.12)
+	}
+
+	EndFrame()
+}
+
+Close()

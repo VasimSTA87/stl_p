@@ -1,0 +1,4 @@
+s = "ABC"
+a = stringToArray(s)
+writeln len(a)
+writeln a[1]

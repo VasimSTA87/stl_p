@@ -1,0 +1,19 @@
+[
+  {
+    "Name": "Новый профиль",
+    "Projects": [
+      {
+        "Path": "Game2D\\STL Graphics.csproj",
+        "Action": "Start"
+      },
+      {
+        "Path": "STD\\STD.csproj",
+        "Action": "Start"
+      },
+      {
+        "Path": "STL\\STL.csproj",
+        "Action": "Start"
+      }
+    ]
+  }
+]

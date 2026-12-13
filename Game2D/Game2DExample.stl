@@ -1,0 +1,113 @@
+// Простой платформер на STL + Game2D.
+// Управление: A (83) / D (86) / Space (51).
+
+import Game2D dll
+
+Create("STL Platformer" 800 600)
+
+playerX = 70
+playerY = 500
+playerW = 28
+playerH = 36
+
+velocityX = 0
+velocityY = 0
+
+moveSpeed = 230
+jumpSpeed = -440
+gravity = 980
+
+onGround = 0
+won = 0
+
+while (!ShouldClose()) {
+	PollEvents()
+	deltaTime = GetDeltaTime()
+	if (deltaTime > 0.033) {
+		deltaTime = 0.033
+	}
+
+	left = KeyDown(83)
+	right = KeyDown(86)
+	jump = KeyDown(51)
+
+	velocityX = 0
+	if (left) {
+		velocityX = -moveSpeed
+	}
+	if (right) {
+		velocityX = moveSpeed
+	}
+
+	if (jump && onGround) {
+		velocityY = jumpSpeed
+		onGround = 0
+	}
+
+	velocityY = velocityY + gravity * deltaTime
+	playerX = playerX + velocityX * deltaTime
+	playerY = playerY + velocityY * deltaTime
+
+	if (playerX < 0) {
+		playerX = 0
+	}
+	if (playerX + playerW > 800) {
+		playerX = 800 - playerW
+	}
+
+	onGround = 0
+
+	if (playerX + playerW > 0 && playerX < 800 && playerY + playerH >= 560 && playerY + playerH <= 590 && velocityY >= 0) {
+		playerY = 560 - playerH
+		velocityY = 0
+		onGround = 1
+	}
+
+	if (playerX + playerW > 160 && playerX < 360 && playerY + playerH >= 460 && playerY + playerH <= 490 && velocityY >= 0) {
+		playerY = 460 - playerH
+		velocityY = 0
+		onGround = 1
+	}
+
+	if (playerX + playerW > 430 && playerX < 600 && playerY + playerH >= 370 && playerY + playerH <= 400 && velocityY >= 0) {
+		playerY = 370 - playerH
+		velocityY = 0
+		onGround = 1
+	}
+
+	if (playerX + playerW > 650 && playerX < 780 && playerY + playerH >= 280 && playerY + playerH <= 310 && velocityY >= 0) {
+		playerY = 280 - playerH
+		velocityY = 0
+		onGround = 1
+	}
+
+	if (playerY > 620) {
+		playerX = 70
+		playerY = 500
+		velocityY = 0
+	}
+
+	if (playerX + playerW > 730 && playerX < 770 && playerY + playerH > 210 && playerY < 250) {
+		won = 1
+	}
+
+	BeginFrame(0.08 0.1 0.16)
+
+	DrawRectangle(0 560 800 40 0.18 0.62 0.28)
+	DrawRectangle(160 460 200 20 0.24 0.68 0.33)
+	DrawRectangle(430 370 170 20 0.24 0.68 0.33)
+	DrawRectangle(650 280 130 20 0.24 0.68 0.33)
+
+	DrawRectangle(730 210 40 40 0.95 0.85 0.2)
+	DrawLine(730 210 730 250 0.8 0.2 0.2 2)
+
+	if (won) {
+		DrawRectangle(playerX playerY playerW playerH 0.95 0.8 0.25)
+	} else {
+		DrawRectangle(playerX playerY playerW playerH 0.85 0.25 0.2)
+	}
+
+	EndFrame()
+}
+
+Close()

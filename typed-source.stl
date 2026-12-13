@@ -1,0 +1,11 @@
+function add(a, b) {
+return a + b
+}
+function[] make() {
+a = newArray(2)
+a[0] = 9
+return a
+}
+x = add(1, 2)
+b = make()
+writeln b[0]

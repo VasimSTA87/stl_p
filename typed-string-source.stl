@@ -1,0 +1,9 @@
+function<string> greet() {
+return "Hello"
+}
+s = greet()
+writeln s
+writeln len(s)
+a = newArray(1)
+a[0] = 4
+writeln a[0]

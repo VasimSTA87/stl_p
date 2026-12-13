@@ -1,0 +1,43 @@
+// Example: bitwise operators and shifts in STL
+
+public function main() {
+	a = 12
+	b = 5
+
+	writeln "Initial values"
+	writeln a
+	writeln b
+
+	writeln "Binary-like operations"
+	writeln a & b
+	writeln a | b
+	writeln a ^ b
+	writeln ~a
+
+	writeln "Shift operations"
+	writeln a << 1
+	writeln a >> 1
+
+	writeln "Compound assignments"
+	c = a
+	c &= b
+	writeln c
+
+	c = a
+	c |= b
+	writeln c
+
+	c = a
+	c ^= b
+	writeln c
+
+	c = a
+	c <<= 2
+	writeln c
+
+	c = a
+	c >>= 2
+	writeln c
+}
+
+main()

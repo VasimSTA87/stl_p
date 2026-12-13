@@ -1,0 +1,17 @@
+<Solution>
+  <Configurations>
+    <Platform Name="Any CPU" />
+    <Platform Name="x64" />
+  </Configurations>
+  <Project Path="Game2D/STL Graphics.csproj" Id="7a5d1a8e-6f4a-4e0c-9c3b-2d6d0c2a4f71">
+    <Platform Solution="*|x64" Project="x64" />
+    <Build Solution="Release|x64" Project="false" />
+  </Project>
+  <Project Path="STD/STD.csproj" Id="fcfecb17-0fa8-42e9-b65f-46ea3089c5ae">
+    <Platform Solution="*|x64" Project="x64" />
+    <Build Solution="Release|x64" Project="false" />
+  </Project>
+  <Project Path="STL/STL.csproj" Id="b57028aa-ac59-442d-9113-1846dddab8b6">
+    <Platform Solution="*|x64" Project="x64" />
+  </Project>
+</Solution>

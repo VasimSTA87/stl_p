@@ -1,0 +1,84 @@
+// 3D демо на STL_Graphics
+// Движение: W(105) S(101) A(83) D(86)
+// Камера вверх/вниз: Q(99) E(87)
+// Поворот камеры: ←(80) →(79)
+
+import STL_Graphics dll
+
+Create3D("STL 3D Demo" 960 600)
+SetPerspective(70 0.1 200)
+
+camX = 0
+camY = 1.2
+camZ = 5.5
+yaw = 0
+
+moveSpeed = 4
+turnSpeed = 120
+
+cubeRot = 0
+
+while (!ShouldClose()) {
+	PollEvents()
+	deltaTime = GetDeltaTime()
+	if (deltaTime > 0.033) {
+		deltaTime = 0.033
+	}
+
+	if (KeyDown(80)) {
+		yaw = yaw - turnSpeed * deltaTime
+	}
+	if (KeyDown(79)) {
+		yaw = yaw + turnSpeed * deltaTime
+	}
+
+	moveForward = 0
+	moveRight = 0
+	moveUp = 0
+
+	if (KeyDown(105)) {
+		moveForward = moveForward + 1
+	}
+	if (KeyDown(101)) {
+		moveForward = moveForward - 1
+	}
+	if (KeyDown(86)) {
+		moveRight = moveRight + 1
+	}
+	if (KeyDown(83)) {
+		moveRight = moveRight - 1
+	}
+	if (KeyDown(99)) {
+		moveUp = moveUp + 1
+	}
+	if (KeyDown(87)) {
+		moveUp = moveUp - 1
+	}
+
+	forwardX = sin(yaw * 0.0174533)
+	forwardZ = -cos(yaw * 0.0174533)
+	rightX = cos(yaw * 0.0174533)
+	rightZ = sin(yaw * 0.0174533)
+
+	camX = camX + (forwardX * moveForward + rightX * moveRight) * moveSpeed * deltaTime
+	camZ = camZ + (forwardZ * moveForward + rightZ * moveRight) * moveSpeed * deltaTime
+	camY = camY + moveUp * moveSpeed * deltaTime
+
+	cubeRot = cubeRot + 45 * deltaTime
+
+	SetCamera(camX camY camZ yaw 0 0)
+	BeginFrame3D(0.04 0.06 0.10)
+
+	DrawCube(0 1 0 1.5 1.5 1.5 cubeRot cubeRot 0 0.20 0.72 1.0)
+	DrawCube(-3 0.5 -4 1 1 1 0 cubeRot 0 0.95 0.40 0.28)
+	DrawCube(2 0.75 -3 1.2 1.2 1.2 0 0 cubeRot 0.38 0.95 0.40)
+
+	DrawLine3D(-20 0 -20 20 0 -20 0.2 0.3 0.35 1)
+	DrawLine3D(-20 0 -20 -20 0 20 0.2 0.3 0.35 1)
+	DrawLine3D(20 0 -20 20 0 20 0.2 0.3 0.35 1)
+	DrawLine3D(-20 0 20 20 0 20 0.2 0.3 0.35 1)
+
+	EndFrame()
+}
+
+Close()
