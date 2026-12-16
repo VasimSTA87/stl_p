@@ -14,7 +14,6 @@ namespace STL.Editor
         public int EditorHeight { get; set; } = 470;
         public bool DarkTheme { get; set; }
         public string Language { get; set; } = "uk";
-        public int CompilerIndex { get; set; }
 
         public EditorSettings()
         {
@@ -39,7 +38,6 @@ namespace STL.Editor
                 DarkTheme = ReadBool(root, "darkTheme", DarkTheme);
                 Language = (string)root.Element("language") ?? Language;
 
-                CompilerIndex = ReadInt(root, "compiler", CompilerIndex);
                 Normalize();
             }
             catch
@@ -61,8 +59,7 @@ namespace STL.Editor
                         new XElement("projectWidth", ProjectWidth),
                         new XElement("editorHeight", EditorHeight),
                         new XElement("darkTheme", DarkTheme),
-                        new XElement("language", Language),
-                        new XElement("compiler", CompilerIndex)))
+                        new XElement("language", Language)))
                     .Save(filePath);
             }
             catch
@@ -78,7 +75,6 @@ namespace STL.Editor
             if (ProjectWidth < 120) ProjectWidth = 180;
             if (EditorHeight < 150) EditorHeight = 470;
             if (string.IsNullOrEmpty(Language)) Language = "uk";
-            if (CompilerIndex < 0 || CompilerIndex > 2) CompilerIndex = 0;
         }
 
         private void Reset()
@@ -89,7 +85,6 @@ namespace STL.Editor
             EditorHeight = 470;
             DarkTheme = false;
             Language = "uk";
-            CompilerIndex = 0;
         }
 
         private static int ReadInt(XElement root, string name, int fallback)

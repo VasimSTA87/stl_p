@@ -7,15 +7,14 @@ sections record the incremental implementation history; later sections
 supersede earlier descriptions where features have been extended.
 
 Experimental Windows x64 backend. It uses the existing `Lexer` and `Parser` and
-reads their AST directly through read-only accessors. The interpreter and the
-LLVM/Clang build commands remain available. The interpreter closes the file
+reads their AST directly through read-only accessors. The interpreter remains
+available. STL Native is the sole compiler backend. The interpreter closes the file
 stream created by `writef` immediately, so subsequent operations can open it.
 
 ## Build and use
 
 Build the existing `STL` project in Visual Studio (its existing .NET Framework
-4.7.2 and NuGet requirements still apply). In the editor, choose **Build →
-Native EXE (STL x64, experimental)** and select an output file. Open a terminal
+4.7.2 and NuGet requirements still apply). In the editor, choose **Build → Build project / file… (F6)** and select an output file. Open a terminal
 in that directory and execute the generated program.
 
 Example:

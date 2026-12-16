@@ -1,0 +1,1330 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 118aec0715e31b0537cc7743489e7eea8f5de979..001522fb40b550d6856af5486dd6a610d32401bf 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -533,7 +533,6 @@ namespace STL.Compiler.Native
+                 var names = new HashSet<string>(StringComparer.Ordinal);
+                 foreach (string parameter in definition.NativeParameters)
+                 {
+-                    RejectRegister(parameter);
+                     if (parameter == "pi" || parameter == "e" || parameter == "zero" || !names.Add(parameter))
+                         throw new CompilerException("Native: invalid or duplicate parameter '" + parameter + "'.", 0);
+                 }
+@@ -699,7 +698,6 @@ namespace STL.Compiler.Native
+             if (worker == null || worker.GetArgsCount() != 1)
+                 throw new CompilerException("STL parallel worker must name a user function with one parameter.", 0);
+             string parameter = worker.GetArgName(0);
+-            RejectRegister(parameter);
+             var locals = InitialKinds();
+             if (locals.ContainsKey(parameter))
+                 throw new CompilerException("STL parallel worker has an invalid parameter.", 0);
+@@ -727,7 +725,7 @@ namespace STL.Compiler.Native
+             var literal = expression as ValueExpression;
+             if (literal != null && literal.NativeValue is DoubleValue) return;
+             var variable = expression as VariableExpression;
+-            if (variable != null) { RejectRegister(variable.NativeName); return; }
++            if (variable != null) return;
+             var binary = expression as BinaryExpression;
+             if (binary != null) { RequireWorkerExpression(binary.NativeLeft); RequireWorkerExpression(binary.NativeRight); return; }
+             var comparison = expression as ConditionalExpression;
+@@ -744,7 +742,6 @@ namespace STL.Compiler.Native
+             var assignment = statement as AssigmentStatement;
+             if (assignment != null)
+             {
+-                RejectRegister(assignment.NativeVariable);
+                 RequireWorkerExpression(assignment.NativeExpression);
+                 return;
+             }
+@@ -1682,7 +1679,6 @@ namespace STL.Compiler.Native
+ 
+         private void LoadArrayVariable(string name)
+         {
+-            RejectRegister(name);
+             int offset;
+             if (!assigned.Contains(name) || !variables.TryGetValue(name, out offset))
+                 throw new CompilerException("Native: variable '" + name + "' is not definitely assigned.", 0);
+@@ -2217,7 +2213,6 @@ namespace STL.Compiler.Native
+             if (assignment != null)
+             {
+                 string name = assignment.NativeVariable;
+-                RejectRegister(name);
+                 EmitNamedAssignment(name, assignment.NativeExpression);
+                 return;
+             }
+@@ -2548,7 +2543,6 @@ namespace STL.Compiler.Native
+             var variable = expression as VariableExpression;
+             if (variable == null) return false;
+             string name = variable.NativeName;
+-            RejectRegister(name);
+             return assigned.Contains(name) && variables.TryGetValue(name, out slot) && kinds[name] == ValueKind.Number;
+         }
+ 
+@@ -2585,7 +2579,6 @@ namespace STL.Compiler.Native
+             if (arrayAccess != null)
+             {
+                 string name = arrayAccess.NativeVariable;
+-                RejectRegister(name);
+                 int offset;
+                 if (!assigned.Contains(name) || !variables.TryGetValue(name, out offset))
+                     throw new CompilerException("Native: variable '" + name + "' is not definitely assigned.", 0);
+@@ -2654,7 +2647,6 @@ namespace STL.Compiler.Native
+             if (variable != null)
+             {
+                 string name = variable.NativeName;
+-                RejectRegister(name);
+                 if (uncertain.Contains(name))
+                     throw new CompilerException("Native: type of '" + name + "' depends on control flow; explicitly reassign it before reading.", 0);
+                 int offset;
+@@ -2872,11 +2864,6 @@ namespace STL.Compiler.Native
+                 throw new CompilerException("Native: this operation is not implemented for typed arrays.", 0);
+         }
+ 
+-        private static void RejectRegister(string name)
+-        {
+-            if (LowLevelRuntime.IsRegister(name))
+-                throw new CompilerException("Native MVP: simulated register '" + name + "' is not supported.", 0);
+-        }
+         private static CompilerException Unsupported(object node)
+         {
+             return new CompilerException("Native MVP: unsupported node " + node.GetType().Name + ".", 0);
+@@ -3092,7 +3079,7 @@ namespace STL.Compiler.Native
+             ("extern write writeln if else while for foreach do break continue function return import struct enum public private null true false " +
+              "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrSet arrGetString arrGetArray " +
+              "matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del " +
+-             "existsFile appendText input toNum getReg setReg mov regAdd regSub regAnd regOr regXor regShl regShr regNot ptr load store ld st " +
++             "existsFile appendText input toNum " +
+              "band bor bxor bnot bshl bshr addToArr gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep").Split(' '),
+             StringComparer.Ordinal);
+ 
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index 1e83f2f9806a9ac003b33028c82a1c60621f468c..4f6b74024afac2b6b83a0ee666e3b561661a7b05 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -66,11 +66,11 @@ namespace STL.Editor
+         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum getReg setReg mov regAdd regSub regAnd regOr regXor regShl regShr regNot ptr load store ld st band bor bxor bnot bshl bshr addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+-            @"(?<comment>//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))|(?<str>""(?:\\[\s\S]|[^""\\])*?(?:""|\z))|(?<reg>:[a-zA-Z][a-zA-Z0-9_]*)|(?<num>\#[0-9a-fA-F]+|\b\d+(?:\.\d*)?)|(?<word>\b[\p{L}_][\p{L}\p{Nd}_]*\b)|(?<op>[+\-*/=<>!&|^~\[\]{}(),.`])",
++            @"(?<comment>//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))|(?<str>""(?:\\[\s\S]|[^""\\])*?(?:""|\z))|(?<num>\#[0-9a-fA-F]+|\b\d+(?:\.\d*)?)|(?<word>\b[\p{L}_][\p{L}\p{Nd}_]*\b)|(?<op>[+\-*/=<>!&|^~\[\]{}(),.`])",
+             RegexOptions.Compiled);
+ 
+         private static HashSet<string> Words(string text)
+@@ -830,7 +830,7 @@ namespace STL.Editor
+             Match containing = Tokens.Matches(source).Cast<Match>().FirstOrDefault(m => m.Index < end && m.Index + m.Length >= end && (m.Groups["str"].Success || m.Groups["comment"].Success));
+             if (containing != null) return;
+             string prefix = c.GetTextRange(start, end - start);
+-            var candidates = Words(Keywords + " " + Types + " " + Builtins + " AX BX CX DX pi e zero");
++            var candidates = Words(Keywords + " " + Types + " " + Builtins + " pi e zero");
+             foreach (Match m in Tokens.Matches(source)) if (m.Groups["word"].Success) candidates.Add(m.Value);
+             var matches = candidates.Where(x => x.StartsWith(prefix, StringComparison.Ordinal) && x != prefix).OrderBy(x => x, StringComparer.Ordinal).Take(200).ToArray();
+             if (matches.Length > 0) c.AutoCShow(end - start, string.Join(" ", matches)); else c.AutoCCancel();
+@@ -840,7 +840,7 @@ namespace STL.Editor
+             c.StartStyling(0); c.SetStyling(c.TextLength, 0);
+             foreach (Match m in Tokens.Matches(c.Text))
+             {
+-                int style = m.Groups["comment"].Success ? 4 : m.Groups["str"].Success ? 3 : m.Groups["reg"].Success ? 8 : m.Groups["num"].Success ? 2 :
++                int style = m.Groups["comment"].Success ? 4 : m.Groups["str"].Success ? 3 : m.Groups["num"].Success ? 2 :
+                     m.Groups["op"].Success ? 5 : TypeSet.Contains(m.Value) ? 6 : KeywordSet.Contains(m.Value) ? 1 : BuiltinSet.Contains(m.Value) ? 7 : 0;
+                 if (style != 0) { c.StartStyling(m.Index); c.SetStyling(m.Length, style); }
+             }
+diff --git a/STL/Editor/StlExecutionService.cs b/STL/Editor/StlExecutionService.cs
+index 0dd5f8e712e9d72c8dc7d31cce5c99ef224d6694..7a705a1d298dd65ac6a0979dee959c9a66a0365c 100644
+--- a/STL/Editor/StlExecutionService.cs
++++ b/STL/Editor/StlExecutionService.cs
+@@ -46,7 +46,6 @@ namespace STL.Editor
+                 Variables.Reset();
+                 Functions.Reset();
+                 Structures.Reset();
+-                LowLevelRuntime.Reset();
+                 ImportStatement.BaseDirectory = string.IsNullOrEmpty(baseDirectory)
+                     ? AppDomain.CurrentDomain.BaseDirectory
+                     : baseDirectory;
+diff --git a/STL/LIb/Functions.cs b/STL/LIb/Functions.cs
+index f6437159e2bb4c89d4b0128023e9e246c960a936..ecfdfef2327be796304ad60650a5116d3fbda269 100644
+--- a/STL/LIb/Functions.cs
++++ b/STL/LIb/Functions.cs
+@@ -41,22 +41,6 @@ namespace STL.LIb
+             {"appendText", new AppendText()},
+             {"input", new InputConsole()},
+             {"toNum", new ParseNum()},
+-            {"getReg", new GetRegisterFunction()},
+-            {"setReg", new SetRegisterFunction()},
+-            {"mov", new MovRegisterFunction()},
+-            {"regAdd", new RegAddFunction()},
+-            {"regSub", new RegSubFunction()},
+-            {"regAnd", new RegAndFunction()},
+-            {"regOr", new RegOrFunction()},
+-            {"regXor", new RegXorFunction()},
+-            {"regShl", new RegShlFunction()},
+-            {"regShr", new RegShrFunction()},
+-            {"regNot", new RegNotFunction()},
+-            {"ptr", new PointerFunction()},
+-            {"load", new LoadFunction()},
+-            {"store", new StoreFunction()},
+-            {"ld", new LoadRegisterFromMemoryFunction()},
+-            {"st", new StoreRegisterToMemoryFunction()},
+             {"band", new BitAndFunction()},
+             {"bor", new BitOrFunction()},
+             {"bxor", new BitXorFunction()},
+@@ -417,7 +401,7 @@ namespace STL.LIb
+     {
+         public Value Execute(Value[] args)
+         {
+-            LowLevelArgs.Require(args, 1, "dims");
++            BuiltinArgs.Require(args, 1, "dims");
+             ArrayValue array = ArrayMath.RequireArray(args[0], "array");
+             return ArrayMath.DimensionsAsArray(array);
+         }
+@@ -482,7 +466,7 @@ namespace STL.LIb
+     {
+         public Value Execute(Value[] args)
+         {
+-            LowLevelArgs.Require(args, 3, "matrixGet");
++            BuiltinArgs.Require(args, 3, "matrixGet");
+             ArrayValue matrix = ArrayMath.RequireArray(args[0], "matrix");
+             return matrix.GetAt(new[] { args[1].ToInt(), args[2].ToInt() });
+         }
+@@ -492,7 +476,7 @@ namespace STL.LIb
+     {
+         public Value Execute(Value[] args)
+         {
+-            LowLevelArgs.Require(args, 4, "matrixSet");
++            BuiltinArgs.Require(args, 4, "matrixSet");
+             ArrayValue matrix = ArrayMath.RequireArray(args[0], "matrix");
+             matrix.SetAt(new[] { args[1].ToInt(), args[2].ToInt() }, args[3]);
+             return args[3];
+@@ -503,7 +487,7 @@ namespace STL.LIb
+     {
+         public Value Execute(Value[] args)
+         {
+-            LowLevelArgs.Require(args, 1, "matrixRows");
++            BuiltinArgs.Require(args, 1, "matrixRows");
+             ArrayValue matrix = ArrayMath.RequireArray(args[0], "matrix");
+             int[] shape = ArrayMath.GetDimensions(matrix);
+             if (shape.Length != 2)
+@@ -516,7 +500,7 @@ namespace STL.LIb
+     {
+         public Value Execute(Value[] args)
+         {
+-            LowLevelArgs.Require(args, 1, "matrixCols");
++            BuiltinArgs.Require(args, 1, "matrixCols");
+             ArrayValue matrix = ArrayMath.RequireArray(args[0], "matrix");
+             int[] shape = ArrayMath.GetDimensions(matrix);
+             if (shape.Length != 2)
+@@ -529,7 +513,7 @@ namespace STL.LIb
+     {
+         public Value Execute(Value[] args)
+         {
+-            LowLevelArgs.Require(args, 2, "matrixAdd");
++            BuiltinArgs.Require(args, 2, "matrixAdd");
+             double[,] left = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[0], "left"));
+             double[,] right = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[1], "right"));
+ 
+@@ -551,7 +535,7 @@ namespace STL.LIb
+     {
+         public Value Execute(Value[] args)
+         {
+-            LowLevelArgs.Require(args, 2, "matrixSub");
++            BuiltinArgs.Require(args, 2, "matrixSub");
+             double[,] left = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[0], "left"));
+             double[,] right = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[1], "right"));
+ 
+@@ -573,7 +557,7 @@ namespace STL.LIb
+     {
+         public Value Execute(Value[] args)
+         {
+-            LowLevelArgs.Require(args, 2, "matrixMul");
++            BuiltinArgs.Require(args, 2, "matrixMul");
+             double[,] left = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[0], "left"));
+             double[,] right = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[1], "right"));
+ 
+@@ -605,7 +589,7 @@ namespace STL.LIb
+     {
+         public Value Execute(Value[] args)
+         {
+-            LowLevelArgs.Require(args, 1, "matrixTranspose");
++            BuiltinArgs.Require(args, 1, "matrixTranspose");
+             double[,] source = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[0], "matrix"));
+             int rows = source.GetLength(0);
+             int cols = source.GetLength(1);
+@@ -705,7 +689,7 @@ namespace STL.LIb
+         }
+     }
+ 
+-    static class LowLevelArgs
++    static class BuiltinArgs
+     {
+         public static void Require(Value[] args, int count, string functionName)
+         {
+@@ -713,192 +697,13 @@ namespace STL.LIb
+                 throw new Exception(functionName + " expects " + count + " argument(s).");
+         }
+ 
+-        public static string RegisterName(Value value)
+-        {
+-            return value.ToString();
+-        }
+-    }
+-
+-    class GetRegisterFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            LowLevelArgs.Require(args, 1, "getReg");
+-            return new DoubleValue(LowLevelRuntime.GetRegister(LowLevelArgs.RegisterName(args[0])));
+-        }
+-    }
+-
+-    class SetRegisterFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            LowLevelArgs.Require(args, 2, "setReg");
+-            int value = LowLevelRuntime.SetRegister(LowLevelArgs.RegisterName(args[0]), args[1].ToInt());
+-            return new DoubleValue(value);
+-        }
+-    }
+-
+-    class MovRegisterFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            LowLevelArgs.Require(args, 2, "mov");
+-            int value = LowLevelRuntime.SetRegister(LowLevelArgs.RegisterName(args[0]), args[1].ToInt());
+-            return new DoubleValue(value);
+-        }
+-    }
+-
+-    class RegAddFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            LowLevelArgs.Require(args, 2, "regAdd");
+-            string register = LowLevelArgs.RegisterName(args[0]);
+-            int value = LowLevelRuntime.GetRegister(register) + args[1].ToInt();
+-            LowLevelRuntime.SetRegister(register, value);
+-            return new DoubleValue(value);
+-        }
+-    }
+-
+-    class RegSubFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            LowLevelArgs.Require(args, 2, "regSub");
+-            string register = LowLevelArgs.RegisterName(args[0]);
+-            int value = LowLevelRuntime.GetRegister(register) - args[1].ToInt();
+-            LowLevelRuntime.SetRegister(register, value);
+-            return new DoubleValue(value);
+-        }
+-    }
+-
+-    class RegAndFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            LowLevelArgs.Require(args, 2, "regAnd");
+-            string register = LowLevelArgs.RegisterName(args[0]);
+-            int value = LowLevelRuntime.GetRegister(register) & args[1].ToInt();
+-            LowLevelRuntime.SetRegister(register, value);
+-            return new DoubleValue(value);
+-        }
+-    }
+-
+-    class RegOrFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            LowLevelArgs.Require(args, 2, "regOr");
+-            string register = LowLevelArgs.RegisterName(args[0]);
+-            int value = LowLevelRuntime.GetRegister(register) | args[1].ToInt();
+-            LowLevelRuntime.SetRegister(register, value);
+-            return new DoubleValue(value);
+-        }
+-    }
+-
+-    class RegXorFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            LowLevelArgs.Require(args, 2, "regXor");
+-            string register = LowLevelArgs.RegisterName(args[0]);
+-            int value = LowLevelRuntime.GetRegister(register) ^ args[1].ToInt();
+-            LowLevelRuntime.SetRegister(register, value);
+-            return new DoubleValue(value);
+-        }
+-    }
+-
+-    class RegShlFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            LowLevelArgs.Require(args, 2, "regShl");
+-            string register = LowLevelArgs.RegisterName(args[0]);
+-            int value = LowLevelRuntime.GetRegister(register) << args[1].ToInt();
+-            LowLevelRuntime.SetRegister(register, value);
+-            return new DoubleValue(value);
+-        }
+-    }
+-
+-    class RegShrFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            LowLevelArgs.Require(args, 2, "regShr");
+-            string register = LowLevelArgs.RegisterName(args[0]);
+-            int value = LowLevelRuntime.GetRegister(register) >> args[1].ToInt();
+-            LowLevelRuntime.SetRegister(register, value);
+-            return new DoubleValue(value);
+-        }
+-    }
+-
+-    class RegNotFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            LowLevelArgs.Require(args, 1, "regNot");
+-            string register = LowLevelArgs.RegisterName(args[0]);
+-            int value = ~LowLevelRuntime.GetRegister(register);
+-            LowLevelRuntime.SetRegister(register, value);
+-            return new DoubleValue(value);
+-        }
+-    }
+-
+-    class PointerFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            LowLevelArgs.Require(args, 1, "ptr");
+-            return new DoubleValue(LowLevelRuntime.Pointer(args[0].ToInt()));
+-        }
+-    }
+-
+-    class LoadFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            LowLevelArgs.Require(args, 1, "load");
+-            return new DoubleValue(LowLevelRuntime.Load(args[0].ToInt()));
+-        }
+-    }
+-
+-    class StoreFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            LowLevelArgs.Require(args, 2, "store");
+-            int value = LowLevelRuntime.Store(args[0].ToInt(), args[1].ToInt());
+-            return new DoubleValue(value);
+-        }
+-    }
+-
+-    class LoadRegisterFromMemoryFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            LowLevelArgs.Require(args, 2, "ld");
+-            string register = LowLevelArgs.RegisterName(args[0]);
+-            int value = LowLevelRuntime.Load(args[1].ToInt());
+-            LowLevelRuntime.SetRegister(register, value);
+-            return new DoubleValue(value);
+-        }
+-    }
+-
+-    class StoreRegisterToMemoryFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            LowLevelArgs.Require(args, 2, "st");
+-            int value = LowLevelRuntime.Store(args[0].ToInt(), args[1].ToInt());
+-            return new DoubleValue(value);
+-        }
+     }
+ 
+     class BitAndFunction : Function
+     {
+         public Value Execute(Value[] args)
+         {
+-            LowLevelArgs.Require(args, 2, "band");
++            BuiltinArgs.Require(args, 2, "band");
+             return new DoubleValue(args[0].ToInt() & args[1].ToInt());
+         }
+     }
+@@ -907,7 +712,7 @@ namespace STL.LIb
+     {
+         public Value Execute(Value[] args)
+         {
+-            LowLevelArgs.Require(args, 2, "bor");
++            BuiltinArgs.Require(args, 2, "bor");
+             return new DoubleValue(args[0].ToInt() | args[1].ToInt());
+         }
+     }
+@@ -916,7 +721,7 @@ namespace STL.LIb
+     {
+         public Value Execute(Value[] args)
+         {
+-            LowLevelArgs.Require(args, 2, "bxor");
++            BuiltinArgs.Require(args, 2, "bxor");
+             return new DoubleValue(args[0].ToInt() ^ args[1].ToInt());
+         }
+     }
+@@ -925,7 +730,7 @@ namespace STL.LIb
+     {
+         public Value Execute(Value[] args)
+         {
+-            LowLevelArgs.Require(args, 1, "bnot");
++            BuiltinArgs.Require(args, 1, "bnot");
+             return new DoubleValue(~args[0].ToInt());
+         }
+     }
+@@ -934,7 +739,7 @@ namespace STL.LIb
+     {
+         public Value Execute(Value[] args)
+         {
+-            LowLevelArgs.Require(args, 2, "bshl");
++            BuiltinArgs.Require(args, 2, "bshl");
+             return new DoubleValue(args[0].ToInt() << args[1].ToInt());
+         }
+     }
+@@ -943,7 +748,7 @@ namespace STL.LIb
+     {
+         public Value Execute(Value[] args)
+         {
+-            LowLevelArgs.Require(args, 2, "bshr");
++            BuiltinArgs.Require(args, 2, "bshr");
+             return new DoubleValue(args[0].ToInt() >> args[1].ToInt());
+         }
+     }
+@@ -952,7 +757,7 @@ namespace STL.LIb
+     {
+         public Value Execute(Value[] args)
+         {
+-            LowLevelArgs.Require(args, 2, "addToArr");
++            BuiltinArgs.Require(args, 2, "addToArr");
+             ArrayValue array = ArrayMath.RequireArray(args[0], "array");
+             return array.Append(args[1]);
+         }
+diff --git a/STL/LIb/LowLevelRuntime.cs b/STL/LIb/LowLevelRuntime.cs
+deleted file mode 100644
+index 29b0db140a9e723b29cc85b85c32578ea776ef6e..0000000000000000000000000000000000000000
+--- a/STL/LIb/LowLevelRuntime.cs
++++ /dev/null
+@@ -1,73 +0,0 @@
+-using System;
+-using System.Collections.Generic;
+-
+-namespace STL.LIb
+-{
+-    internal static class LowLevelRuntime
+-    {
+-        private static readonly Dictionary<string, int> registers = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+-        {
+-            { "AX", 0 },
+-            { "BX", 0 },
+-            { "CX", 0 },
+-            { "DX", 0 }
+-        };
+-
+-        private static readonly Dictionary<int, int> memory = new Dictionary<int, int>();
+-
+-        public static bool ZeroFlag { get; private set; }
+-        public static bool GreaterFlag { get; private set; }
+-        public static bool LessFlag { get; private set; }
+-
+-        internal static void Reset()
+-        {
+-            registers["AX"] = registers["BX"] = registers["CX"] = registers["DX"] = 0;
+-            memory.Clear();
+-            ZeroFlag = GreaterFlag = LessFlag = false;
+-        }
+-
+-        public static bool IsRegister(string name)
+-        {
+-            return !string.IsNullOrEmpty(name) && registers.ContainsKey(name);
+-        }
+-
+-        public static int GetRegister(string name)
+-        {
+-            if (!IsRegister(name))
+-                throw new Exception("Unknown register '" + name + "'.");
+-            return registers[name];
+-        }
+-
+-        public static int SetRegister(string name, int value)
+-        {
+-            if (!IsRegister(name))
+-                throw new Exception("Unknown register '" + name + "'.");
+-            registers[name] = value;
+-            return value;
+-        }
+-
+-        public static int Load(int address)
+-        {
+-            int value;
+-            return memory.TryGetValue(address, out value) ? value : 0;
+-        }
+-
+-        public static int Store(int address, int value)
+-        {
+-            memory[address] = value;
+-            return value;
+-        }
+-
+-        public static int Pointer(int address)
+-        {
+-            return address;
+-        }
+-
+-        public static void SetCompareFlags(int left, int right)
+-        {
+-            ZeroFlag = left == right;
+-            GreaterFlag = left > right;
+-            LessFlag = left < right;
+-        }
+-    }
+-}
+diff --git a/STL/LIb/Variables.cs b/STL/LIb/Variables.cs
+index 044f50ab31f3acfbc447c90f176218f93534725c..0fd7b75994c611a8f857a4bf934ac991fc2d76a4 100644
+--- a/STL/LIb/Variables.cs
++++ b/STL/LIb/Variables.cs
+@@ -95,8 +95,6 @@ namespace STL.LIb
+         internal static void BindParameter(string name, Value value)
+         {
+             if (scopes.Count == 0) throw new InvalidOperationException("No function scope is active.");
+-            // Preserve the legacy interpreter's simulated-register parameters.
+-            if (LowLevelRuntime.IsRegister(name)) { Set(name, value); return; }
+             scopes.Peek()[name] = value;
+         }
+ 
+@@ -115,7 +113,6 @@ namespace STL.LIb
+         public static bool IsExists(string name) 
+         { 
+             if (InNumericWorker) return numericWorker.ContainsKey(name);
+-            if (LowLevelRuntime.IsRegister(name)) return true;
+             return FindScope(name) != null;
+         }
+ 
+@@ -128,8 +125,6 @@ namespace STL.LIb
+                     throw new StlException(StlErrorKind.Runtime, "Numeric worker variable '" + name + "' does not exist.");
+                 return local;
+             }
+-            if (LowLevelRuntime.IsRegister(name))
+-                return new DoubleValue(LowLevelRuntime.GetRegister(name));
+ 
+             Dictionary<string, Value> scope = FindScope(name);
+             if (scope == null)
+@@ -142,18 +137,11 @@ namespace STL.LIb
+         {
+             if (InNumericWorker)
+             {
+-                if (LowLevelRuntime.IsRegister(name) || !(value is DoubleValue))
++                if (!(value is DoubleValue))
+                     throw new StlException(StlErrorKind.Runtime, "Numeric workers require numeric local variables.");
+                 numericWorker[name] = value;
+                 return;
+             }
+-            if (LowLevelRuntime.IsRegister(name))
+-            {
+-                if (explicitTypeChange)
+-                    throw SizedTypes.Error("Simulated registers cannot change their fixed native type.");
+-                LowLevelRuntime.SetRegister(name, value.ToInt());
+-                return;
+-            }
+ 
+             Dictionary<string, Value> scope = FindScope(name);
+             if (scope != null)
+diff --git a/STL/Parser/Parser.cs b/STL/Parser/Parser.cs
+index 58642ee911a1548a7060a7975e2d2ec71bb0fa6a..0db232ab30142e3c7021275e632f2aa46e5f90d0 100644
+--- a/STL/Parser/Parser.cs
++++ b/STL/Parser/Parser.cs
+@@ -104,9 +104,6 @@ namespace STL.Parser
+                 return StructStatement();
+             if (Match(TokenType.Enum))
+                 return EnumStatement();
+-            Statement asmStatement = TryAsmStatement();
+-            if (asmStatement != null)
+-                return asmStatement;
+             if (LookMatch(0, TokenType.Word))
+             {
+                 if (LookMatch(1, TokenType.Point) &&
+@@ -449,125 +446,6 @@ namespace STL.Parser
+             return new StructAssigmentStatement(enumName, names, values, accessModifier);
+         }
+ 
+-        private Statement TryAsmStatement()
+-        {
+-            if (!LookMatch(0, TokenType.Word))
+-                return null;
+-
+-            if (LookMatch(1, TokenType.Colon))
+-            {
+-                string labelName = Consume(TokenType.Word).GetText();
+-                Consume(TokenType.Colon);
+-                return new AsmLabelStatement(labelName);
+-            }
+-
+-            string instruction = Get(0).GetText().ToUpperInvariant();
+-
+-            switch (instruction)
+-            {
+-                case "JMP":
+-                    Consume(TokenType.Word);
+-                    return new AsmJumpStatement(Consume(TokenType.Word).GetText(), AsmJumpCondition.Always);
+-                case "JE":
+-                    Consume(TokenType.Word);
+-                    return new AsmJumpStatement(Consume(TokenType.Word).GetText(), AsmJumpCondition.Equal);
+-                case "JNE":
+-                    Consume(TokenType.Word);
+-                    return new AsmJumpStatement(Consume(TokenType.Word).GetText(), AsmJumpCondition.NotEqual);
+-                case "JG":
+-                    Consume(TokenType.Word);
+-                    return new AsmJumpStatement(Consume(TokenType.Word).GetText(), AsmJumpCondition.Greater);
+-                case "JL":
+-                    Consume(TokenType.Word);
+-                    return new AsmJumpStatement(Consume(TokenType.Word).GetText(), AsmJumpCondition.Less);
+-                case "JGE":
+-                    Consume(TokenType.Word);
+-                    return new AsmJumpStatement(Consume(TokenType.Word).GetText(), AsmJumpCondition.GreaterOrEqual);
+-                case "JLE":
+-                    Consume(TokenType.Word);
+-                    return new AsmJumpStatement(Consume(TokenType.Word).GetText(), AsmJumpCondition.LessOrEqual);
+-                case "MOV":
+-                case "ADD":
+-                case "SUB":
+-                case "AND":
+-                case "OR":
+-                case "XOR":
+-                case "SHL":
+-                case "SHR":
+-                case "CMP":
+-                    Consume(TokenType.Word);
+-                    return new AsmInstructionStatement(ParseAsmInstructionKind(instruction), ParseAsmOperand(), ParseAsmOperand());
+-                case "NOT":
+-                    Consume(TokenType.Word);
+-                    return new AsmInstructionStatement(AsmInstructionKind.Not, ParseAsmOperand(), null);
+-                default:
+-                    return null;
+-            }
+-        }
+-
+-        private AsmInstructionKind ParseAsmInstructionKind(string instruction)
+-        {
+-            switch (instruction)
+-            {
+-                case "MOV": return AsmInstructionKind.Mov;
+-                case "ADD": return AsmInstructionKind.Add;
+-                case "SUB": return AsmInstructionKind.Sub;
+-                case "AND": return AsmInstructionKind.And;
+-                case "OR": return AsmInstructionKind.Or;
+-                case "XOR": return AsmInstructionKind.Xor;
+-                case "SHL": return AsmInstructionKind.Shl;
+-                case "SHR": return AsmInstructionKind.Shr;
+-                case "CMP": return AsmInstructionKind.Cmp;
+-                default:
+-                    throw new StlException(StlErrorKind.Syntax, "Unknown asm instruction '" + instruction + "'.", null, pos);
+-            }
+-        }
+-
+-        private AsmOperand ParseAsmOperand()
+-        {
+-            if (Match(TokenType.LBracket))
+-            {
+-                AsmAddress address;
+-                if (LookMatch(0, TokenType.Word))
+-                    address = new AsmVariableAddress(Consume(TokenType.Word).GetText());
+-                else
+-                    address = new AsmImmediateAddress(ParseAsmIntegerLiteral());
+-
+-                Consume(TokenType.RBracket);
+-                return new AsmMemoryOperand(address);
+-            }
+-
+-            if (LookMatch(0, TokenType.Number) || LookMatch(0, TokenType.HEX) || LookMatch(0, TokenType.Minus))
+-                return new AsmImmediateOperand(ParseAsmIntegerLiteral());
+-
+-            if (LookMatch(0, TokenType.Word))
+-                return new AsmVariableOperand(Consume(TokenType.Word).GetText());
+-
+-            throw new StlException(StlErrorKind.Syntax, "Expected asm operand.", null, pos);
+-        }
+-
+-        private int ParseAsmIntegerLiteral()
+-        {
+-            bool negative = Match(TokenType.Minus);
+-            int value;
+-
+-            if (LookMatch(0, TokenType.Number))
+-            {
+-                string text = Consume(TokenType.Number).GetText();
+-                value = System.Convert.ToInt32(double.Parse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture));
+-            }
+-            else if (LookMatch(0, TokenType.HEX))
+-            {
+-                value = Convert.ToInt32(Consume(TokenType.HEX).GetText(), 16);
+-            }
+-            else
+-            {
+-                throw new StlException(StlErrorKind.Syntax, "Expected integer literal.", null, pos);
+-            }
+-
+-            return negative ? -value : value;
+-        }
+-
+         private FunctionDefineStatement FunctionalDefineStatement(AccessModifier accessModifier = AccessModifier.Private)
+         {
+             string name = Consume(TokenType.Word).GetText();
+diff --git a/STL/STL.csproj b/STL/STL.csproj
+index 863d0656dfab0a99e60b48d33248e7ca3ac93239..e01549156b68ed8dd8203dbb22e14a580acf2aa6 100644
+--- a/STL/STL.csproj
++++ b/STL/STL.csproj
+@@ -169,7 +169,6 @@
+     <Compile Include="LIb\DoubleValue.cs" />
+     <Compile Include="LIb\Function.cs" />
+     <Compile Include="LIb\Functions.cs" />
+-    <Compile Include="LIb\LowLevelRuntime.cs" />
+     <Compile Include="LIb\NullValue.cs" />
+     <Compile Include="LIb\StringValue.cs" />
+     <Compile Include="LIb\Structures.cs" />
+@@ -194,7 +193,6 @@
+       <DependentUpon>Resource.resx</DependentUpon>
+     </Compile>
+     <Compile Include="Statements\ArrayAssigmentStatement.cs" />
+-    <Compile Include="Statements\AsmStatement.cs" />
+     <Compile Include="Statements\AssigmentStatement.cs" />
+     <Compile Include="Statements\BlockStatement.cs" />
+     <Compile Include="Statements\BreakStatement.cs" />
+diff --git a/STL/Statements/AsmStatement.cs b/STL/Statements/AsmStatement.cs
+deleted file mode 100644
+index cd829a4e34035cc9942a9ea51deb4fdb9da6da74..0000000000000000000000000000000000000000
+--- a/STL/Statements/AsmStatement.cs
++++ /dev/null
+@@ -1,265 +0,0 @@
+-using System;
+-using STL.LIb;
+-
+-namespace STL.Statements
+-{
+-    internal interface AsmLabeledStatement
+-    {
+-        string LabelName { get; }
+-    }
+-
+-    internal sealed class AsmLabelStatement : Statement, AsmLabeledStatement
+-    {
+-        public string LabelName { get; private set; }
+-
+-        public AsmLabelStatement(string labelName)
+-        {
+-            LabelName = labelName;
+-        }
+-
+-        public void Execute()
+-        {
+-        }
+-    }
+-
+-    internal sealed class AsmJumpException : Exception
+-    {
+-        public string LabelName { get; private set; }
+-
+-        public AsmJumpException(string labelName)
+-        {
+-            LabelName = labelName;
+-        }
+-    }
+-
+-    internal enum AsmJumpCondition
+-    {
+-        Always,
+-        Equal,
+-        NotEqual,
+-        Greater,
+-        Less,
+-        GreaterOrEqual,
+-        LessOrEqual
+-    }
+-
+-    internal sealed class AsmJumpStatement : Statement
+-    {
+-        private readonly string labelName;
+-        private readonly AsmJumpCondition condition;
+-
+-        public AsmJumpStatement(string labelName, AsmJumpCondition condition)
+-        {
+-            this.labelName = labelName;
+-            this.condition = condition;
+-        }
+-
+-        public void Execute()
+-        {
+-            bool shouldJump = condition == AsmJumpCondition.Always
+-                || (condition == AsmJumpCondition.Equal && LowLevelRuntime.ZeroFlag)
+-                || (condition == AsmJumpCondition.NotEqual && !LowLevelRuntime.ZeroFlag)
+-                || (condition == AsmJumpCondition.Greater && LowLevelRuntime.GreaterFlag)
+-                || (condition == AsmJumpCondition.Less && LowLevelRuntime.LessFlag)
+-                || (condition == AsmJumpCondition.GreaterOrEqual && (LowLevelRuntime.GreaterFlag || LowLevelRuntime.ZeroFlag))
+-                || (condition == AsmJumpCondition.LessOrEqual && (LowLevelRuntime.LessFlag || LowLevelRuntime.ZeroFlag));
+-
+-            if (shouldJump)
+-                throw new AsmJumpException(labelName);
+-        }
+-    }
+-
+-    internal interface AsmOperand
+-    {
+-        int Read();
+-        bool CanWrite { get; }
+-        void Write(int value);
+-    }
+-
+-    internal sealed class AsmImmediateOperand : AsmOperand
+-    {
+-        private readonly int value;
+-
+-        public AsmImmediateOperand(int value)
+-        {
+-            this.value = value;
+-        }
+-
+-        public int Read()
+-        {
+-            return value;
+-        }
+-
+-        public bool CanWrite { get { return false; } }
+-
+-        public void Write(int value)
+-        {
+-            throw new Exception("Cannot write to immediate operand.");
+-        }
+-    }
+-
+-    internal sealed class AsmVariableOperand : AsmOperand
+-    {
+-        private readonly string name;
+-
+-        public AsmVariableOperand(string name)
+-        {
+-            this.name = name;
+-        }
+-
+-        public int Read()
+-        {
+-            return Variables.Get(name).ToInt();
+-        }
+-
+-        public bool CanWrite { get { return true; } }
+-
+-        public void Write(int value)
+-        {
+-            Variables.Set(name, new DoubleValue(value));
+-        }
+-    }
+-
+-    internal interface AsmAddress
+-    {
+-        int Resolve();
+-    }
+-
+-    internal sealed class AsmImmediateAddress : AsmAddress
+-    {
+-        private readonly int address;
+-
+-        public AsmImmediateAddress(int address)
+-        {
+-            this.address = address;
+-        }
+-
+-        public int Resolve()
+-        {
+-            return address;
+-        }
+-    }
+-
+-    internal sealed class AsmVariableAddress : AsmAddress
+-    {
+-        private readonly string variable;
+-
+-        public AsmVariableAddress(string variable)
+-        {
+-            this.variable = variable;
+-        }
+-
+-        public int Resolve()
+-        {
+-            return Variables.Get(variable).ToInt();
+-        }
+-    }
+-
+-    internal sealed class AsmMemoryOperand : AsmOperand
+-    {
+-        private readonly AsmAddress address;
+-
+-        public AsmMemoryOperand(AsmAddress address)
+-        {
+-            this.address = address;
+-        }
+-
+-        public int Read()
+-        {
+-            return LowLevelRuntime.Load(address.Resolve());
+-        }
+-
+-        public bool CanWrite { get { return true; } }
+-
+-        public void Write(int value)
+-        {
+-            LowLevelRuntime.Store(address.Resolve(), value);
+-        }
+-    }
+-
+-    internal enum AsmInstructionKind
+-    {
+-        Mov,
+-        Add,
+-        Sub,
+-        And,
+-        Or,
+-        Xor,
+-        Shl,
+-        Shr,
+-        Not,
+-        Cmp
+-    }
+-
+-    internal sealed class AsmInstructionStatement : Statement
+-    {
+-        private readonly AsmInstructionKind instruction;
+-        private readonly AsmOperand left;
+-        private readonly AsmOperand right;
+-
+-        public AsmInstructionStatement(AsmInstructionKind instruction, AsmOperand left, AsmOperand right)
+-        {
+-            this.instruction = instruction;
+-            this.left = left;
+-            this.right = right;
+-        }
+-
+-        public void Execute()
+-        {
+-            if (instruction == AsmInstructionKind.Not)
+-            {
+-                EnsureDestination();
+-                left.Write(~left.Read());
+-                return;
+-            }
+-
+-            if (instruction == AsmInstructionKind.Cmp)
+-            {
+-                int leftValue = left.Read();
+-                int rightValue = right.Read();
+-                LowLevelRuntime.SetCompareFlags(leftValue, rightValue);
+-                return;
+-            }
+-
+-            EnsureDestination();
+-            int l = left.Read();
+-            int r = right.Read();
+-
+-            switch (instruction)
+-            {
+-                case AsmInstructionKind.Mov:
+-                    left.Write(r);
+-                    return;
+-                case AsmInstructionKind.Add:
+-                    left.Write(l + r);
+-                    return;
+-                case AsmInstructionKind.Sub:
+-                    left.Write(l - r);
+-                    return;
+-                case AsmInstructionKind.And:
+-                    left.Write(l & r);
+-                    return;
+-                case AsmInstructionKind.Or:
+-                    left.Write(l | r);
+-                    return;
+-                case AsmInstructionKind.Xor:
+-                    left.Write(l ^ r);
+-                    return;
+-                case AsmInstructionKind.Shl:
+-                    left.Write(l << r);
+-                    return;
+-                case AsmInstructionKind.Shr:
+-                    left.Write(l >> r);
+-                    return;
+-                default:
+-                    throw new Exception("Unknown asm instruction.");
+-            }
+-        }
+-
+-        private void EnsureDestination()
+-        {
+-            if (left == null || !left.CanWrite)
+-                throw new Exception("Instruction destination is not writable.");
+-        }
+-    }
+-}
+diff --git a/STL/Statements/BlockStatement.cs b/STL/Statements/BlockStatement.cs
+index b087de2a30a838edbd5d5808c58277b91efaef08..7011d6a1a91e6d47d55f187c0d0df24f28220405 100644
+--- a/STL/Statements/BlockStatement.cs
++++ b/STL/Statements/BlockStatement.cs
+@@ -1,5 +1,4 @@
+ ﻿using System.Collections.Generic;
+-using STL.Parser;
+ 
+ namespace STL.Statements
+ {
+@@ -21,28 +20,8 @@ namespace STL.Statements
+ 
+         public void Execute()
+         {
+-            Dictionary<string, int> labels = new Dictionary<string, int>(System.StringComparer.OrdinalIgnoreCase);
+-            for (int i = 0; i < statements.Count; i++)
+-            {
+-                AsmLabeledStatement labeled = statements[i] as AsmLabeledStatement;
+-                if (labeled != null && !labels.ContainsKey(labeled.LabelName))
+-                    labels.Add(labeled.LabelName, i);
+-            }
+-
+-            for (int i = 0; i < statements.Count; i++)
+-            {
+-                try
+-                {
+-                    statements[i].Execute();
+-                }
+-                catch (AsmJumpException jump)
+-                {
+-                    int target;
+-                    if (!labels.TryGetValue(jump.LabelName, out target))
+-                        throw new StlException(StlErrorKind.Runtime, "Unknown label '" + jump.LabelName + "'.");
+-                    i = target - 1;
+-                }
+-            }
++            foreach (Statement statement in statements)
++                statement.Execute();
+         }
+     }
+ }
+diff --git a/STL/lowlevel_example.txt b/STL/lowlevel_example.txt
+index e6c1a557edaa4756bab2a3f09d30edb2f156ee16..326f76888b379fa4a704dfbbb437f257d9804d02 100644
+--- a/STL/lowlevel_example.txt
++++ b/STL/lowlevel_example.txt
+@@ -1,52 +1,13 @@
+-// ASM-like demo: Intel-style commands, labels, jumps and memory operands [addr]/[reg]
+-
+-public function main() {
+-	writeln "ASM STYLE START"
+-
+-	MOV AX int8 12
+-	MOV BX int8 5
+-
+-loop:
+-	CMP AX BX
+-	JE equal
+-	SUB AX 1
+-	JMP loop
+-
+-equal:
+-	MOV [100] AX
+-	MOV CX [100]
+-	NOT CX
+-	SHL CX 1
+-
+-	MOV DX 200
+-	MOV [DX] 33
+-	MOV BX [DX]
+-
+-	CMP BX 33
+-	JNE failed
+-	JMP done
+-
+-failed:
+-	writeln "JNE branch"
+-
+-done:
+-	CMP AX 5
+-	JG greater_than_five
+-	JLE less_or_equal_five
+-
+-greater_than_five:
+-	writeln "AX > 5"
+-	JMP print_values
+-
+-less_or_equal_five:
+-	writeln "AX <= 5"
+-
+-print_values:
+-	writeln AX
+-	writeln BX
+-	writeln CX
+-	writeln load(100)
+-	writeln load(200)
+-}
+-
+-main()
++// Real bitwise arithmetic and fixed-width STL values (no virtual registers).
++// Use STL Native x64 to compile these operations to machine instructions.
++
++a = uint8 240
++b = uint8 15
++writeln a & b
++writeln a | b
++writeln a ^ b
++writeln a >> uint8 2
++
++// Native-only example of a real OS call:
++// extern("processId" "kernel32.dll" "GetCurrentProcessId" "uint32")
++// writeln processId()
+diff --git a/docs/STL-REMOVE-LOW-LEVEL-EMULATION.md b/docs/STL-REMOVE-LOW-LEVEL-EMULATION.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..de890d15e05a7ac7b7e1e492887581e367a62c32
+--- /dev/null
++++ b/docs/STL-REMOVE-LOW-LEVEL-EMULATION.md
+@@ -0,0 +1,37 @@
++# Removal of the legacy CPU/memory emulator
++
++This patch deletes the dictionary-backed AX/BX/CX/DX registers, fake address
++space and comparison flags, and the interpreted assembly statements, labels and
++jumps. It removes the built-in aliases for these features and their editor
++completion/highlighting. The native compiler no longer treats AX/BX/CX/DX as
++reserved simulated-register names. They are ordinary case-sensitive variables;
++they are not implicitly initialized, and do not refer to machine registers.
++
++Removed built-ins: getReg, setReg, mov, regAdd, regSub, regAnd, regOr, regXor,
++regShl, regShr, regNot, ptr, load, store, ld, st. Legacy ASM syntax (MOV, ADD,
++CMP, JMP, labels, memory operands, etc.) is no longer parsed as assembly.
++Old code using these features needs migration. User-defined functions may use
++the old names; there is no automatic emulation fallback.
++
++Unchanged: high-level execution, numeric/bitwise operations, memory used
++internally by arrays and other values, native PE generation and existing FFI.
++The interpreter is still an interpreter; removing the old CPU emulator does
++not turn it into a native compiler. Direct programmer-controlled registers,
++raw memory and inline x64 assembly are not implemented by this patch.
++Compiler-internal LLVM SSA registers and x64 emitter machine registers are
++unrelated to the removed interpreter state and must remain.
++
++## Verification on Windows
++
++Build STL in Visual Studio (.NET Framework 4.7.2). With the modernized editor:
++
++    powershell -ExecutionPolicy Bypass -File tests/NoEmulatedLowLevelSmoke.ps1 -Exe STL/bin/Debug/STL.exe
++
++Adjust the executable path for the active build configuration. Open
++tests/NoEmulatedLowLevel.stl in STL Editor, select STL Native x64, compile and
++run the output and compare it with tests/NoEmulatedLowLevel.expected.txt.
++Try compiling MOV AX 10 and getReg("AX"); they must not compile as old
++emulator operations. Also run the existing native regression suite.
++
++Patch application and removed source references were checked against the
++GitHub branch. Windows compilation and execution were not available.
+diff --git a/tests/NoEmulatedLowLevel.expected.txt b/tests/NoEmulatedLowLevel.expected.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..ae262b7adb6a68438f18ae7c89969b84b91f219e
+--- /dev/null
++++ b/tests/NoEmulatedLowLevel.expected.txt
+@@ -0,0 +1,8 @@
++15
++8
++12
++0
++255
++255
++960
++60
+diff --git a/tests/NoEmulatedLowLevel.stl b/tests/NoEmulatedLowLevel.stl
+new file mode 100644
+index 0000000000000000000000000000000000000000..9980e29986c045778bc699338989babe824d7eec
+--- /dev/null
++++ b/tests/NoEmulatedLowLevel.stl
+@@ -0,0 +1,18 @@
++// AX and ax are independent ordinary identifiers, not processor registers.
++AX = 12
++ax = 3
++writeln AX + ax
++
++function increment(AX) {
++    return AX + 1
++}
++writeln increment(7)
++writeln AX
++
++a = 240
++b = 15
++writeln band(a b)
++writeln bor(a b)
++writeln bxor(a b)
++writeln bshl(a 2)
++writeln bshr(a 2)
+diff --git a/tests/NoEmulatedLowLevelSmoke.ps1 b/tests/NoEmulatedLowLevelSmoke.ps1
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff2b1e42b3513afbcc0bfbb6fc0a79879c7e8f7d
+--- /dev/null
++++ b/tests/NoEmulatedLowLevelSmoke.ps1
+@@ -0,0 +1,61 @@
++param([Parameter(Mandatory=$true)][string]$Exe)
++$ErrorActionPreference = 'Stop'
++$Exe = (Resolve-Path -LiteralPath $Exe).Path
++$utf8 = New-Object System.Text.UTF8Encoding($false)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-noemu-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++
++function Encode([string]$s) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($s)) }
++function Run-Source([string]$source) {
++    $file = Join-Path $root 'main.stl'
++    [IO.File]::WriteAllText($file, $source, $utf8)
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $Exe
++    $info.Arguments = '--stl-editor-worker ' + (Encode $file) + ' ' + (Encode $root) + ' ' + (Encode $file)
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.CreateNoWindow = $true
++    $info.StandardOutputEncoding = $utf8
++    $info.StandardErrorEncoding = $utf8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(15000)) { throw 'Worker timed out.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timed out.' }
++        [PSCustomObject]@{ ExitCode = $p.ExitCode; Output = $out.Result; Error = $err.Result }
++    }
++    finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++try {
++    $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'NoEmulatedLowLevel.stl')
++    $expected = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'NoEmulatedLowLevel.expected.txt')).Trim() -replace "`r`n","`n"
++    $actual = Run-Source $source
++    if ($actual.ExitCode -ne 0 -or ($actual.Output.Trim() -replace "`r`n","`n") -ne $expected) {
++        throw ('Ordinary variables or bitwise operations failed: ' + $actual.Output + $actual.Error)
++    }
++    $removed = @(
++        'getReg("AX")', 'setReg("AX" 1)', 'mov("AX" 1)',
++        'regAdd("AX" 1)', 'regSub("AX" 1)', 'regAnd("AX" 1)',
++        'regOr("AX" 1)', 'regXor("AX" 1)', 'regShl("AX" 1)',
++        'regShr("AX" 1)', 'regNot("AX")', 'ptr(100)',
++        'load(100)', 'store(100 1)', 'ld("AX" 100)', 'st(100 1)',
++        'MOV AX 10', 'CMP AX BX', 'JMP done', 'done:', 'writeln AX'
++    )
++    foreach ($snippet in $removed) {
++        $result = Run-Source $snippet
++        if ($result.ExitCode -eq 0 -or [string]::IsNullOrWhiteSpace($result.Error)) {
++            throw ('Legacy feature unexpectedly executed: ' + $snippet)
++        }
++    }
++    Write-Host 'PASS: ordinary variables, bitwise operations, and rejection of legacy emulation.'
++}
++finally {
++    Remove-Item -LiteralPath $root -Recurse -Force
++}

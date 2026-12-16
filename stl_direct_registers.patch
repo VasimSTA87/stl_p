@@ -1,0 +1,497 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 22e3dd90d2482a7e2145b46d7a8e43957007c4e6..34b03bd1575092a9f1cbe18d9a91d593b469c23d 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -1320,4 +1320,5 @@ namespace STL.Compiler.Native
+         internal static bool IsMachineIntrinsic(string name)
+         {
++            if (name.StartsWith(":", StringComparison.Ordinal)) return true;
+             switch (name)
+             {
+@@ -1332,4 +1333,14 @@ namespace STL.Compiler.Native
+         private static ValueKind MachineResultKind(string name, int count)
+         {
++            if (name.StartsWith(":", StringComparison.Ordinal))
++            {
++                string[] parts = name.Split('/');
++                int register;
++                int bits = X64Emitter.RegisterWidth(parts[0], out register);
++                if (bits == 0) throw new CompilerException("Native: unsupported direct register " + parts[0], 0);
++                int arity = parts.Length == 2 && parts[1].Length == 1 ? 1 : 0;
++                if (count != arity) throw BuiltinArity(name, arity);
++                return IntegerKind("uint" + bits);
++            }
+             int expected = name == "nativeRdtsc" ? 0 :
+                 name == "memCopy" ? 3 : name.StartsWith("memStore", StringComparison.Ordinal) ? 2 : 1;
+@@ -1370,4 +1381,18 @@ namespace STL.Compiler.Native
+             var args = call.NativeArguments;
+             ValueKind result = MachineResultKind(name, args.Count);
++            if (name.StartsWith(":", StringComparison.Ordinal))
++            {
++                string[] parts = name.Split('/');
++                string sourceName = null;
++                if (args.Count == 1)
++                {
++                    MachineArgument(args[0], result, parts[0]);
++                    var rhs = args[0] as FunctionalExpression;
++                    if (rhs != null && rhs.NativeName.StartsWith(":", StringComparison.Ordinal))
++                        sourceName = rhs.NativeName;
++                }
++                emitter.DirectRegister(parts[0], parts.Length == 1 ? "" : parts[1], sourceName);
++                return result;
++            }
+             if (name == "nativeRdtsc") { emitter.MachineTimestamp(); return result; }
+             if (name == "asm64")
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 5645f94eb51b2e81d0e1b114e584c45008267d46..534b7146a4b86d5bb39b78a4eb337ae4adb61335 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -172,4 +172,5 @@ namespace STL.Compiler.Native
+             frameStart = code.Count;
+             slots = peakSlots = scratchDepth = 0;
++            directWords.Clear();
+             persistentSlots.Clear();
+             packedLocals.Clear(); packedReferences.Clear();
+@@ -439,4 +440,137 @@ namespace STL.Compiler.Native
+         }
+ 
++        // One little-endian spill word per referenced GPR, shared by its aliases.
++        // Packed offsets are fixed up after all ordinary frame slots are known.
++        private readonly Dictionary<int, int> directWords = new Dictionary<int, int>();
++
++        internal static int RegisterWidth(string name, out int reg)
++        {
++            bool wide;
++            if (MachineRegister(name, out reg, out wide)) return wide ? 64 : 32;
++            string[] low = { ":al", ":cl", ":dl", ":bl", "", "", ":sil", ":dil" };
++            string[] word = { ":ax", ":cx", ":dx", ":bx", "", "", ":si", ":di" };
++            for (int i = 0; i < 16; i++)
++            {
++                if (i == 4 || i == 5) continue;
++                reg = i;
++                if (name == (i < 8 ? low[i] : ":r" + i + "b")) return 8;
++                if (name == (i < 8 ? word[i] : ":r" + i + "w")) return 16;
++            }
++            reg = -1;
++            return 0;
++        }
++
++        private void DirectWord(int reg, bool load)
++        {
++            int offset;
++            if (!directWords.TryGetValue(reg, out offset))
++            {
++                offset = packedBytes;
++                packedBytes = checked(packedBytes + 8);
++                directWords.Add(reg, offset);
++            }
++            MachineRex(true, reg, 4);
++            Emit(load ? (byte)0x8B : (byte)0x89, (byte)(0x84 | (reg & 7) << 3), 0x24);
++            packedReferences.Add(new KeyValuePair<int, int>(code.Count, offset));
++            Int32(0);
++        }
++
++        private void DirectMove(int xmm, int reg, bool toXmm)
++        {
++            Emit(0x66);
++            MachineRex(true, xmm, reg);
++            Emit(0x0F, toXmm ? (byte)0x6E : (byte)0x7E, (byte)(0xC0 | xmm << 3 | (reg & 7)));
++        }
++
++        private static bool DirectSaved(int reg)
++        {
++            return reg == 3 || reg == 6 || reg == 7 || reg >= 12;
++        }
++
++        private void OperandPrefix(int bits, int field, int rm)
++        {
++            if (bits == 16) Emit(0x66);
++            // Force a REX prefix for low-byte SIL/DIL rather than DH/BH.
++            if (bits == 8 && field < 8 && rm < 8 && (field >= 4 || rm >= 4)) Emit(0x40);
++            else MachineRex(bits == 64, field, rm);
++        }
++
++        private void RegisterOp(int bits, int dest, string op, int src)
++        {
++            if (op == "inc" || op == "dec" || op == "neg" || op == "not")
++            {
++                int extension = op == "inc" ? 0 : op == "dec" ? 1 : op == "not" ? 2 : 3;
++                OperandPrefix(bits, 0, dest);
++                Emit((byte)((extension < 2 ? 0xFE : 0xF6) + (bits == 8 ? 0 : 1)),
++                    (byte)(0xC0 | extension << 3 | (dest & 7)));
++                return;
++            }
++            if (op == "*")
++            {
++                // Two-operand IMUL has no byte form. Compute the low product
++                // in the volatile RHS scratch register, then merge its low byte.
++                int target = bits == 8 ? src : dest;
++                int factor = bits == 8 ? dest : src;
++                OperandPrefix(bits == 8 ? 32 : bits, target, factor);
++                Emit(0x0F, 0xAF, (byte)(0xC0 | (target & 7) << 3 | (factor & 7)));
++                if (bits == 8) RegisterOp(8, dest, "=", src);
++                return;
++            }
++            int opcode;
++            switch (op)
++            {
++                case "=": opcode = 0x89; break;
++                case "+": opcode = 0x01; break;
++                case "-": opcode = 0x29; break;
++                case "&": opcode = 0x21; break;
++                case "|": opcode = 0x09; break;
++                case "^": opcode = 0x31; break;
++                case "cmp": opcode = 0x39; break;
++                default: throw MachineSyntax("unsupported register operation " + op);
++            }
++            OperandPrefix(bits, src, dest);
++            Emit((byte)(opcode - (bits == 8 ? 1 : 0)), (byte)(0xC0 | (src & 7) << 3 | (dest & 7)));
++        }
++
++        public void DirectRegister(string name, string op, string sourceName)
++        {
++            if (!registerFrame) throw MachineSyntax("direct registers require an initialized STL frame.");
++            int dest;
++            int bits = RegisterWidth(name, out dest);
++            if (bits == 0) throw MachineSyntax("unknown register " + name);
++            int src = dest == 10 ? 11 : 10;
++            int named;
++            if (sourceName != null && RegisterWidth(sourceName, out named) == bits &&
++                named != dest && !(bits == 8 && op == "*")) src = named;
++            bool binary = op.Length == 1;
++            if (DirectSaved(dest)) DirectMove(4, dest, true);
++            if (binary && DirectSaved(src)) DirectMove(5, src, true);
++            if (binary) DirectMove(0, src, false);
++            if (op != "=" || bits < 32) DirectWord(dest, true);
++            if (op.Length != 0)
++            {
++                RegisterOp(bits, dest, op, src);
++                DirectWord(dest, false);
++            }
++            if (bits < 32)
++            {
++                OperandPrefix(bits == 8 ? 8 : 32, 0, dest);
++                Emit(0x0F, bits == 8 ? (byte)0xB6 : (byte)0xB7, (byte)(0xC0 | (dest & 7)));
++                RaxToValue();
++            }
++            else
++            {
++                if (bits == 32)
++                {
++                    MachineRex(false, 0, dest);
++                    Emit(0x8B, (byte)(0xC0 | (dest & 7)));
++                    RaxToValue();
++                }
++                else DirectMove(0, dest, true);
++            }
++            if (binary && DirectSaved(src)) DirectMove(5, src, false);
++            if (DirectSaved(dest)) DirectMove(4, dest, false);
++        }
++
+         internal static int MachineBranchCode(string op)
+         {
+@@ -541,6 +675,6 @@ namespace STL.Compiler.Native
+                 foreach (string token in w)
+                 {
+-                    int r; bool wide;
+-                    if (MachineRegister(token, out r, out wide) && (r == 3 || r == 6 || r == 7 || r >= 12) && !saves.ContainsKey(r))
++                    int r;
++                    if (RegisterWidth(token, out r) != 0 && DirectSaved(r) && !saves.ContainsKey(r))
+                         saves.Add(r, NewSlot());
+                     int v = MachineXmm(token);
+@@ -580,5 +714,5 @@ namespace STL.Compiler.Native
+                 }
+                 else if (w.Length == 3 && (MachineXmm(w[0]) >= 0 || MachineXmm(w[2]) >= 0)) MachineVector(w);
+-                else EmitMachineInstruction(string.Join(" ", w));
++                else if (!EmitNarrowInstruction(w)) EmitMachineInstruction(string.Join(" ", w));
+             }
+             foreach (var item in saves) MachineFrameWord(item.Key, item.Value, true);
+@@ -644,4 +778,44 @@ namespace STL.Compiler.Native
+         }
+ 
++        private bool EmitNarrowInstruction(string[] words)
++        {
++            int dest;
++            int bits = RegisterWidth(words[0], out dest);
++            if (bits != 8 && bits != 16) return false;
++            string op = words[1];
++            bool unary = op == "inc" || op == "dec" || op == "not" || op == "neg";
++            if (words.Length != (unary ? 2 : 3)) throw MachineSyntax("invalid narrow operand count.");
++            if (unary) { RegisterOp(bits, dest, op, 0); return true; }
++            int src;
++            int width = RegisterWidth(words[2], out src);
++            if (width != 0)
++            {
++                if (width != bits) throw MachineSyntax("register widths must match.");
++                if (bits == 8 && op == "*") throw MachineSyntax("use a word register for IMUL inside asm64.");
++                RegisterOp(bits, dest, op, src);
++                return true;
++            }
++            ulong value = MachineImmediate(words[2]);
++            if (value >= (1UL << bits) && value < unchecked(0UL - (1UL << (bits - 1))))
++                throw MachineSyntax("immediate exceeds register width.");
++            int ext;
++            switch (op)
++            {
++                case "=": ext = 0; break;
++                case "+": ext = 0; break;
++                case "-": ext = 5; break;
++                case "&": ext = 4; break;
++                case "|": ext = 1; break;
++                case "^": ext = 6; break;
++                case "cmp": ext = 7; break;
++                default: throw MachineSyntax("unsupported narrow immediate operation " + op);
++            }
++            OperandPrefix(bits, 0, dest);
++            Emit((byte)((op == "=" ? 0xC6 : 0x80) + (bits == 16 ? 1 : 0)),
++                (byte)(0xC0 | ext << 3 | (dest & 7)), unchecked((byte)value));
++            if (bits == 16) Emit(unchecked((byte)(value >> 8)));
++            return true;
++        }
++
+         private void EmitMachineInstruction(string instruction)
+         {
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index 16bb220278fa5465b210d162f5a11453b9fed209..f6de5e6c50401967affde03d7b0e30408a62da90 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -71,5 +71,5 @@ namespace STL.Editor
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+-            @"(?<comment>//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))|(?<str>""(?:\\[\s\S]|[^""\\])*?(?:""|\z))|(?<reg>:(?:[er](?:[abcd]x|si|di)|r(?:[89]|1[0-5])d?|xmm[0-5])\b)|(?<num>\#[0-9a-fA-F]+|\b\d+(?:\.\d*)?)|(?<word>\b[\p{L}_][\p{L}\p{Nd}_]*\b)|(?<op>[+\-*/=<>!&|^~\[\]{}(),.`])",
++            @"(?<comment>//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))|(?<str>""(?:\\[\s\S]|[^""\\])*?(?:""|\z))|(?<reg>:(?:[er]?(?:[abcd]x|si|di)|[abcd]l|[sd]il|r(?:[89]|1[0-5])[bwd]?|xmm[0-5])\b)|(?<num>\#[0-9a-fA-F]+|\b\d+(?:\.\d*)?)|(?<word>\b[\p{L}_][\p{L}\p{Nd}_]*\b)|(?<op>[+\-*/=<>!&|^~\[\]{}(),.`])",
+             RegexOptions.Compiled);
+ 
+diff --git a/STL/Parser/Parser.cs b/STL/Parser/Parser.cs
+index 3d5b4e31088f135ba125e8c63709f6ce3ecfaf93..26c81d9079c933d76e79cc87e464b9dd15d27e9a 100644
+--- a/STL/Parser/Parser.cs
++++ b/STL/Parser/Parser.cs
+@@ -144,4 +144,5 @@ namespace STL.Parser
+         private Statement AssigmentStatement()
+         {
++            if (Check(TokenType.Colon)) return DirectRegisterStatement();
+             Token current = Get(0); // var name
+ 
+@@ -461,4 +462,32 @@ namespace STL.Parser
+         }
+ 
++        private string DirectRegisterName()
++        {
++            Consume(TokenType.Colon);
++            return ":" + Consume(TokenType.Word).GetText();
++        }
++
++        private Statement DirectRegisterStatement()
++        {
++            string name = DirectRegisterName();
++            string op;
++            if (Match(TokenType.EQ)) op = "=";
++            else if (Match(TokenType.Plus) || Match(TokenType.PlusEQ)) op = "+";
++            else if (Match(TokenType.Minus) || Match(TokenType.MinusEQ)) op = "-";
++            else if (Match(TokenType.Star) || Match(TokenType.StarEQ)) op = "*";
++            else if (Match(TokenType.AMP) || Match(TokenType.AMPEQ)) op = "&";
++            else if (Match(TokenType.BAR) || Match(TokenType.BAREQ)) op = "|";
++            else if (Match(TokenType.CARET) || Match(TokenType.CARETEQ)) op = "^";
++            else if (Match(TokenType.PlusPlus)) op = "inc";
++            else if (Match(TokenType.MinusMinus)) op = "dec";
++            else if (Check(TokenType.Word) && (Get(0).GetText() == "inc" || Get(0).GetText() == "dec" ||
++                     Get(0).GetText() == "not" || Get(0).GetText() == "neg"))
++                op = Consume(TokenType.Word).GetText();
++            else throw new StlException(StlErrorKind.Syntax, "Expected a register assignment or operation after " + name, sourceFile, pos);
++            var call = new FunctionalExpression(name + "/" + op);
++            if (op.Length == 1) call.AddArguments(Expression());
++            return new FunctionalStatement(call);
++        }
++
+         private bool MachineBlockStart()
+         {
+@@ -767,4 +796,5 @@ namespace STL.Parser
+         private Expression Primary()
+         {
++            if (Check(TokenType.Colon)) return new FunctionalExpression(DirectRegisterName());
+             if (MachineBlockStart()) return MachineZeroBlock();
+             Token current = Get(0);
+diff --git a/docs/STL-NATIVE-MACHINE.md b/docs/STL-NATIVE-MACHINE.md
+index a46a067c4f49e144fa24741938df2e4c77d1c89d..9b0a784e5689a4a80f1b6b8724fc5fccd97d5ff0 100644
+--- a/docs/STL-NATIVE-MACHINE.md
++++ b/docs/STL-NATIVE-MACHINE.md
+@@ -1,3 +1,3 @@
+-# STL native machine control — stage 2
++# STL native machine control — stage 3
+ 
+ Apply after removal of the legacy low-level emulator. These intrinsics exist
+@@ -111,2 +111,59 @@ interpreter path must reject the native-only calls. Check F6 and Shift+F5.
+ The test script covers positive and negative cases; it has not been run on
+ Windows in the patch generation environment.
++
++## Stage 3 — direct register statements and expressions
++
++Requires the machine control and blocks stages. Compile with Native x64.
++The interpreter rejects direct register accesses.
++
++    x = int32 100
++    :eax = x
++    :ebx = 50
++    :eax + :ebx
++    result = :eax
++    writeln result
++
++    :ecx = 0
++    while :ecx < 3 {
++        writeln :ecx
++        :ecx + 1
++    }
++
++The output is 150 followed by 0, 1 and 2. As a statement, `:eax + :ebx`
++updates EAX. Inside an expression, `writeln :eax + :ebx` computes an ordinary
++STL sum without changing either register. An assignment or updating operation
++takes the entire expression to its right. Use parentheses to clarify grouping.
++
++| Bits | Names | Read type |
++|---|---|---|
++| 64 | rax rbx rcx rdx rsi rdi r8..r15 | uint64 |
++| 32 | eax ebx ecx edx esi edi r8d..r15d | uint32 |
++| 16 | ax bx cx dx si di r8w..r15w | uint16 |
++| 8 | al bl cl dl sil dil r8b..r15b | uint8 |
++
++Prefix each name with a colon. High bytes AH/BH/CH/DH, stack and frame
++pointers are excluded. Use asm64 blocks for vectors, flags and jumps.
++
++- Direct operations support =, +, -, *, &, |, ^, their compound forms
++  (+= etc.), postfix ++ and --, inc, dec, not and neg.
++- Right operands must fit the unsigned destination width. Use typed literals
++  such as `uint64 18446744073709551615` for large exact values. Negative
++  inputs and fractions fail conversion. Direct arithmetic wraps at the
++  destination width. Ordinary STL expressions retain their checked rules.
++  Compare a 64-bit register with an explicitly unsigned value, e.g.
++  `:rax < uint64 100`, to avoid mixed signed/unsigned arithmetic.
++- Each referenced register family gets one zero-initialized 8-byte slot
++  in the numeric part of the current native frame. The emitter reloads the
++  named CPU register for operations and saves the result between statements.
++  Values survive calls and loops. Each invocation has its own slots.
++  This does not pin the register across STL operations or preserve CPU flags.
++  Rootless parallel worker frames do not support this syntax.
++- Byte and word writes preserve upper bits. A 32-bit write clears bits 32..63.
++  A byte multiply uses a wider scratch product and merges the low byte.
++- An asm64 block has independent state. Pass values explicitly, e.g.
++  `:rax = asm64(:rax) { :rax rol 1 }`. In blocks, narrow registers support
++  moves, addition, subtraction, bitwise operations, cmp, inc, dec, neg, not
++  and 16-bit register-to-register multiplication. Register widths must match.
++
++Run tests/NativeMachineSmoke.ps1 as above. It now also checks
++tests/NativeDirectRegisters.stl and tests/NativeDirectRegisters.expected.txt.
+diff --git a/tests/NativeDirectRegisters.expected.txt b/tests/NativeDirectRegisters.expected.txt
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ccfb052bd320403ed43817c046160c68c173499
+--- /dev/null
++++ b/tests/NativeDirectRegisters.expected.txt
+@@ -0,0 +1,21 @@
++0
++30
++7
++30
++150
++0
++1
++2
++18446744073709551360
++18446744073709486080
++12
++0
++0
++144
++4
++66
++4
++4660
++0
++42
++40
+diff --git a/tests/NativeDirectRegisters.stl b/tests/NativeDirectRegisters.stl
+new file mode 100644
+index 0000000000000000000000000000000000000000..5b780700567099c5905eecaab51544524c792123
+--- /dev/null
++++ b/tests/NativeDirectRegisters.stl
+@@ -0,0 +1,57 @@
++// Register state is local to each function invocation.
++function directExample(n) {
++    :eax = n
++    :eax + 1
++    return :eax
++}
++
++writeln :rax
++:eax = 10
++:ebx = 20
++:eax + :ebx
++writeln :eax
++writeln directExample(6)
++writeln :eax
++x = int32 100
++:eax = x
++:eax + 50
++result = :eax
++writeln result
++
++:ecx = 0
++while :ecx < 3 {
++    writeln :ecx
++    :ecx + 1
++}
++:rax = uint64 18446744073709551615
++:al = 0
++writeln :rax
++:ax = 0
++writeln :rax
++:eax = 12
++writeln :rax
++:al = 255
++:al++
++writeln :al
++:r15w = 65535
++:r15w += 1
++writeln :r15
++:sil = 200
++:dil = 2
++:sil * :dil
++writeln :sil
++:r8b = 7
++:r9b = 3
++:r8b ^ :r9b
++writeln :r8b
++:r10 = uint64 70
++:r11 = uint64 4
++:r10 - :r11
++writeln :r10
++writeln :r11
++writeln asm64 { :rax = 0 :ax = #1200 :bl = 52 :al + :bl }
++writeln :eax
++:bx = 8
++:bx *= 5
++writeln :bx + 2
++writeln :bx
+diff --git a/tests/NativeMachineSmoke.ps1 b/tests/NativeMachineSmoke.ps1
+index 5bec6b3dab52dc4d79fc888b8449d95b524321f9..eb683613555604a08e8192b871690ae55ed12198 100644
+--- a/tests/NativeMachineSmoke.ps1
++++ b/tests/NativeMachineSmoke.ps1
+@@ -46,4 +46,9 @@ try {
+     Test-Run $source $expected
+     Write-Host 'PASS asm64 blocks, local jumps, scratch slots, SSE2 and memory integration'
++    $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'NativeDirectRegisters.stl')
++    $expected = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'NativeDirectRegisters.expected.txt')).Trim() -replace "`r`n","`n"
++    Test-Run $source $expected
++    Write-Host 'PASS direct registers, aliases, arithmetic, calls, loops and expressions'
++    Test-Run ':al = uint16 256' 'integer overflow' 2
+     Test-Run 'writeln memLoad8(0)' 'null address' 2
+     Test-Run 'writeln memAlloc(0)' 'zero size' 2
+@@ -52,5 +57,9 @@ try {
+     $result = $service.GetType().GetMethod('Execute').Invoke($service, [object[]]@('writeln asm64(0 ":rax = 1")', $root, '<main>', $false))
+     if ($null -eq $result.GetType().GetProperty('Error').GetValue($result, $null)) { throw 'Interpreter incorrectly accepted native-only code.' }
+-    foreach ($bad in @('writeln asm64(0 ":rsp = 1")','writeln asm64(0 ":rbp = 1")',
++    $result = $service.GetType().GetMethod('Execute').Invoke($service, [object[]]@(':eax = 1 writeln :eax', $root, '<main>', $false))
++    if ($null -eq $result.GetType().GetProperty('Error').GetValue($result, $null)) { throw 'Interpreter accepted direct registers.' }
++    foreach ($bad in @(':rsp = 1','writeln :rbp',':ah = 1',':xmm0 = 1',':bad = 2',
++        'writeln asm64 { :al = 256 }','writeln asm64 { :ax + :bl }',
++        'writeln asm64(0 ":rsp = 1")','writeln asm64(0 ":rbp = 1")',
+         'writeln asm64 { jmp missing }','writeln asm64 { label again label again }',
+         'writeln asm64 { :rax spill 32 }','writeln asm64 { :eax restore 1 }',

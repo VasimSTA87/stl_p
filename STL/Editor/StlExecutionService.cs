@@ -46,7 +46,6 @@ namespace STL.Editor
                 Variables.Reset();
                 Functions.Reset();
                 Structures.Reset();
-                LowLevelRuntime.Reset();
                 ImportStatement.BaseDirectory = string.IsNullOrEmpty(baseDirectory)
                     ? AppDomain.CurrentDomain.BaseDirectory
                     : baseDirectory;

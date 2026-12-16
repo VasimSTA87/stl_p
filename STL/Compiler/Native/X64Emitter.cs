@@ -171,6 +171,7 @@ namespace STL.Compiler.Native
             if (frameStart >= 0) throw new InvalidOperationException("Previous frame is open.");
             frameStart = code.Count;
             slots = peakSlots = scratchDepth = 0;
+            directWords.Clear();
             persistentSlots.Clear();
             packedLocals.Clear(); packedReferences.Clear();
             packedBytes = 0; flagByte = 0; nextFlagBit = 8;
@@ -358,6 +359,559 @@ namespace STL.Compiler.Native
         public void LoadInteger(ulong value)
         {
             Emit(0x48, 0xB8); Int64(unchecked((long)value)); RaxToValue();
+        }
+
+        // Unmanaged memory belongs to the program, not the STL heap/GC.
+        // The address and all payloads travel as exact uint64 machine words.
+        public void MachineAlloc()
+        {
+            ValueToRax();
+            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "memAlloc: zero size");
+            CompareRaxConstant(64UL * 1024 * 1024);
+            RuntimeCheck(0x86, "memAlloc: size exceeds 64 MiB");
+            Emit(0x48, 0x89, 0xC2); // mov rdx,rax
+            Emit(0xB9); Int32(1);   // mov ecx,1
+            CallImport(PeWriter.CallocIat);
+            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "memAlloc: allocation failed");
+            RaxToValue();
+        }
+
+        public void MachineFree()
+        {
+            ValueToRax();
+            Emit(0x48, 0x89, 0xC1); // mov rcx,rax
+            CallImport(PeWriter.FreeIat);
+            LoadNumber(0);
+        }
+
+        public void MachineLoad(int width)
+        {
+            ValueToRax();
+            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "memLoad: null address");
+            switch (width)
+            {
+                case 8: Emit(0x0F, 0xB6, 0x00); break; // movzx eax,byte [rax]
+                case 16: Emit(0x0F, 0xB7, 0x00); break;
+                case 32: Emit(0x8B, 0x00); break;
+                case 64: Emit(0x48, 0x8B, 0x00); break;
+                default: throw new InvalidOperationException("Invalid machine width.");
+            }
+            RaxToValue();
+        }
+
+        public void MachineStore(int addressSlot, int width)
+        {
+            ValueToRax();
+            LoadPointerRcx(addressSlot);
+            Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, "memStore: null address");
+            switch (width)
+            {
+                case 8: Emit(0x88, 0x01); break; // mov [rcx],al
+                case 16: Emit(0x66, 0x89, 0x01); break;
+                case 32: Emit(0x89, 0x01); break;
+                case 64: Emit(0x48, 0x89, 0x01); break;
+                default: throw new InvalidOperationException("Invalid machine width.");
+            }
+            RaxToValue();
+        }
+
+        public void MachineCopy(int destinationSlot, int sourceSlot)
+        {
+            ValueToRax();
+            CompareRaxConstant(64UL * 1024 * 1024);
+            RuntimeCheck(0x86, "memCopy: size exceeds 64 MiB");
+            Emit(0x49, 0x89, 0xC0); // mov r8,rax (byte count)
+            LoadPointerRcx(destinationSlot);
+            Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, "memCopy: null destination");
+            LoadPointerRdx(sourceSlot);
+            Emit(0x48, 0x85, 0xD2); RuntimeCheck(0x85, "memCopy: null source");
+            CallImport(PeWriter.MemmoveIat);
+            RaxToValue();
+        }
+
+        public void MachineTimestamp()
+        {
+            Emit(0x0F, 0xAE, 0xE8); // lfence
+            Emit(0x0F, 0x31);       // rdtsc
+            Emit(0x48, 0xC1, 0xE2, 0x20);
+            Emit(0x48, 0x09, 0xD0);
+            Emit(0x0F, 0xAE, 0xE8); // lfence
+            RaxToValue();
+        }
+
+        // One little-endian spill word per referenced GPR, shared by its aliases.
+        // Packed offsets are fixed up after all ordinary frame slots are known.
+        private readonly Dictionary<int, int> directWords = new Dictionary<int, int>();
+
+        internal static int RegisterWidth(string name, out int reg)
+        {
+            bool wide;
+            if (MachineRegister(name, out reg, out wide)) return wide ? 64 : 32;
+            string[] low = { ":al", ":cl", ":dl", ":bl", "", "", ":sil", ":dil" };
+            string[] word = { ":ax", ":cx", ":dx", ":bx", "", "", ":si", ":di" };
+            for (int i = 0; i < 16; i++)
+            {
+                if (i == 4 || i == 5) continue;
+                reg = i;
+                if (name == (i < 8 ? low[i] : ":r" + i + "b")) return 8;
+                if (name == (i < 8 ? word[i] : ":r" + i + "w")) return 16;
+            }
+            reg = -1;
+            return 0;
+        }
+
+        private void DirectWord(int reg, bool load)
+        {
+            int offset;
+            if (!directWords.TryGetValue(reg, out offset))
+            {
+                offset = packedBytes;
+                packedBytes = checked(packedBytes + 8);
+                directWords.Add(reg, offset);
+            }
+            MachineRex(true, reg, 4);
+            Emit(load ? (byte)0x8B : (byte)0x89, (byte)(0x84 | (reg & 7) << 3), 0x24);
+            packedReferences.Add(new KeyValuePair<int, int>(code.Count, offset));
+            Int32(0);
+        }
+
+        private void DirectMove(int xmm, int reg, bool toXmm)
+        {
+            Emit(0x66);
+            MachineRex(true, xmm, reg);
+            Emit(0x0F, toXmm ? (byte)0x6E : (byte)0x7E, (byte)(0xC0 | xmm << 3 | (reg & 7)));
+        }
+
+        private static bool DirectSaved(int reg)
+        {
+            return reg == 3 || reg == 6 || reg == 7 || reg >= 12;
+        }
+
+        private void OperandPrefix(int bits, int field, int rm)
+        {
+            if (bits == 16) Emit(0x66);
+            // Force a REX prefix for low-byte SIL/DIL rather than DH/BH.
+            if (bits == 8 && field < 8 && rm < 8 && (field >= 4 || rm >= 4)) Emit(0x40);
+            else MachineRex(bits == 64, field, rm);
+        }
+
+        private void RegisterOp(int bits, int dest, string op, int src)
+        {
+            if (op == "inc" || op == "dec" || op == "neg" || op == "not")
+            {
+                int extension = op == "inc" ? 0 : op == "dec" ? 1 : op == "not" ? 2 : 3;
+                OperandPrefix(bits, 0, dest);
+                Emit((byte)((extension < 2 ? 0xFE : 0xF6) + (bits == 8 ? 0 : 1)),
+                    (byte)(0xC0 | extension << 3 | (dest & 7)));
+                return;
+            }
+            if (op == "*")
+            {
+                // Two-operand IMUL has no byte form. Compute the low product
+                // in the volatile RHS scratch register, then merge its low byte.
+                int target = bits == 8 ? src : dest;
+                int factor = bits == 8 ? dest : src;
+                OperandPrefix(bits == 8 ? 32 : bits, target, factor);
+                Emit(0x0F, 0xAF, (byte)(0xC0 | (target & 7) << 3 | (factor & 7)));
+                if (bits == 8) RegisterOp(8, dest, "=", src);
+                return;
+            }
+            int opcode;
+            switch (op)
+            {
+                case "=": opcode = 0x89; break;
+                case "+": opcode = 0x01; break;
+                case "-": opcode = 0x29; break;
+                case "&": opcode = 0x21; break;
+                case "|": opcode = 0x09; break;
+                case "^": opcode = 0x31; break;
+                case "cmp": opcode = 0x39; break;
+                default: throw MachineSyntax("unsupported register operation " + op);
+            }
+            OperandPrefix(bits, src, dest);
+            Emit((byte)(opcode - (bits == 8 ? 1 : 0)), (byte)(0xC0 | (src & 7) << 3 | (dest & 7)));
+        }
+
+        public void DirectRegister(string name, string op, string sourceName)
+        {
+            if (!registerFrame) throw MachineSyntax("direct registers require an initialized STL frame.");
+            int dest;
+            int bits = RegisterWidth(name, out dest);
+            if (bits == 0) throw MachineSyntax("unknown register " + name);
+            int src = dest == 10 ? 11 : 10;
+            int named;
+            if (sourceName != null && RegisterWidth(sourceName, out named) == bits &&
+                named != dest && !(bits == 8 && op == "*")) src = named;
+            bool binary = op.Length == 1;
+            if (DirectSaved(dest)) DirectMove(4, dest, true);
+            if (binary && DirectSaved(src)) DirectMove(5, src, true);
+            if (binary) DirectMove(0, src, false);
+            if (op != "=" || bits < 32) DirectWord(dest, true);
+            if (op.Length != 0)
+            {
+                RegisterOp(bits, dest, op, src);
+                DirectWord(dest, false);
+            }
+            if (bits < 32)
+            {
+                OperandPrefix(bits == 8 ? 8 : 32, 0, dest);
+                Emit(0x0F, bits == 8 ? (byte)0xB6 : (byte)0xB7, (byte)(0xC0 | (dest & 7)));
+                RaxToValue();
+            }
+            else
+            {
+                if (bits == 32)
+                {
+                    MachineRex(false, 0, dest);
+                    Emit(0x8B, (byte)(0xC0 | (dest & 7)));
+                    RaxToValue();
+                }
+                else DirectMove(0, dest, true);
+            }
+            if (binary && DirectSaved(src)) DirectMove(5, src, false);
+            if (DirectSaved(dest)) DirectMove(4, dest, false);
+        }
+
+        internal static int MachineBranchCode(string op)
+        {
+            switch (op)
+            {
+                case "jmp": return 0;
+                case "je": case "jz": return 0x84;
+                case "jne": case "jnz": return 0x85;
+                case "jb": case "jc": return 0x82;
+                case "jae": case "jnc": return 0x83;
+                case "jbe": return 0x86;
+                case "ja": return 0x87;
+                case "jl": return 0x8C;
+                case "jge": return 0x8D;
+                case "jle": return 0x8E;
+                case "jg": return 0x8F;
+                case "jo": return 0x80;
+                case "jno": return 0x81;
+                case "js": return 0x88;
+                case "jns": return 0x89;
+                default: return -1;
+            }
+        }
+
+        private void MachineFrameWord(int reg, int offset, bool read)
+        {
+            MachineRex(true, reg, 4);
+            Emit(read ? (byte)0x8B : (byte)0x89, (byte)(0x84 | (reg & 7) << 3), 0x24);
+            Int32(offset);
+        }
+
+        private static int MachineXmm(string token)
+        {
+            if (token.Length == 5 && token.StartsWith(":xmm", StringComparison.Ordinal) &&
+                token[4] >= '0' && token[4] <= '5') return token[4] - '0';
+            return -1;
+        }
+
+        private void MachineVector(string[] w)
+        {
+            int dst = MachineXmm(w[0]), src = MachineXmm(w[2]);
+            if (dst >= 0 && src >= 0)
+            {
+                int opcode;
+                switch (w[1])
+                {
+                    case "=": opcode = 0x6F; break;
+                    case "paddb": opcode = 0xFC; break;
+                    case "paddw": opcode = 0xFD; break;
+                    case "paddd": opcode = 0xFE; break;
+                    case "paddq": opcode = 0xD4; break;
+                    case "psubb": opcode = 0xF8; break;
+                    case "psubw": opcode = 0xF9; break;
+                    case "psubd": opcode = 0xFA; break;
+                    case "psubq": opcode = 0xFB; break;
+                    case "^": opcode = 0xEF; break;
+                    case "&": opcode = 0xDB; break;
+                    case "|": opcode = 0xEB; break;
+                    case "unpackq": opcode = 0x6C; break;
+                    case "highq": opcode = 0x6D; break;
+                    default: throw MachineSyntax("invalid SSE2 operation.");
+                }
+                Emit(0x66, 0x0F, (byte)opcode, (byte)(0xC0 | dst << 3 | src));
+                return;
+            }
+            int reg; bool wide;
+            if (w[1] != "=" || !MachineRegister(dst >= 0 ? w[2] : w[0], out reg, out wide) || !wide)
+                throw MachineSyntax("MOVQ requires a 64-bit register.");
+            int xmm = dst >= 0 ? dst : src;
+            Emit(0x66); MachineRex(true, xmm, reg);
+            Emit(0x0F, dst >= 0 ? (byte)0x6E : (byte)0x7E, (byte)(0xC0 | xmm << 3 | (reg & 7)));
+        }
+
+        public void MachineAsm(IList<string> instructions)
+        {
+            EmitScratchCase(() => EmitMachineBlock(instructions));
+        }
+
+        private void EmitMachineBlock(IList<string> instructions)
+        {
+            var labels = new Dictionary<string, Label>(StringComparer.Ordinal);
+            var saves = new SortedDictionary<int, int>();
+            var scratch = new SortedDictionary<int, int>();
+            var vectors = new SortedSet<int>();
+            var lines = new List<string[]>();
+            foreach (string instruction in instructions)
+            {
+                string[] w = instruction.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+                if (w.Length < 2 || w.Length > 3) throw MachineSyntax("invalid instruction: " + instruction);
+                lines.Add(w);
+                if (w[0] == "label" || MachineBranchCode(w[0]) >= 0)
+                {
+                    if (w.Length != 2 || !char.IsLetter(w[1][0])) throw MachineSyntax("invalid local label.");
+                    foreach (char c in w[1]) if (!char.IsLetterOrDigit(c) && c != '_') throw MachineSyntax("invalid label name.");
+                    if (w[0] == "label")
+                    {
+                        if (labels.ContainsKey(w[1])) throw MachineSyntax("duplicate label " + w[1]);
+                        labels.Add(w[1], new Label());
+                    }
+                    continue;
+                }
+                foreach (string token in w)
+                {
+                    int r;
+                    if (RegisterWidth(token, out r) != 0 && DirectSaved(r) && !saves.ContainsKey(r))
+                        saves.Add(r, NewSlot());
+                    int v = MachineXmm(token);
+                    if (v >= 0) vectors.Add(v);
+                }
+                if (w[1] == "spill" || w[1] == "restore")
+                {
+                    int slot;
+                    if (w.Length != 3 || !int.TryParse(w[2], System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out slot) || slot > 31)
+                        throw MachineSyntax("expected stack slot 0..31.");
+                    if (!scratch.ContainsKey(slot)) scratch.Add(slot, NewSlot());
+                }
+            }
+            ValueToRax();
+            foreach (var item in saves) MachineFrameWord(item.Key, item.Value, false);
+            foreach (var item in saves) MachineMovImmediate(item.Key, true, 0);
+            foreach (int r in new[] { 1, 2, 8, 9, 10, 11 }) MachineMovImmediate(r, true, 0);
+            foreach (int v in vectors) Emit(0x66, 0x0F, 0xEF, (byte)(0xC0 | v << 3 | v));
+            foreach (var item in scratch) MachineFrameWord(1, item.Value, false);
+            Emit(0x48, 0x85, 0xC0);
+            foreach (string[] w in lines)
+            {
+                int branch = MachineBranchCode(w[0]);
+                if (w[0] == "label") Mark(labels[w[1]]);
+                else if (branch >= 0)
+                {
+                    Label target;
+                    if (!labels.TryGetValue(w[1], out target)) throw MachineSyntax("unknown label " + w[1]);
+                    if (branch == 0) Jump(target); else JumpCondition((byte)branch, target);
+                }
+                else if (w[1] == "spill" || w[1] == "restore")
+                {
+                    int r; bool wide;
+                    if (!MachineRegister(w[0], out r, out wide) || !wide) throw MachineSyntax("stack slots require a 64-bit register.");
+                    MachineFrameWord(r, scratch[int.Parse(w[2], System.Globalization.CultureInfo.InvariantCulture)], w[1] == "restore");
+                }
+                else if (w.Length == 3 && (MachineXmm(w[0]) >= 0 || MachineXmm(w[2]) >= 0)) MachineVector(w);
+                else if (!EmitNarrowInstruction(w)) EmitMachineInstruction(string.Join(" ", w));
+            }
+            foreach (var item in saves) MachineFrameWord(item.Key, item.Value, true);
+            RaxToValue();
+        }
+
+        private static CompilerException MachineSyntax(string message)
+        { return new CompilerException("Native asm64: " + message, 0); }
+
+        private static bool MachineRegister(string text, out int register, out bool wide)
+        {
+            register = -1; wide = true;
+            switch (text)
+            {
+                case ":rbx": register = 3; break; case ":ebx": register = 3; wide = false; break;
+                case ":rsi": register = 6; break; case ":esi": register = 6; wide = false; break;
+                case ":rdi": register = 7; break; case ":edi": register = 7; wide = false; break;
+                case ":r12": register = 12; break; case ":r12d": register = 12; wide = false; break;
+                case ":r13": register = 13; break; case ":r13d": register = 13; wide = false; break;
+                case ":r14": register = 14; break; case ":r14d": register = 14; wide = false; break;
+                case ":r15": register = 15; break; case ":r15d": register = 15; wide = false; break;
+                case ":rax": register = 0; break; case ":eax": register = 0; wide = false; break;
+                case ":rcx": register = 1; break; case ":ecx": register = 1; wide = false; break;
+                case ":rdx": register = 2; break; case ":edx": register = 2; wide = false; break;
+                case ":r8": register = 8; break; case ":r8d": register = 8; wide = false; break;
+                case ":r9": register = 9; break; case ":r9d": register = 9; wide = false; break;
+                case ":r10": register = 10; break; case ":r10d": register = 10; wide = false; break;
+                case ":r11": register = 11; break; case ":r11d": register = 11; wide = false; break;
+            }
+            return register >= 0;
+        }
+
+        private static ulong MachineImmediate(string text)
+        {
+            var culture = System.Globalization.CultureInfo.InvariantCulture;
+            ulong result;
+            long signed;
+            if (text.StartsWith("#", StringComparison.Ordinal) || text.StartsWith("0x", StringComparison.Ordinal))
+            {
+                if (ulong.TryParse(text.Substring(text[0] == '#' ? 1 : 2), System.Globalization.NumberStyles.AllowHexSpecifier, culture, out result))
+                    return result;
+            }
+            else if (ulong.TryParse(text, System.Globalization.NumberStyles.None, culture, out result)) return result;
+            else if (long.TryParse(text, System.Globalization.NumberStyles.AllowLeadingSign, culture, out signed)) return unchecked((ulong)signed);
+            throw MachineSyntax("invalid integer operand '" + text + "'.");
+        }
+
+        private void MachineRex(bool wide, int reg, int rm)
+        {
+            int rex = 0x40 | (wide ? 8 : 0) | (reg >= 8 ? 4 : 0) | (rm >= 8 ? 1 : 0);
+            if (rex != 0x40) Emit((byte)rex);
+        }
+
+        private static bool MachineFits32(ulong bits)
+        { return bits <= uint.MaxValue || bits == unchecked((ulong)(long)(int)bits); }
+
+        private void MachineMovImmediate(int reg, bool wide, ulong bits)
+        {
+            if (!wide && !MachineFits32(bits)) throw MachineSyntax("immediate exceeds 32 bits.");
+            MachineRex(wide, 0, reg);
+            Emit((byte)(0xB8 + (reg & 7)));
+            if (wide) Int64(unchecked((long)bits)); else Int32(unchecked((int)bits));
+        }
+
+        private bool EmitNarrowInstruction(string[] words)
+        {
+            int dest;
+            int bits = RegisterWidth(words[0], out dest);
+            if (bits != 8 && bits != 16) return false;
+            string op = words[1];
+            bool unary = op == "inc" || op == "dec" || op == "not" || op == "neg";
+            if (words.Length != (unary ? 2 : 3)) throw MachineSyntax("invalid narrow operand count.");
+            if (unary) { RegisterOp(bits, dest, op, 0); return true; }
+            int src;
+            int width = RegisterWidth(words[2], out src);
+            if (width != 0)
+            {
+                if (width != bits) throw MachineSyntax("register widths must match.");
+                if (bits == 8 && op == "*") throw MachineSyntax("use a word register for IMUL inside asm64.");
+                RegisterOp(bits, dest, op, src);
+                return true;
+            }
+            ulong value = MachineImmediate(words[2]);
+            if (value >= (1UL << bits) && value < unchecked(0UL - (1UL << (bits - 1))))
+                throw MachineSyntax("immediate exceeds register width.");
+            int ext;
+            switch (op)
+            {
+                case "=": ext = 0; break;
+                case "+": ext = 0; break;
+                case "-": ext = 5; break;
+                case "&": ext = 4; break;
+                case "|": ext = 1; break;
+                case "^": ext = 6; break;
+                case "cmp": ext = 7; break;
+                default: throw MachineSyntax("unsupported narrow immediate operation " + op);
+            }
+            OperandPrefix(bits, 0, dest);
+            Emit((byte)((op == "=" ? 0xC6 : 0x80) + (bits == 16 ? 1 : 0)),
+                (byte)(0xC0 | ext << 3 | (dest & 7)), unchecked((byte)value));
+            if (bits == 16) Emit(unchecked((byte)(value >> 8)));
+            return true;
+        }
+
+        private void EmitMachineInstruction(string instruction)
+        {
+            string[] words = instruction.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+            int dest; bool wide;
+            if (words.Length < 2 || words.Length > 3 || !MachineRegister(words[0], out dest, out wide))
+                throw MachineSyntax("expected a supported :register and an operation: " + instruction);
+            string op = words[1];
+            if (words.Length == 2)
+            {
+                if (op == "bswap")
+                {
+                    MachineRex(wide, 0, dest);
+                    Emit(0x0F, (byte)(0xC8 + (dest & 7)));
+                    return;
+                }
+                if (op == "inc" || op == "dec")
+                {
+                    MachineRex(wide, 0, dest);
+                    Emit(0xFF, (byte)((op == "inc" ? 0xC0 : 0xC8) | (dest & 7)));
+                    return;
+                }
+                int ext = op == "not" ? 2 : op == "neg" ? 3 : -1;
+                if (ext < 0) throw MachineSyntax("expected not, neg, inc, dec or bswap.");
+                MachineRex(wide, 0, dest);
+                Emit(0xF7, (byte)(0xC0 | ext << 3 | (dest & 7)));
+                return;
+            }
+            string rhs = words[2];
+            if (op == "=" && dest == 0)
+            {
+                int flag = rhs == "zf" ? 0x94 : rhs == "cf" ? 0x92 : rhs == "sf" ? 0x98 : rhs == "of" ? 0x90 : -1;
+                if (flag >= 0)
+                {
+                    Emit(0x0F, (byte)flag, 0xC0); // setcc al
+                    Emit(0x0F, 0xB6, 0xC0);     // movzx eax,al
+                    return;
+                }
+            }
+            int src; bool sourceWide;
+            bool isRegister = MachineRegister(rhs, out src, out sourceWide);
+            if (isRegister && sourceWide != wide) throw MachineSyntax("register widths must match.");
+            if (op == "*")
+            {
+                if (isRegister)
+                {
+                    MachineRex(wide, dest, src);
+                    Emit(0x0F, 0xAF, (byte)(0xC0 | (dest & 7) << 3 | (src & 7)));
+                }
+                else
+                {
+                    ulong factor = MachineImmediate(rhs);
+                    if (wide ? factor != unchecked((ulong)(long)(int)factor) : !MachineFits32(factor))
+                        throw MachineSyntax("IMUL immediate out of range.");
+                    MachineRex(wide, dest, dest);
+                    Emit(0x69, (byte)(0xC0 | (dest & 7) * 9)); Int32(unchecked((int)factor));
+                }
+                return;
+            }
+            if (op == "<<" || op == ">>" || op == "rol" || op == "ror" || op == "sar")
+            {
+                if (isRegister) throw MachineSyntax("shift count must be an immediate.");
+                ulong count = MachineImmediate(rhs);
+                if (count >= (wide ? 64UL : 32UL)) throw MachineSyntax("shift count out of range.");
+                int shift = op == "rol" ? 0 : op == "ror" ? 1 : op == "sar" ? 7 : op == "<<" ? 4 : 5;
+                MachineRex(wide, 0, dest); Emit(0xC1, (byte)(0xC0 | shift << 3 | (dest & 7)), (byte)count);
+                return;
+            }
+            if (op == "=" && !isRegister) { MachineMovImmediate(dest, wide, MachineImmediate(rhs)); return; }
+            int opcode, extension;
+            switch (op)
+            {
+                case "=": opcode = 0x89; extension = -1; break;
+                case "+": opcode = 0x01; extension = 0; break;
+                case "-": opcode = 0x29; extension = 5; break;
+                case "&": opcode = 0x21; extension = 4; break;
+                case "|": opcode = 0x09; extension = 1; break;
+                case "^": opcode = 0x31; extension = 6; break;
+                case "adc": opcode = 0x11; extension = 2; break;
+                case "sbb": opcode = 0x19; extension = 3; break;
+                case "cmp": opcode = 0x39; extension = 7; break;
+                default: throw MachineSyntax("unsupported operation '" + op + "'.");
+            }
+            if (isRegister)
+            {
+                MachineRex(wide, src, dest);
+                Emit((byte)opcode, (byte)(0xC0 | (src & 7) << 3 | (dest & 7)));
+            }
+            else
+            {
+                ulong bits = MachineImmediate(rhs);
+                if (wide ? bits != unchecked((ulong)(long)(int)bits) : !MachineFits32(bits))
+                    throw MachineSyntax("arithmetic immediate must fit an imm32; load a register for larger values.");
+                MachineRex(wide, 0, dest);
+                Emit(0x81, (byte)(0xC0 | extension << 3 | (dest & 7))); Int32(unchecked((int)bits));
+            }
         }
 
         private void ValueToRax() { Emit(0x66, 0x48, 0x0F, 0x7E, 0xC0); }

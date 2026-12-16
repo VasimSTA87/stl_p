@@ -1,0 +1,57 @@
+// Register state is local to each function invocation.
+function directExample(n) {
+    :eax = n
+    :eax + 1
+    return :eax
+}
+
+writeln :rax
+:eax = 10
+:ebx = 20
+:eax + :ebx
+writeln :eax
+writeln directExample(6)
+writeln :eax
+x = int32 100
+:eax = x
+:eax + 50
+result = :eax
+writeln result
+
+:ecx = 0
+while :ecx < 3 {
+    writeln :ecx
+    :ecx + 1
+}
+:rax = uint64 18446744073709551615
+:al = 0
+writeln :rax
+:ax = 0
+writeln :rax
+:eax = 12
+writeln :rax
+:al = 255
+:al++
+writeln :al
+:r15w = 65535
+:r15w += 1
+writeln :r15
+:sil = 200
+:dil = 2
+:sil * :dil
+writeln :sil
+:r8b = 7
+:r9b = 3
+:r8b ^ :r9b
+writeln :r8b
+:r10 = uint64 70
+:r11 = uint64 4
+:r10 - :r11
+writeln :r10
+writeln :r11
+writeln asm64 { :rax = 0 :ax = #1200 :bl = 52 :al + :bl }
+writeln :eax
+:bx = 8
+:bx *= 5
+writeln :bx + 2
+writeln :bx

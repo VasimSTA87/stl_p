@@ -104,9 +104,7 @@ namespace STL.Parser
                 return StructStatement();
             if (Match(TokenType.Enum))
                 return EnumStatement();
-            Statement asmStatement = TryAsmStatement();
-            if (asmStatement != null)
-                return asmStatement;
+            if (MachineBlockStart()) return new FunctionalStatement(MachineZeroBlock());
             if (LookMatch(0, TokenType.Word))
             {
                 if (LookMatch(1, TokenType.Point) &&
@@ -145,6 +143,7 @@ namespace STL.Parser
 
         private Statement AssigmentStatement()
         {
+            if (Check(TokenType.Colon)) return DirectRegisterStatement();
             Token current = Get(0); // var name
 
             if (LookMatch(0, TokenType.PlusPlus) && LookMatch(1, TokenType.Word))
@@ -449,125 +448,6 @@ namespace STL.Parser
             return new StructAssigmentStatement(enumName, names, values, accessModifier);
         }
 
-        private Statement TryAsmStatement()
-        {
-            if (!LookMatch(0, TokenType.Word))
-                return null;
-
-            if (LookMatch(1, TokenType.Colon))
-            {
-                string labelName = Consume(TokenType.Word).GetText();
-                Consume(TokenType.Colon);
-                return new AsmLabelStatement(labelName);
-            }
-
-            string instruction = Get(0).GetText().ToUpperInvariant();
-
-            switch (instruction)
-            {
-                case "JMP":
-                    Consume(TokenType.Word);
-                    return new AsmJumpStatement(Consume(TokenType.Word).GetText(), AsmJumpCondition.Always);
-                case "JE":
-                    Consume(TokenType.Word);
-                    return new AsmJumpStatement(Consume(TokenType.Word).GetText(), AsmJumpCondition.Equal);
-                case "JNE":
-                    Consume(TokenType.Word);
-                    return new AsmJumpStatement(Consume(TokenType.Word).GetText(), AsmJumpCondition.NotEqual);
-                case "JG":
-                    Consume(TokenType.Word);
-                    return new AsmJumpStatement(Consume(TokenType.Word).GetText(), AsmJumpCondition.Greater);
-                case "JL":
-                    Consume(TokenType.Word);
-                    return new AsmJumpStatement(Consume(TokenType.Word).GetText(), AsmJumpCondition.Less);
-                case "JGE":
-                    Consume(TokenType.Word);
-                    return new AsmJumpStatement(Consume(TokenType.Word).GetText(), AsmJumpCondition.GreaterOrEqual);
-                case "JLE":
-                    Consume(TokenType.Word);
-                    return new AsmJumpStatement(Consume(TokenType.Word).GetText(), AsmJumpCondition.LessOrEqual);
-                case "MOV":
-                case "ADD":
-                case "SUB":
-                case "AND":
-                case "OR":
-                case "XOR":
-                case "SHL":
-                case "SHR":
-                case "CMP":
-                    Consume(TokenType.Word);
-                    return new AsmInstructionStatement(ParseAsmInstructionKind(instruction), ParseAsmOperand(), ParseAsmOperand());
-                case "NOT":
-                    Consume(TokenType.Word);
-                    return new AsmInstructionStatement(AsmInstructionKind.Not, ParseAsmOperand(), null);
-                default:
-                    return null;
-            }
-        }
-
-        private AsmInstructionKind ParseAsmInstructionKind(string instruction)
-        {
-            switch (instruction)
-            {
-                case "MOV": return AsmInstructionKind.Mov;
-                case "ADD": return AsmInstructionKind.Add;
-                case "SUB": return AsmInstructionKind.Sub;
-                case "AND": return AsmInstructionKind.And;
-                case "OR": return AsmInstructionKind.Or;
-                case "XOR": return AsmInstructionKind.Xor;
-                case "SHL": return AsmInstructionKind.Shl;
-                case "SHR": return AsmInstructionKind.Shr;
-                case "CMP": return AsmInstructionKind.Cmp;
-                default:
-                    throw new StlException(StlErrorKind.Syntax, "Unknown asm instruction '" + instruction + "'.", null, pos);
-            }
-        }
-
-        private AsmOperand ParseAsmOperand()
-        {
-            if (Match(TokenType.LBracket))
-            {
-                AsmAddress address;
-                if (LookMatch(0, TokenType.Word))
-                    address = new AsmVariableAddress(Consume(TokenType.Word).GetText());
-                else
-                    address = new AsmImmediateAddress(ParseAsmIntegerLiteral());
-
-                Consume(TokenType.RBracket);
-                return new AsmMemoryOperand(address);
-            }
-
-            if (LookMatch(0, TokenType.Number) || LookMatch(0, TokenType.HEX) || LookMatch(0, TokenType.Minus))
-                return new AsmImmediateOperand(ParseAsmIntegerLiteral());
-
-            if (LookMatch(0, TokenType.Word))
-                return new AsmVariableOperand(Consume(TokenType.Word).GetText());
-
-            throw new StlException(StlErrorKind.Syntax, "Expected asm operand.", null, pos);
-        }
-
-        private int ParseAsmIntegerLiteral()
-        {
-            bool negative = Match(TokenType.Minus);
-            int value;
-
-            if (LookMatch(0, TokenType.Number))
-            {
-                string text = Consume(TokenType.Number).GetText();
-                value = System.Convert.ToInt32(double.Parse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture));
-            }
-            else if (LookMatch(0, TokenType.HEX))
-            {
-                value = Convert.ToInt32(Consume(TokenType.HEX).GetText(), 16);
-            }
-            else
-            {
-                throw new StlException(StlErrorKind.Syntax, "Expected integer literal.", null, pos);
-            }
-
-            return negative ? -value : value;
-        }
-
         private FunctionDefineStatement FunctionalDefineStatement(AccessModifier accessModifier = AccessModifier.Private)
         {
             string name = Consume(TokenType.Word).GetText();
@@ -579,6 +459,99 @@ namespace STL.Parser
             }
             Statement body = StatementOrBlock();
             return new FunctionDefineStatement(name, argNames, body, accessModifier);
+        }
+
+        private string DirectRegisterName()
+        {
+            Consume(TokenType.Colon);
+            return ":" + Consume(TokenType.Word).GetText();
+        }
+
+        private Statement DirectRegisterStatement()
+        {
+            string name = DirectRegisterName();
+            string op;
+            if (Match(TokenType.EQ)) op = "=";
+            else if (Match(TokenType.Plus) || Match(TokenType.PlusEQ)) op = "+";
+            else if (Match(TokenType.Minus) || Match(TokenType.MinusEQ)) op = "-";
+            else if (Match(TokenType.Star) || Match(TokenType.StarEQ)) op = "*";
+            else if (Match(TokenType.AMP) || Match(TokenType.AMPEQ)) op = "&";
+            else if (Match(TokenType.BAR) || Match(TokenType.BAREQ)) op = "|";
+            else if (Match(TokenType.CARET) || Match(TokenType.CARETEQ)) op = "^";
+            else if (Match(TokenType.PlusPlus)) op = "inc";
+            else if (Match(TokenType.MinusMinus)) op = "dec";
+            else if (Check(TokenType.Word) && (Get(0).GetText() == "inc" || Get(0).GetText() == "dec" ||
+                     Get(0).GetText() == "not" || Get(0).GetText() == "neg"))
+                op = Consume(TokenType.Word).GetText();
+            else throw new StlException(StlErrorKind.Syntax, "Expected a register assignment or operation after " + name, sourceFile, pos);
+            var call = new FunctionalExpression(name + "/" + op);
+            if (op.Length == 1) call.AddArguments(Expression());
+            return new FunctionalStatement(call);
+        }
+
+        private bool MachineBlockStart()
+        {
+            return Check(TokenType.Word) && Get(0).GetText() == "asm64" && LookMatch(1, TokenType.LBrace);
+        }
+
+        private Expression MachineZeroBlock()
+        {
+            Consume(TokenType.Word);
+            return MachineBlock(new ValueExpression(new DoubleValue(0)));
+        }
+
+        private Expression MachineBlock(Expression input)
+        {
+            var call = new FunctionalExpression("asm64");
+            call.AddArguments(input);
+            Consume(TokenType.LBrace);
+            while (!Match(TokenType.RBrace))
+            {
+                if (Check(TokenType.EOF) || call.NativeArguments.Count > 256)
+                    throw new StlException(StlErrorKind.Syntax, "Unclosed asm64 block or more than 256 instructions.", sourceFile, pos);
+                string instruction;
+                if (Match(TokenType.Colon))
+                {
+                    string dest = ":" + Consume(TokenType.Word).GetText();
+                    string op;
+                    if (Match(TokenType.EQ)) op = "=";
+                    else if (Match(TokenType.Plus)) op = "+";
+                    else if (Match(TokenType.Minus)) op = "-";
+                    else if (Match(TokenType.Star)) op = "*";
+                    else if (Match(TokenType.AMP)) op = "&";
+                    else if (Match(TokenType.BAR)) op = "|";
+                    else if (Match(TokenType.CARET)) op = "^";
+                    else if (Match(TokenType.LTLT)) op = "<<";
+                    else if (Match(TokenType.GTGT)) op = ">>";
+                    else op = Consume(TokenType.Word).GetText();
+                    instruction = dest + " " + op;
+                    if (op != "neg" && op != "not" && op != "inc" && op != "dec" && op != "bswap")
+                    {
+                        string rhs;
+                        if (Match(TokenType.Colon)) rhs = ":" + Consume(TokenType.Word).GetText();
+                        else if (Check(TokenType.HEX)) rhs = "#" + Consume(TokenType.HEX).GetText();
+                        else if (Check(TokenType.Word)) rhs = Consume(TokenType.Word).GetText();
+                        else
+                        {
+                            string sign = Match(TokenType.Minus) ? "-" : "";
+                            rhs = sign + Consume(TokenType.Number).GetText();
+                        }
+                        instruction += " " + rhs;
+                    }
+                }
+                else
+                {
+                    string word = Consume(TokenType.Word).GetText();
+                    if (word == "label" || STL.Compiler.Native.X64Emitter.MachineBranchCode(word) >= 0)
+                        instruction = word + " " + Consume(TokenType.Word).GetText();
+                    else if (Match(TokenType.Colon)) instruction = "label " + word;
+                    else throw new StlException(StlErrorKind.Syntax, "Expected a register, label or branch in asm64.", sourceFile, pos);
+                }
+                call.AddArguments(new ValueExpression(new StringValue(instruction)));
+            }
+            if (call.NativeArguments.Count == 1)
+                throw new StlException(StlErrorKind.Syntax, "Empty asm64 block.", sourceFile, pos);
+            return call;
         }
 
         private Expression FunctionalExpression()
@@ -594,6 +567,8 @@ namespace STL.Parser
                 Match(TokenType.Comma);
             }
             Consume(TokenType.RParen);
+            if (name == "asm64" && function.NativeArguments.Count == 1 && Check(TokenType.LBrace))
+                return MachineBlock(function.NativeArguments[0]);
             return function;
         }
 
@@ -820,6 +795,8 @@ namespace STL.Parser
         
         private Expression Primary()
         {
+            if (Check(TokenType.Colon)) return new FunctionalExpression(DirectRegisterName());
+            if (MachineBlockStart()) return MachineZeroBlock();
             Token current = Get(0);
             
             if (Match(TokenType.Number))

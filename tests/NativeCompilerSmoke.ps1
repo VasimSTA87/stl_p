@@ -8,6 +8,13 @@ if ($PSVersionTable.PSEdition -ne 'Desktop') {
 if (-not [Environment]::Is64BitProcess) { throw 'Use 64-bit Windows PowerShell 5.1.' }
 [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
 $assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path $AssemblyPath).Path)
+# Native is now the only compiler backend. Keep the shared diagnostic type.
+foreach ($removedType in @('LlvmIrCompiler','LlvmCompilationService','MiniSourceParser','IrValue','StlRuntimeAbi','ProgramNode')) {
+    if ($null -ne $assembly.GetType(('STL.Compiler.' + $removedType), $false)) {
+        throw "Unexpected legacy compiler type: $removedType"
+    }
+}
+[void] $assembly.GetType('STL.Compiler.CompilerException', $true)
 $type = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true)
 $compile = $type.GetMethod('CompileToFileInProject')
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('stl-native-' + [Guid]::NewGuid().ToString('N'))
@@ -71,7 +78,7 @@ function Test-StructureParity([string] $name, [string] $source, [string] $expect
     Test-Program $name $source $expected
     $serviceType = $assembly.GetType('STL.Editor.StlExecutionService', $true)
     $service = [Activator]::CreateInstance($serviceType, $true)
-    $result = $serviceType.GetMethod('Execute').Invoke($service, [object[]] @($source, $temp, '<main>'))
+    $result = $serviceType.GetMethod('Execute').Invoke($service, [object[]] @($source, $temp, '<main>', $false))
     $resultType = $result.GetType()
     $errorValue = $resultType.GetProperty('Error').GetValue($result, $null)
     if ($null -ne $errorValue) { throw "$name : interpreter error: $errorValue" }
@@ -106,7 +113,8 @@ try {
     Test-Program 'format' 'writeln "100% %s %n"' '100% %s %n'
     Test-Program 'string-var' ('a = "hello"' + "`n" + 'b = a' + "`n" + 'a = 5' + "`n" + 'write b' + "`n" + 'writeln a') 'hello5'
     Test-Program 'string-operations' 'writeln "a" + "b"' 'ab'
-    Test-Rejected 'register' 'AX = 1'
+    Test-Program 'ordinary-ax-variable' 'AX = 1 writeln AX' '1'
+    Test-Rejected 'removed-register-api' 'writeln getReg("AX")'
     Test-Program 'if-else' 'a = 2 if a > 1 { writeln 10 } else { writeln 20 } if a < 1 { writeln 30 } else { writeln 40 }' "10`n40"
     Test-Program 'comparison' 'writeln 2 == 2 writeln 2 != 2 writeln 2 < 3 writeln 3 <= 2 writeln 3 > 2 writeln 2 >= 2' "1`n0`n1`n0`n1`n1"
     Test-Program 'logic' 'writeln 1 && 2 writeln 1 && 0 writeln 0 || -2 writeln !0 writeln !3' "1`n0`n1`n1`n0"
@@ -448,7 +456,7 @@ try {
     $msgServiceType = $assembly.GetType('STL.Editor.StlExecutionService', $true)
     $msgService = [Activator]::CreateInstance($msgServiceType, $true)
     $msgShortSource = 'extern("interpreterShortMsg","user32.dll","PeekMessageW","i32","outbytes","handle","u32","u32","u32") msgShortBuf = newArray(47) interpreterShortMsg(msgShortBuf,0,0,0,1)'
-    $msgShortResult = $msgServiceType.GetMethod('Execute').Invoke($msgService, [object[]] @($msgShortSource, $temp, '<main>'))
+    $msgShortResult = $msgServiceType.GetMethod('Execute').Invoke($msgService, [object[]] @($msgShortSource, $temp, '<main>', $false))
     if ($null -eq $msgShortResult.GetType().GetProperty('Error').GetValue($msgShortResult, $null) -or
         $msgShortResult.GetType().GetProperty('Output').GetValue($msgShortResult, $null) -notlike '*MSG buffer requires at least 48 bytes*') {
         throw 'ffi-msg-short-interpreter : expected the MSG size diagnostic'
@@ -483,7 +491,7 @@ try {
     Test-Rejected 'ffi-wndproc-return' ($wndDecl + 'function badWindow(a b c d) { return "text" } regWnd("badWindow")')
     $wndServiceType = $assembly.GetType('STL.Editor.StlExecutionService', $true)
     $wndService = [Activator]::CreateInstance($wndServiceType, $true)
-    $wndResult = $wndServiceType.GetMethod('Execute').Invoke($wndService, [object[]] @($wndDecl, $temp, '<main>'))
+    $wndResult = $wndServiceType.GetMethod('Execute').Invoke($wndService, [object[]] @($wndDecl, $temp, '<main>', $false))
     if ($null -eq $wndResult.GetType().GetProperty('Error').GetValue($wndResult, $null) -or
         $wndResult.GetType().GetProperty('Output').GetValue($wndResult, $null) -notlike '*windowclass is currently native EXE only*') {
         throw 'ffi-wndproc-interpreter : expected native-only diagnostic'
@@ -651,7 +659,7 @@ try {
         'function parityBadName(x) { return x } parityWorkerName="parityBadName" parallelPair(parityWorkerName,1,2)'
     )
     for ($k=0; $k -lt $parityBad.Count; $k++) {
-        $badResult = $parityService.GetType().GetMethod('Execute').Invoke($parityService, [object[]] @($parityBad[$k], $temp, '<main>'))
+        $badResult = $parityService.GetType().GetMethod('Execute').Invoke($parityService, [object[]] @($parityBad[$k], $temp, '<main>', $false))
         if ($null -eq $badResult.GetType().GetProperty('Error').GetValue($badResult, $null)) { throw "parity-reject-$k : expected interpreter error" }
         Write-Host "PASS parity-reject-$k (interpreter)"
     }
@@ -660,7 +668,7 @@ try {
     $sessionType = $assembly.GetType('STL.Editor.StlExecutionService', $true)
     $session = [Activator]::CreateInstance($sessionType, $true)
     function Test-EditorSession([string]$name, [string]$source, [string]$expected, [bool]$expectError = $false) {
-        $r = $sessionType.GetMethod('Execute').Invoke($session, [object[]]@($source, $temp, '<main>'))
+        $r = $sessionType.GetMethod('Execute').Invoke($session, [object[]]@($source, $temp, '<main>', $false))
         $err = $r.GetType().GetProperty('Error').GetValue($r, $null)
         if ($expectError) {
             if ($null -eq $err) { throw "$name : expected interpreter failure" }
@@ -679,8 +687,10 @@ try {
     Test-EditorSession 'session-reset-constant' 'writeln pi>3 && pi<4' '1'
     Test-EditorSession 'session-override-builtin' 'function sin(x) { return 17 } writeln sin(0)' '17'
     Test-EditorSession 'session-restore-builtin' 'writeln sin(0)' '0'
-    Test-EditorSession 'session-seed-register' 'setReg("AX",17) store(123,8) writeln getReg("AX") writeln load(123)' "17`n8"
-    Test-EditorSession 'session-reset-register' 'writeln getReg("AX") writeln load(123)' "0`n0"
+    Test-EditorSession 'session-ordinary-ax' 'AX=17 writeln AX' '17'
+    Test-EditorSession 'session-reset-ax' 'writeln AX' '' $true
+    Test-EditorSession 'session-removed-register-api' 'writeln getReg("AX")' '' $true
+    Test-EditorSession 'session-removed-memory-api' 'writeln load(123)' '' $true
     Test-EditorSession 'session-partial-failure' 'sessionError=99 writeln missingAfterAssignment' '' $true
     Test-EditorSession 'session-no-failed-state' 'writeln sessionError' '' $true
     Test-EditorSession 'session-recovery' 'writeln 42' '42'

@@ -32,6 +32,8 @@ namespace STL.Expressions
 
         public Value Eval()
         {
+            if (STL.Compiler.Native.NativeCompiler.IsMachineIntrinsic(name))
+                throw new StlException(StlErrorKind.Runtime, "'" + name + "' requires the STL Native x64 compiler; no interpreter emulation is available.");
             Value[] values = new Value[arguments.Count];
             int size = arguments.Count;
             for (int i = 0; i < size; i++)

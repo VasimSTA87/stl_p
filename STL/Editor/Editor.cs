@@ -66,11 +66,11 @@ namespace STL.Editor
         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum getReg setReg mov regAdd regSub regAnd regOr regXor regShl regShr regNot ptr load store ld st band bor bxor bnot bshl bshr addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
         private static readonly Regex Tokens = new Regex(
-            @"(?<comment>//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))|(?<str>""(?:\\[\s\S]|[^""\\])*?(?:""|\z))|(?<reg>:[a-zA-Z][a-zA-Z0-9_]*)|(?<num>\#[0-9a-fA-F]+|\b\d+(?:\.\d*)?)|(?<word>\b[\p{L}_][\p{L}\p{Nd}_]*\b)|(?<op>[+\-*/=<>!&|^~\[\]{}(),.`])",
+            @"(?<comment>//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))|(?<str>""(?:\\[\s\S]|[^""\\])*?(?:""|\z))|(?<reg>:(?:[er]?(?:[abcd]x|si|di)|[abcd]l|[sd]il|r(?:[89]|1[0-5])[bwd]?|xmm[0-5])\b)|(?<num>\#[0-9a-fA-F]+|\b\d+(?:\.\d*)?)|(?<word>\b[\p{L}_][\p{L}\p{Nd}_]*\b)|(?<op>[+\-*/=<>!&|^~\[\]{}(),.`])",
             RegexOptions.Compiled);
 
         private static HashSet<string> Words(string text)
@@ -78,6 +78,8 @@ namespace STL.Editor
 
         public Editor()
         {
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
             settings.Load();
             language = Languages.Contains(settings.Language) ? settings.Language : "uk";
             darkTheme = settings.DarkTheme;
@@ -105,9 +107,17 @@ namespace STL.Editor
             layout.Controls.Add(status, 0, 3);
             Controls.Add(layout);
 
-            mainSplit.Panel1.Controls.Add(projectTree);
-            mainSplit.Panel1.Controls.Add(projectHeader);
-            projectHeader.BringToFront();
+            var projectLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, Margin = Padding.Empty, Padding = Padding.Empty };
+            projectLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            projectLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            projectLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            projectHeader.Dock = DockStyle.Fill;
+            projectHeader.Margin = projectTree.Margin = Padding.Empty;
+            projectTree.BorderStyle = BorderStyle.None;
+            projectTree.ShowNodeToolTips = true;
+            projectLayout.Controls.Add(projectHeader, 0, 0);
+            projectLayout.Controls.Add(projectTree, 0, 1);
+            mainSplit.Panel1.Controls.Add(projectLayout);
             mainSplit.Panel2.Controls.Add(editorSplit);
             editorSplit.Panel1.Controls.Add(tabs);
             editorSplit.Panel2.Controls.Add(results);
@@ -119,7 +129,7 @@ namespace STL.Editor
             results.TabPages.AddRange(new[] { outputPage, errorsPage });
             tabs.ShowToolTips = true;
             tabs.Padding = new Point(18, 4);
-            tabs.DrawMode = results.DrawMode = TabDrawMode.OwnerDrawFixed;
+            tabs.DrawMode = System.Windows.Forms.TabDrawMode.OwnerDrawFixed;
             tabs.DrawItem += DrawTab; results.DrawItem += DrawTab;
             tabs.SelectedIndexChanged += (s, e) => UpdateTitle();
             tabs.MouseUp += (s, e) =>
@@ -241,8 +251,9 @@ namespace STL.Editor
             Tool("▶ Запуск|▶ Run|▶ Запуск|▶ Start|▶ Ejecutar|▶ Exécuter", () => RunInterpreter(true), true);
             Tool("■ Стоп|■ Stop|■ Стоп|■ Stopp|■ Detener|■ Arrêter", StopExecution, stop: true);
             Tool("Збірка|Build|Сборка|Erstellen|Compilar|Compiler", () => Build(true, false), true);
-            compiler.Items.AddRange(new object[] { "STL Native x64", "LLVM IR", "Clang EXE" });
-            compiler.SelectedIndex = Math.Max(0, Math.Min(2, settings.CompilerIndex));
+            compiler.Items.Add("STL Native x64");
+            compiler.SelectedIndex = 0;
+            compiler.Enabled = false; // The only compiler backend; display target without a selector.
             toolbar.Items.Add(compiler);
         }
 
@@ -288,7 +299,7 @@ namespace STL.Editor
             settings.WindowWidth = bounds.Width; settings.WindowHeight = bounds.Height;
             if (!mainSplit.Panel1Collapsed) settings.ProjectWidth = mainSplit.SplitterDistance;
             if (!editorSplit.Panel2Collapsed) settings.EditorHeight = editorSplit.SplitterDistance;
-            settings.DarkTheme = darkTheme; settings.Language = language; settings.CompilerIndex = compiler.SelectedIndex;
+            settings.DarkTheme = darkTheme; settings.Language = language;
             settings.Save();
         }
 
@@ -432,6 +443,7 @@ namespace STL.Editor
                 if (projectDirectory == null) return;
                 var root = new TreeNode(Path.GetFileName(projectDirectory)) { Tag = projectDirectory };
                 projectTree.Nodes.Add(root); AddNodes(root, projectDirectory); root.Expand(); RestoreNodes(root, expanded, selected);
+                projectTree.TopNode = root;
             }
             finally { projectTree.EndUpdate(); }
         }
@@ -675,28 +687,17 @@ namespace STL.Editor
             {
                 d = Target(project);
                 if (d == null || (d.Path == null && !SaveDocument(d)) || !SaveDependencies(d)) return;
-                int mode = compiler.SelectedIndex;
-                if (run && mode == 1) { MessageBox.Show(this, T("LLVM IR не є EXE. Обери STL Native або Clang.", "LLVM IR is not executable. Select STL Native or Clang.")); return; }
                 string destination;
-                using (var dialog = new SaveFileDialog { Filter = mode == 1 ? "LLVM IR (*.ll)|*.ll" : "Executable (*.exe)|*.exe", DefaultExt = mode == 1 ? "ll" : "exe", FileName = Path.GetFileNameWithoutExtension(d.Path) + (mode == 1 ? ".ll" : ".exe"), InitialDirectory = Path.GetDirectoryName(d.Path) })
+                using (var dialog = new SaveFileDialog { Filter = "Executable (*.exe)|*.exe", DefaultExt = "exe", FileName = Path.GetFileNameWithoutExtension(d.Path) + ".exe", InitialDirectory = Path.GetDirectoryName(d.Path) })
                 {
                     if (dialog.ShowDialog(this) != DialogResult.OK) return;
                     destination = dialog.FileName;
                 }
-                if (!string.Equals(Path.GetExtension(destination), mode == 1 ? ".ll" : ".exe", StringComparison.OrdinalIgnoreCase)) throw new IOException("Use the selected output extension.");
+                if (!string.Equals(Path.GetExtension(destination), ".exe", StringComparison.OrdinalIgnoreCase)) throw new IOException("Use the selected output extension.");
                 if (SamePath(destination, d.Path) || SamePath(destination, Application.ExecutablePath) || documents.Any(x => SamePath(x.Path, destination))) throw new IOException("Choose a separate output file.");
                 string source = d.Code.Text, root = BaseDirectory(d), path = d.Path;
                 ResetResults(); SetBusy(true); state.Text = T("Збірка…", "Building…");
-                await Task.Run(() =>
-                {
-                    if (mode == 0) STL.Compiler.Native.NativeCompiler.CompileToFileInProject(source, destination, root, path);
-                    else
-                    {
-                        var service = new LlvmCompilationService();
-                        LlvmCompilationResult result = mode == 1 ? service.CompileToFile(source, destination) : service.CompileToNative(source, destination);
-                        if (!result.IsSuccess) throw result.Error;
-                    }
-                });
+                await Task.Run(() => STL.Compiler.Native.NativeCompiler.CompileToFileInProject(source, destination, root, path));
                 outputBox.AppendText(T("Збірка успішна: ", "Build succeeded: ") + destination + Environment.NewLine);
                 if (run) await RunProcess(destination, "", root, d);
                 else state.Text = T("Збірку завершено", "Build completed");
@@ -811,7 +812,6 @@ namespace STL.Editor
         {
             busy = value;
             foreach (ToolStripItem item in idleCommands) item.Enabled = !busy;
-            compiler.Enabled = !busy;
             UpdateRunControls();
         }
         private void UpdateRunControls()
@@ -830,7 +830,7 @@ namespace STL.Editor
             Match containing = Tokens.Matches(source).Cast<Match>().FirstOrDefault(m => m.Index < end && m.Index + m.Length >= end && (m.Groups["str"].Success || m.Groups["comment"].Success));
             if (containing != null) return;
             string prefix = c.GetTextRange(start, end - start);
-            var candidates = Words(Keywords + " " + Types + " " + Builtins + " AX BX CX DX pi e zero");
+            var candidates = Words(Keywords + " " + Types + " " + Builtins + " pi e zero");
             foreach (Match m in Tokens.Matches(source)) if (m.Groups["word"].Success) candidates.Add(m.Value);
             var matches = candidates.Where(x => x.StartsWith(prefix, StringComparison.Ordinal) && x != prefix).OrderBy(x => x, StringComparer.Ordinal).Take(200).ToArray();
             if (matches.Length > 0) c.AutoCShow(end - start, string.Join(" ", matches)); else c.AutoCCancel();
@@ -840,8 +840,8 @@ namespace STL.Editor
             c.StartStyling(0); c.SetStyling(c.TextLength, 0);
             foreach (Match m in Tokens.Matches(c.Text))
             {
-                int style = m.Groups["comment"].Success ? 4 : m.Groups["str"].Success ? 3 : m.Groups["reg"].Success ? 8 : m.Groups["num"].Success ? 2 :
-                    m.Groups["op"].Success ? 5 : TypeSet.Contains(m.Value) ? 6 : KeywordSet.Contains(m.Value) ? 1 : BuiltinSet.Contains(m.Value) ? 7 : 0;
+                int style = m.Groups["comment"].Success ? 4 : m.Groups["str"].Success ? 3 : m.Groups["num"].Success ? 2 :
+                    m.Groups["op"].Success ? 5 : (m.Groups["reg"].Success || TypeSet.Contains(m.Value)) ? 6 : KeywordSet.Contains(m.Value) ? 1 : BuiltinSet.Contains(m.Value) ? 7 : 0;
                 if (style != 0) { c.StartStyling(m.Index); c.SetStyling(m.Length, style); }
             }
         }
@@ -855,9 +855,24 @@ namespace STL.Editor
             foreach (Control c in new Control[] { projectTree, outputBox, errors, input, send, projectHeader, tabs, results, outputPage, errorsPage, mainSplit, editorSplit })
             { c.BackColor = c == projectTree || c == outputBox || c == errors || c == input ? bg : panel; c.ForeColor = fg; }
             PaintStrip(menu); PaintStrip(toolbar); PaintStrip(status);
+            outputBox.BorderStyle = input.BorderStyle = errors.BorderStyle = BorderStyle.None;
+            send.FlatStyle = FlatStyle.Flat;
+            send.FlatAppearance.BorderColor = panel;
+            ApplyNativeTheme(projectTree); ApplyNativeTheme(outputBox); ApplyNativeTheme(input);
+            ApplyNativeTheme(errors); ApplyNativeTheme(tabs); ApplyNativeTheme(results);
+            ApplyNativeTheme(compiler.ComboBox);
             foreach (Document d in documents) { d.Page.BackColor = panel; d.Page.ForeColor = fg; ConfigureStyles(d.Code); Highlight(d.Code); }
             tabs.Invalidate(); results.Invalidate();
         }
+        [System.Runtime.InteropServices.DllImport("uxtheme.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+        private static extern int SetWindowTheme(IntPtr hwnd, string appName, string idList);
+
+        private void ApplyNativeTheme(Control control)
+        {
+            // Windows may ignore the dark theme class on older versions.
+            SetWindowTheme(control.Handle, darkTheme ? "DarkMode_Explorer" : null, null);
+        }
+
         private void DrawTab(object sender, DrawItemEventArgs e)
         {
             var control = (TabControl)sender;
@@ -933,6 +948,8 @@ namespace STL.Editor
             Color[] colors = darkTheme ? new[] { fg, Color.LightSkyBlue, Color.PaleGreen, Color.Khaki, Color.LightGreen, Color.SandyBrown, Color.Turquoise, Color.Plum, Color.Orange } :
                 new[] { fg, Color.Navy, Color.DarkCyan, Color.Brown, Color.ForestGreen, Color.Maroon, Color.Teal, Color.DarkMagenta, Color.DarkOrange };
             for (int i = 0; i < colors.Length; i++) { c.Styles[i].ForeColor = colors[i]; c.Styles[i].BackColor = bg; }
+            c.BorderStyle = BorderStyle.None;
+            ApplyNativeTheme(c);
             c.CaretForeColor = fg;
             c.SetSelectionBackColor(true, darkTheme ? Color.FromArgb(62, 78, 104) : Color.LightBlue);
             c.Styles[Style.LineNumber].BackColor = darkTheme ? Color.FromArgb(42, 46, 55) : Color.WhiteSmoke;

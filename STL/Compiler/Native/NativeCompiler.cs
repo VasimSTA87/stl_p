@@ -526,14 +526,13 @@ namespace STL.Compiler.Native
                 string name = definition.NativeName;
                 if (kernel32Imported && IsKernel32Function(name))
                     throw new CompilerException("Native: function conflicts with kernel32 import: '" + name + "'.", 0);
-                if (foreignFunctions.ContainsKey(name) || name == "extern" || name == "utf16Decode" || name == "parallelPair" || name == "parallelMap")
+                if (IsMachineIntrinsic(name) || foreignFunctions.ContainsKey(name) || name == "extern" || name == "utf16Decode" || name == "parallelPair" || name == "parallelMap")
                     throw new CompilerException("Native: function conflicts with extern declaration: '" + name + "'.", 0);
                 if (functions.ContainsKey(name))
                     throw new CompilerException("Native: duplicate function '" + name + "'.", 0);
                 var names = new HashSet<string>(StringComparer.Ordinal);
                 foreach (string parameter in definition.NativeParameters)
                 {
-                    RejectRegister(parameter);
                     if (parameter == "pi" || parameter == "e" || parameter == "zero" || !names.Add(parameter))
                         throw new CompilerException("Native: invalid or duplicate parameter '" + parameter + "'.", 0);
                 }
@@ -699,7 +698,6 @@ namespace STL.Compiler.Native
             if (worker == null || worker.GetArgsCount() != 1)
                 throw new CompilerException("STL parallel worker must name a user function with one parameter.", 0);
             string parameter = worker.GetArgName(0);
-            RejectRegister(parameter);
             var locals = InitialKinds();
             if (locals.ContainsKey(parameter))
                 throw new CompilerException("STL parallel worker has an invalid parameter.", 0);
@@ -727,7 +725,7 @@ namespace STL.Compiler.Native
             var literal = expression as ValueExpression;
             if (literal != null && literal.NativeValue is DoubleValue) return;
             var variable = expression as VariableExpression;
-            if (variable != null) { RejectRegister(variable.NativeName); return; }
+            if (variable != null) return;
             var binary = expression as BinaryExpression;
             if (binary != null) { RequireWorkerExpression(binary.NativeLeft); RequireWorkerExpression(binary.NativeRight); return; }
             var comparison = expression as ConditionalExpression;
@@ -744,7 +742,6 @@ namespace STL.Compiler.Native
             var assignment = statement as AssigmentStatement;
             if (assignment != null)
             {
-                RejectRegister(assignment.NativeVariable);
                 RequireWorkerExpression(assignment.NativeExpression);
                 return;
             }
@@ -1057,6 +1054,8 @@ namespace STL.Compiler.Native
                     if (arg.HasValue) types[i] = arg.Value;
                     else known = false;
                 }
+                if (IsMachineIntrinsic(call.NativeName))
+                    return MachineResultKind(call.NativeName, args.Count);
                 FunctionDefineStatement definition;
                 if (functions.TryGetValue(call.NativeName, out definition))
                 {
@@ -1316,8 +1315,126 @@ namespace STL.Compiler.Native
             return info.ReturnKind.Value;
         }
 
+        // These intrinsics have no interpreter fallback. Their integer payloads
+        // are exact ABI words and never converted to binary64 addresses.
+        internal static bool IsMachineIntrinsic(string name)
+        {
+            if (name.StartsWith(":", StringComparison.Ordinal)) return true;
+            switch (name)
+            {
+                case "memAlloc": case "memFree": case "memCopy":
+                case "memLoad8": case "memLoad16": case "memLoad32": case "memLoad64":
+                case "memStore8": case "memStore16": case "memStore32": case "memStore64":
+                case "asm64": case "nativeRdtsc": return true;
+                default: return false;
+            }
+        }
+
+        private static ValueKind MachineResultKind(string name, int count)
+        {
+            if (name.StartsWith(":", StringComparison.Ordinal))
+            {
+                string[] parts = name.Split('/');
+                int register;
+                int bits = X64Emitter.RegisterWidth(parts[0], out register);
+                if (bits == 0) throw new CompilerException("Native: unsupported direct register " + parts[0], 0);
+                int arity = parts.Length == 2 && parts[1].Length == 1 ? 1 : 0;
+                if (count != arity) throw BuiltinArity(name, arity);
+                return IntegerKind("uint" + bits);
+            }
+            int expected = name == "nativeRdtsc" ? 0 :
+                name == "memCopy" ? 3 : name.StartsWith("memStore", StringComparison.Ordinal) ? 2 : 1;
+            if (name == "asm64")
+            {
+                if (count < 2 || count > 257)
+                    throw new CompilerException("Native: asm64 expects an input and 1..256 instruction literals.", 0);
+                return ValueKind.uint64;
+            }
+            if (count != expected) throw BuiltinArity(name, expected);
+            if (name == "memFree") return ValueKind.Number;
+            if (name.StartsWith("memLoad", StringComparison.Ordinal))
+                return IntegerKind("uint" + name.Substring(7));
+            if (name.StartsWith("memStore", StringComparison.Ordinal))
+                return IntegerKind("uint" + name.Substring(8));
+            return ValueKind.uint64;
+        }
+
+        private void MachineArgument(Expression argument, ValueKind target, string context)
+        {
+            // Dynamic numeric alternatives are emitted as runtime checks;
+            // an unused float alternative must not reject a valid integer path.
+            if (EmitRuntimeRead(argument, kind =>
+            {
+                if (kind != ValueKind.Number && !IsSizedInteger(kind))
+                    emitter.RuntimeFailure(context + ": integer required");
+                else ConvertInteger(kind, target, false, context);
+            })) return;
+            ValueKind source = EmitExpression(argument);
+            if (source != ValueKind.Number && !IsSizedInteger(source))
+                throw new CompilerException("Native: " + context + " requires an integer.", 0);
+            ConvertInteger(source, target, false, context);
+        }
+
+        private ValueKind EmitMachineIntrinsic(FunctionalExpression call)
+        {
+            string name = call.NativeName;
+            var args = call.NativeArguments;
+            ValueKind result = MachineResultKind(name, args.Count);
+            if (name.StartsWith(":", StringComparison.Ordinal))
+            {
+                string[] parts = name.Split('/');
+                string sourceName = null;
+                if (args.Count == 1)
+                {
+                    MachineArgument(args[0], result, parts[0]);
+                    var rhs = args[0] as FunctionalExpression;
+                    if (rhs != null && rhs.NativeName.StartsWith(":", StringComparison.Ordinal))
+                        sourceName = rhs.NativeName;
+                }
+                emitter.DirectRegister(parts[0], parts.Length == 1 ? "" : parts[1], sourceName);
+                return result;
+            }
+            if (name == "nativeRdtsc") { emitter.MachineTimestamp(); return result; }
+            if (name == "asm64")
+            {
+                var instructions = new List<string>();
+                for (int i = 1; i < args.Count; i++)
+                {
+                    var literal = args[i] as ValueExpression;
+                    var value = literal == null ? null : literal.NativeValue as StringValue;
+                    if (value == null || string.IsNullOrWhiteSpace(value.ToString()))
+                        throw new CompilerException("Native: asm64 instructions must be nonempty string literals.", 0);
+                    instructions.Add(value.ToString());
+                }
+                MachineArgument(args[0], ValueKind.uint64, name);
+                emitter.MachineAsm(instructions);
+                return result;
+            }
+            MachineArgument(args[0], ValueKind.uint64, name);
+            if (name == "memAlloc") emitter.MachineAlloc();
+            else if (name == "memFree") emitter.MachineFree();
+            else if (name == "memCopy")
+            {
+                int destination = emitter.NewSlot(); emitter.StoreSlot(destination);
+                MachineArgument(args[1], ValueKind.uint64, name);
+                int source = emitter.NewSlot(); emitter.StoreSlot(source);
+                MachineArgument(args[2], ValueKind.uint64, name);
+                emitter.MachineCopy(destination, source);
+            }
+            else if (name.StartsWith("memLoad", StringComparison.Ordinal))
+                emitter.MachineLoad(IntegerBits(result));
+            else
+            {
+                int address = emitter.NewSlot(); emitter.StoreSlot(address);
+                MachineArgument(args[1], result, name);
+                emitter.MachineStore(address, IntegerBits(result));
+            }
+            return result;
+        }
+
         private ValueKind EmitBuiltin(FunctionalExpression call, bool discardResult)
         {
+            if (IsMachineIntrinsic(call.NativeName)) return EmitMachineIntrinsic(call);
             var args = call.NativeArguments;
             if (IsKernel32Function(call.NativeName))
             {
@@ -1682,7 +1799,6 @@ namespace STL.Compiler.Native
 
         private void LoadArrayVariable(string name)
         {
-            RejectRegister(name);
             int offset;
             if (!assigned.Contains(name) || !variables.TryGetValue(name, out offset))
                 throw new CompilerException("Native: variable '" + name + "' is not definitely assigned.", 0);
@@ -2217,7 +2333,6 @@ namespace STL.Compiler.Native
             if (assignment != null)
             {
                 string name = assignment.NativeVariable;
-                RejectRegister(name);
                 EmitNamedAssignment(name, assignment.NativeExpression);
                 return;
             }
@@ -2548,7 +2663,6 @@ namespace STL.Compiler.Native
             var variable = expression as VariableExpression;
             if (variable == null) return false;
             string name = variable.NativeName;
-            RejectRegister(name);
             return assigned.Contains(name) && variables.TryGetValue(name, out slot) && kinds[name] == ValueKind.Number;
         }
 
@@ -2585,7 +2699,6 @@ namespace STL.Compiler.Native
             if (arrayAccess != null)
             {
                 string name = arrayAccess.NativeVariable;
-                RejectRegister(name);
                 int offset;
                 if (!assigned.Contains(name) || !variables.TryGetValue(name, out offset))
                     throw new CompilerException("Native: variable '" + name + "' is not definitely assigned.", 0);
@@ -2654,7 +2767,6 @@ namespace STL.Compiler.Native
             if (variable != null)
             {
                 string name = variable.NativeName;
-                RejectRegister(name);
                 if (uncertain.Contains(name))
                     throw new CompilerException("Native: type of '" + name + "' depends on control flow; explicitly reassign it before reading.", 0);
                 int offset;
@@ -2872,11 +2984,6 @@ namespace STL.Compiler.Native
                 throw new CompilerException("Native: this operation is not implemented for typed arrays.", 0);
         }
 
-        private static void RejectRegister(string name)
-        {
-            if (LowLevelRuntime.IsRegister(name))
-                throw new CompilerException("Native MVP: simulated register '" + name + "' is not supported.", 0);
-        }
         private static CompilerException Unsupported(object node)
         {
             return new CompilerException("Native MVP: unsupported node " + node.GetType().Name + ".", 0);
@@ -3092,7 +3199,7 @@ namespace STL.Compiler.Native
             ("extern write writeln if else while for foreach do break continue function return import struct enum public private null true false " +
              "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrSet arrGetString arrGetArray " +
              "matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del " +
-             "existsFile appendText input toNum getReg setReg mov regAdd regSub regAnd regOr regXor regShl regShr regNot ptr load store ld st " +
+             "existsFile appendText input toNum " +
              "band bor bxor bnot bshl bshr addToArr gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep").Split(' '),
             StringComparer.Ordinal);
 
@@ -3162,7 +3269,7 @@ namespace STL.Compiler.Native
                 words[i] = text.ToString();
             }
             string alias = words[0], library = words[1], export = words[2];
-            if (alias.Length > 128 || !Letter(alias[0]) || Reserved.Contains(alias))
+            if (alias.Length > 128 || !Letter(alias[0]) || Reserved.Contains(alias) || NativeCompiler.IsMachineIntrinsic(alias))
                 throw Invalid("invalid or reserved alias '" + alias + "'.");
             foreach (char c in alias) if (!Letter(c) && !Digit(c) && c != '_') throw Invalid("invalid alias.");
             if (library.Length <= 4 || library.Length > 128 || !library.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))

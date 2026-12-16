@@ -95,8 +95,6 @@ namespace STL.LIb
         internal static void BindParameter(string name, Value value)
         {
             if (scopes.Count == 0) throw new InvalidOperationException("No function scope is active.");
-            // Preserve the legacy interpreter's simulated-register parameters.
-            if (LowLevelRuntime.IsRegister(name)) { Set(name, value); return; }
             scopes.Peek()[name] = value;
         }
 
@@ -115,7 +113,6 @@ namespace STL.LIb
         public static bool IsExists(string name) 
         { 
             if (InNumericWorker) return numericWorker.ContainsKey(name);
-            if (LowLevelRuntime.IsRegister(name)) return true;
             return FindScope(name) != null;
         }
 
@@ -128,8 +125,6 @@ namespace STL.LIb
                     throw new StlException(StlErrorKind.Runtime, "Numeric worker variable '" + name + "' does not exist.");
                 return local;
             }
-            if (LowLevelRuntime.IsRegister(name))
-                return new DoubleValue(LowLevelRuntime.GetRegister(name));
 
             Dictionary<string, Value> scope = FindScope(name);
             if (scope == null)
@@ -142,16 +137,9 @@ namespace STL.LIb
         {
             if (InNumericWorker)
             {
-                if (LowLevelRuntime.IsRegister(name) || !(value is DoubleValue))
+                if (!(value is DoubleValue))
                     throw new StlException(StlErrorKind.Runtime, "Numeric workers require numeric local variables.");
                 numericWorker[name] = value;
-                return;
-            }
-            if (LowLevelRuntime.IsRegister(name))
-            {
-                if (explicitTypeChange)
-                    throw SizedTypes.Error("Simulated registers cannot change their fixed native type.");
-                LowLevelRuntime.SetRegister(name, value.ToInt());
                 return;
             }
 

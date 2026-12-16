@@ -1,0 +1,44 @@
+function machineFactorial(n) {
+    return asm64(n) {
+        :rcx = :rax
+        :rax = 1
+        :rcx cmp 0
+        je done
+        again:
+        :rax * :rcx
+        :rcx dec
+        jnz again
+        label done
+    }
+}
+
+writeln machineFactorial(5)
+writeln machineFactorial(0)
+writeln asm64 { :eax = 10 :ebx = 20 :eax + :ebx }
+writeln asm64(99) { :r12 = :rax :r12 spill 0 :r12 = 3 :r15 restore 0 :rax = :r15 :rax + :r12 }
+writeln asm64 { :eax = #12345678 :eax bswap }
+writeln asm64 { :rax = #FFFFFFFFFFFFFFFF :rax + 1 :rax adc 0 }
+writeln asm64 { :rax = 1 :rax rol 7 :rax ror 2 }
+writeln asm64 {
+    :rax = #0000000200000001
+    :xmm0 = :rax
+    :xmm0 paddd :xmm0
+    :rax = :xmm0
+}
+writeln asm64 {
+    :rax = 7
+    :xmm0 = :rax
+    :rax = 13
+    :xmm1 = :rax
+    :xmm0 unpackq :xmm1
+    :xmm0 highq :xmm0
+    :rax = :xmm0
+}
+writeln asm64(6) { jmp done :rax inc label done :rax * 7 }
+writeln asm64 { :rdi restore 31 :rax = :rdi }
+writeln asm64(8) { :rsi = :rax :rsi sar 1 :rax = :rsi }
+writeln asm64(2 ":rbx = 5" ":rax + :rbx")
+p = memAlloc(8)
+memStore64(p asm64(12) { :rax * 12 })
+writeln memLoad64(p)
+memFree(p)

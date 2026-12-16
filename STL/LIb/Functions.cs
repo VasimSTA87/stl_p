@@ -41,22 +41,6 @@ namespace STL.LIb
             {"appendText", new AppendText()},
             {"input", new InputConsole()},
             {"toNum", new ParseNum()},
-            {"getReg", new GetRegisterFunction()},
-            {"setReg", new SetRegisterFunction()},
-            {"mov", new MovRegisterFunction()},
-            {"regAdd", new RegAddFunction()},
-            {"regSub", new RegSubFunction()},
-            {"regAnd", new RegAndFunction()},
-            {"regOr", new RegOrFunction()},
-            {"regXor", new RegXorFunction()},
-            {"regShl", new RegShlFunction()},
-            {"regShr", new RegShrFunction()},
-            {"regNot", new RegNotFunction()},
-            {"ptr", new PointerFunction()},
-            {"load", new LoadFunction()},
-            {"store", new StoreFunction()},
-            {"ld", new LoadRegisterFromMemoryFunction()},
-            {"st", new StoreRegisterToMemoryFunction()},
             {"band", new BitAndFunction()},
             {"bor", new BitOrFunction()},
             {"bxor", new BitXorFunction()},
@@ -417,7 +401,7 @@ namespace STL.LIb
     {
         public Value Execute(Value[] args)
         {
-            LowLevelArgs.Require(args, 1, "dims");
+            BuiltinArgs.Require(args, 1, "dims");
             ArrayValue array = ArrayMath.RequireArray(args[0], "array");
             return ArrayMath.DimensionsAsArray(array);
         }
@@ -482,7 +466,7 @@ namespace STL.LIb
     {
         public Value Execute(Value[] args)
         {
-            LowLevelArgs.Require(args, 3, "matrixGet");
+            BuiltinArgs.Require(args, 3, "matrixGet");
             ArrayValue matrix = ArrayMath.RequireArray(args[0], "matrix");
             return matrix.GetAt(new[] { args[1].ToInt(), args[2].ToInt() });
         }
@@ -492,7 +476,7 @@ namespace STL.LIb
     {
         public Value Execute(Value[] args)
         {
-            LowLevelArgs.Require(args, 4, "matrixSet");
+            BuiltinArgs.Require(args, 4, "matrixSet");
             ArrayValue matrix = ArrayMath.RequireArray(args[0], "matrix");
             matrix.SetAt(new[] { args[1].ToInt(), args[2].ToInt() }, args[3]);
             return args[3];
@@ -503,7 +487,7 @@ namespace STL.LIb
     {
         public Value Execute(Value[] args)
         {
-            LowLevelArgs.Require(args, 1, "matrixRows");
+            BuiltinArgs.Require(args, 1, "matrixRows");
             ArrayValue matrix = ArrayMath.RequireArray(args[0], "matrix");
             int[] shape = ArrayMath.GetDimensions(matrix);
             if (shape.Length != 2)
@@ -516,7 +500,7 @@ namespace STL.LIb
     {
         public Value Execute(Value[] args)
         {
-            LowLevelArgs.Require(args, 1, "matrixCols");
+            BuiltinArgs.Require(args, 1, "matrixCols");
             ArrayValue matrix = ArrayMath.RequireArray(args[0], "matrix");
             int[] shape = ArrayMath.GetDimensions(matrix);
             if (shape.Length != 2)
@@ -529,7 +513,7 @@ namespace STL.LIb
     {
         public Value Execute(Value[] args)
         {
-            LowLevelArgs.Require(args, 2, "matrixAdd");
+            BuiltinArgs.Require(args, 2, "matrixAdd");
             double[,] left = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[0], "left"));
             double[,] right = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[1], "right"));
 
@@ -551,7 +535,7 @@ namespace STL.LIb
     {
         public Value Execute(Value[] args)
         {
-            LowLevelArgs.Require(args, 2, "matrixSub");
+            BuiltinArgs.Require(args, 2, "matrixSub");
             double[,] left = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[0], "left"));
             double[,] right = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[1], "right"));
 
@@ -573,7 +557,7 @@ namespace STL.LIb
     {
         public Value Execute(Value[] args)
         {
-            LowLevelArgs.Require(args, 2, "matrixMul");
+            BuiltinArgs.Require(args, 2, "matrixMul");
             double[,] left = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[0], "left"));
             double[,] right = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[1], "right"));
 
@@ -605,7 +589,7 @@ namespace STL.LIb
     {
         public Value Execute(Value[] args)
         {
-            LowLevelArgs.Require(args, 1, "matrixTranspose");
+            BuiltinArgs.Require(args, 1, "matrixTranspose");
             double[,] source = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[0], "matrix"));
             int rows = source.GetLength(0);
             int cols = source.GetLength(1);
@@ -705,7 +689,7 @@ namespace STL.LIb
         }
     }
 
-    static class LowLevelArgs
+    static class BuiltinArgs
     {
         public static void Require(Value[] args, int count, string functionName)
         {
@@ -713,192 +697,13 @@ namespace STL.LIb
                 throw new Exception(functionName + " expects " + count + " argument(s).");
         }
 
-        public static string RegisterName(Value value)
-        {
-            return value.ToString();
-        }
-    }
-
-    class GetRegisterFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            LowLevelArgs.Require(args, 1, "getReg");
-            return new DoubleValue(LowLevelRuntime.GetRegister(LowLevelArgs.RegisterName(args[0])));
-        }
-    }
-
-    class SetRegisterFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            LowLevelArgs.Require(args, 2, "setReg");
-            int value = LowLevelRuntime.SetRegister(LowLevelArgs.RegisterName(args[0]), args[1].ToInt());
-            return new DoubleValue(value);
-        }
-    }
-
-    class MovRegisterFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            LowLevelArgs.Require(args, 2, "mov");
-            int value = LowLevelRuntime.SetRegister(LowLevelArgs.RegisterName(args[0]), args[1].ToInt());
-            return new DoubleValue(value);
-        }
-    }
-
-    class RegAddFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            LowLevelArgs.Require(args, 2, "regAdd");
-            string register = LowLevelArgs.RegisterName(args[0]);
-            int value = LowLevelRuntime.GetRegister(register) + args[1].ToInt();
-            LowLevelRuntime.SetRegister(register, value);
-            return new DoubleValue(value);
-        }
-    }
-
-    class RegSubFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            LowLevelArgs.Require(args, 2, "regSub");
-            string register = LowLevelArgs.RegisterName(args[0]);
-            int value = LowLevelRuntime.GetRegister(register) - args[1].ToInt();
-            LowLevelRuntime.SetRegister(register, value);
-            return new DoubleValue(value);
-        }
-    }
-
-    class RegAndFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            LowLevelArgs.Require(args, 2, "regAnd");
-            string register = LowLevelArgs.RegisterName(args[0]);
-            int value = LowLevelRuntime.GetRegister(register) & args[1].ToInt();
-            LowLevelRuntime.SetRegister(register, value);
-            return new DoubleValue(value);
-        }
-    }
-
-    class RegOrFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            LowLevelArgs.Require(args, 2, "regOr");
-            string register = LowLevelArgs.RegisterName(args[0]);
-            int value = LowLevelRuntime.GetRegister(register) | args[1].ToInt();
-            LowLevelRuntime.SetRegister(register, value);
-            return new DoubleValue(value);
-        }
-    }
-
-    class RegXorFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            LowLevelArgs.Require(args, 2, "regXor");
-            string register = LowLevelArgs.RegisterName(args[0]);
-            int value = LowLevelRuntime.GetRegister(register) ^ args[1].ToInt();
-            LowLevelRuntime.SetRegister(register, value);
-            return new DoubleValue(value);
-        }
-    }
-
-    class RegShlFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            LowLevelArgs.Require(args, 2, "regShl");
-            string register = LowLevelArgs.RegisterName(args[0]);
-            int value = LowLevelRuntime.GetRegister(register) << args[1].ToInt();
-            LowLevelRuntime.SetRegister(register, value);
-            return new DoubleValue(value);
-        }
-    }
-
-    class RegShrFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            LowLevelArgs.Require(args, 2, "regShr");
-            string register = LowLevelArgs.RegisterName(args[0]);
-            int value = LowLevelRuntime.GetRegister(register) >> args[1].ToInt();
-            LowLevelRuntime.SetRegister(register, value);
-            return new DoubleValue(value);
-        }
-    }
-
-    class RegNotFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            LowLevelArgs.Require(args, 1, "regNot");
-            string register = LowLevelArgs.RegisterName(args[0]);
-            int value = ~LowLevelRuntime.GetRegister(register);
-            LowLevelRuntime.SetRegister(register, value);
-            return new DoubleValue(value);
-        }
-    }
-
-    class PointerFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            LowLevelArgs.Require(args, 1, "ptr");
-            return new DoubleValue(LowLevelRuntime.Pointer(args[0].ToInt()));
-        }
-    }
-
-    class LoadFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            LowLevelArgs.Require(args, 1, "load");
-            return new DoubleValue(LowLevelRuntime.Load(args[0].ToInt()));
-        }
-    }
-
-    class StoreFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            LowLevelArgs.Require(args, 2, "store");
-            int value = LowLevelRuntime.Store(args[0].ToInt(), args[1].ToInt());
-            return new DoubleValue(value);
-        }
-    }
-
-    class LoadRegisterFromMemoryFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            LowLevelArgs.Require(args, 2, "ld");
-            string register = LowLevelArgs.RegisterName(args[0]);
-            int value = LowLevelRuntime.Load(args[1].ToInt());
-            LowLevelRuntime.SetRegister(register, value);
-            return new DoubleValue(value);
-        }
-    }
-
-    class StoreRegisterToMemoryFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            LowLevelArgs.Require(args, 2, "st");
-            int value = LowLevelRuntime.Store(args[0].ToInt(), args[1].ToInt());
-            return new DoubleValue(value);
-        }
     }
 
     class BitAndFunction : Function
     {
         public Value Execute(Value[] args)
         {
-            LowLevelArgs.Require(args, 2, "band");
+            BuiltinArgs.Require(args, 2, "band");
             return new DoubleValue(args[0].ToInt() & args[1].ToInt());
         }
     }
@@ -907,7 +712,7 @@ namespace STL.LIb
     {
         public Value Execute(Value[] args)
         {
-            LowLevelArgs.Require(args, 2, "bor");
+            BuiltinArgs.Require(args, 2, "bor");
             return new DoubleValue(args[0].ToInt() | args[1].ToInt());
         }
     }
@@ -916,7 +721,7 @@ namespace STL.LIb
     {
         public Value Execute(Value[] args)
         {
-            LowLevelArgs.Require(args, 2, "bxor");
+            BuiltinArgs.Require(args, 2, "bxor");
             return new DoubleValue(args[0].ToInt() ^ args[1].ToInt());
         }
     }
@@ -925,7 +730,7 @@ namespace STL.LIb
     {
         public Value Execute(Value[] args)
         {
-            LowLevelArgs.Require(args, 1, "bnot");
+            BuiltinArgs.Require(args, 1, "bnot");
             return new DoubleValue(~args[0].ToInt());
         }
     }
@@ -934,7 +739,7 @@ namespace STL.LIb
     {
         public Value Execute(Value[] args)
         {
-            LowLevelArgs.Require(args, 2, "bshl");
+            BuiltinArgs.Require(args, 2, "bshl");
             return new DoubleValue(args[0].ToInt() << args[1].ToInt());
         }
     }
@@ -943,7 +748,7 @@ namespace STL.LIb
     {
         public Value Execute(Value[] args)
         {
-            LowLevelArgs.Require(args, 2, "bshr");
+            BuiltinArgs.Require(args, 2, "bshr");
             return new DoubleValue(args[0].ToInt() >> args[1].ToInt());
         }
     }
@@ -952,7 +757,7 @@ namespace STL.LIb
     {
         public Value Execute(Value[] args)
         {
-            LowLevelArgs.Require(args, 2, "addToArr");
+            BuiltinArgs.Require(args, 2, "addToArr");
             ArrayValue array = ArrayMath.RequireArray(args[0], "array");
             return array.Append(args[1]);
         }

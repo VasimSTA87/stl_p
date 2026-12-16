@@ -1,8 +1,8 @@
 # STL Editor modernization
 
 Target: native-compiler-mvp, .NET Framework 4.7.2, C# 7.3, ScintillaNET 4.2.
-No new NuGet packages or changes to STL syntax, native code generation, or the
-existing LLVM/Clang service. The executable also supports an internal worker
+No new NuGet packages. STL Native x64 is the sole compiler backend;
+LLVM/Clang and their alternate compiler AST have been removed. The executable also supports an internal worker
 mode, invoked by the editor with redirected standard streams.
 
 ## Workspace
@@ -10,7 +10,7 @@ mode, invoked by the editor with redirected standard streams.
 - Seven menus, command toolbar, collapsible project tree and results panes.
 - Independent source tabs, dirty markers, save all, close confirmation.
 - Project and current-file entry points; existing project manifest format.
-- Native x64, LLVM IR and Clang EXE output selection.
+- Native x64 EXE output; fixed compiler target. Existing .ll files can still be opened as text.
 - F5 interprets the project entry (or current file without a project); Ctrl+F5
   interprets the active tab. F6 builds the project; F7 parses the current tab.
   Shift+F5 builds and runs an EXE. Ctrl+Shift+F5 stops the running process.
@@ -41,8 +41,8 @@ Manual checks:
 3. Run a program printing a line then calling input(); verify output appears
    before entry, enter text, and check the result. Run an infinite loop and
    stop it; confirm the editor remains responsive.
-4. Build a known native test and execute its EXE. Try LLVM IR; verify the .ll
-   remains on disk and cannot be launched as an EXE. Test Clang if installed.
+4. Build a known native test and execute its EXE without LLVM/Clang on PATH.
+   Verify only the Native x64 target is available, and no .ll is generated.
 5. Check invalid syntax and native diagnostic handling; double-click a
    diagnostic that contains a source location.
 6. Toggle both themes, hide/reopen both panes, resize the window, change

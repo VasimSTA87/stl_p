@@ -154,10 +154,7 @@
     <Compile Include="Expressions\ValueExpression.cs" />
     <Compile Include="Expressions\UnaryExpression.cs" />
     <Compile Include="Expressions\VariableExpression.cs" />
-    <Compile Include="Compiler\CompilerAst.cs" />
-    <Compile Include="Compiler\IrValue.cs" />
-    <Compile Include="Compiler\LlvmIrCompiler.cs" />
-    <Compile Include="Compiler\LlvmCompilationService.cs" />
+    <Compile Include="Compiler\CompilerException.cs" />
     <Compile Include="Compiler\Native\NativeCompiler.cs" />
     <Compile Include="Compiler\Native\X64Emitter.cs" />
     <Compile Include="Compiler\Native\PeWriter.cs" />
@@ -169,7 +166,6 @@
     <Compile Include="LIb\DoubleValue.cs" />
     <Compile Include="LIb\Function.cs" />
     <Compile Include="LIb\Functions.cs" />
-    <Compile Include="LIb\LowLevelRuntime.cs" />
     <Compile Include="LIb\NullValue.cs" />
     <Compile Include="LIb\StringValue.cs" />
     <Compile Include="LIb\Structures.cs" />
@@ -194,7 +190,6 @@
       <DependentUpon>Resource.resx</DependentUpon>
     </Compile>
     <Compile Include="Statements\ArrayAssigmentStatement.cs" />
-    <Compile Include="Statements\AsmStatement.cs" />
     <Compile Include="Statements\AssigmentStatement.cs" />
     <Compile Include="Statements\BlockStatement.cs" />
     <Compile Include="Statements\BreakStatement.cs" />
