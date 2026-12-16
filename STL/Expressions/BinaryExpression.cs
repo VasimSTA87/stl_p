@@ -10,6 +10,10 @@ namespace STL.Expressions
         private readonly Expression expr2;
         private readonly string operration;
 
+        internal Expression NativeLeft { get { return expr1; } }
+        internal Expression NativeRight { get { return expr2; } }
+        internal string NativeOperator { get { return operration; } }
+
         public BinaryExpression(char operration, Expression expr1, Expression expr2)
             : this(operration.ToString(), expr1, expr2)
         {
@@ -47,6 +51,9 @@ namespace STL.Expressions
                         throw new Exception("0c00000");
                 }
             }
+
+            Value typedResult;
+            if (SizedTypes.TryArithmetic(operration, v1, v2, out typedResult)) return typedResult;
 
             if (operration == "&" || operration == "|" || operration == "^" ||
                 operration == "<<" || operration == ">>")

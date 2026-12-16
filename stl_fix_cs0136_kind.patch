@@ -1,0 +1,13 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 05726e5..4d973de 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -2853,7 +2853,7 @@ namespace STL.Compiler.Native
+ 
+         private void RequireArrayIndex(Expression expression)
+         {
+-            if (EmitRuntimeRead(expression, kind => ConvertToFloatOperand(kind, false, "array index or size"))) return;
++            if (EmitRuntimeRead(expression, runtimeKind => ConvertToFloatOperand(runtimeKind, false, "array index or size"))) return;
+             ValueKind kind = EmitExpression(expression);
+             if (IsSizedInteger(kind)) emitter.SizedIntegerToDouble(UnsignedInteger(kind), false, "array index or size");
+             else if (!IsNumericKind(kind) && !IsSizedFloat(kind))

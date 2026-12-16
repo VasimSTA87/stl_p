@@ -23,10 +23,48 @@ namespace STL.Statements
         private readonly string typeOfFile;
         private readonly string directory;
 
+        internal string NativeType { get { return typeOfFile; } }
+        internal string NativeModule { get { return directory; } }
+
         public ImportStatement(string type, string dir)
         {
             directory = dir;
             typeOfFile = type;
+        }
+
+        private sealed class Kernel32Function : Function
+        {
+            private readonly string name;
+            public Kernel32Function(string name) { this.name = name; }
+
+            [System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling = true)]
+            private static extern ulong GetTickCount64();
+            [System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling = true)]
+            private static extern uint GetCurrentProcessId();
+            [System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling = true)]
+            private static extern uint GetCurrentThreadId();
+            [System.Runtime.InteropServices.DllImport("kernel32.dll", ExactSpelling = true)]
+            private static extern void Sleep(uint milliseconds);
+
+            public Value Execute(Value[] args)
+            {
+                int count = name == "Sleep" ? 1 : 0;
+                if (args.Length != count) throw new Exception(name + " expects " + count + " argument(s).");
+                switch (name)
+                {
+                    case "GetTickCount64": return new DoubleValue((double)GetTickCount64());
+                    case "GetCurrentProcessId": return new DoubleValue((double)GetCurrentProcessId());
+                    case "GetCurrentThreadId": return new DoubleValue((double)GetCurrentThreadId());
+                    case "Sleep":
+                        if (!(args[0] is DoubleValue)) throw new Exception("Sleep requires a number.");
+                        double duration = Math.Truncate(args[0].ToDouble());
+                        if (double.IsNaN(duration) || duration < 0 || duration > 60000)
+                            throw new Exception("Sleep duration out of range (0..60000 ms).");
+                        Sleep((uint)duration);
+                        return new DoubleValue(0);
+                    default: throw new Exception("Unsupported kernel32 function: " + name);
+                }
+            }
         }
 
         public void Execute()
@@ -34,6 +72,14 @@ namespace STL.Statements
             if (typeOfFile == "stl")
             {
                 ExecuteStlFile();
+                return;
+            }
+
+            if (typeOfFile == "dll" && string.Equals(directory, "kernel32", StringComparison.OrdinalIgnoreCase))
+            {
+                // This explicitly supported native library is not a CLR assembly.
+                foreach (string name in new[] { "GetTickCount64", "GetCurrentProcessId", "GetCurrentThreadId", "Sleep" })
+                    Functions.Set(name, new Kernel32Function(name), AccessModifier.Public);
                 return;
             }
 

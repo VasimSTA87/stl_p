@@ -10,6 +10,9 @@ namespace STL.Statements
         private readonly List<string> names;
         private readonly Dictionary<string, Expression> expressions;
         private readonly AccessModifier accessModifier;
+        internal string NativeName { get { return structName; } }
+        internal IList<string> NativeFields { get { return names; } }
+        internal IDictionary<string, Expression> NativeInitializers { get { return expressions; } }
 
         public StructAssigmentStatement(string structName, List<string> names, Dictionary<string, Expression> valueses, AccessModifier accessModifier = AccessModifier.Private)
         {

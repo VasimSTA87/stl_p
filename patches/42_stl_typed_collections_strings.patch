@@ -1,0 +1,781 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 70fdc3d..08fc5a3 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -16,7 +16,9 @@ namespace STL.Compiler.Native
+         private readonly Dictionary<string, int> variables = new Dictionary<string, int>(StringComparer.Ordinal);
+         private enum ValueKind { Number, String, Array, Null, StringArray,
+             uint1, int8, uint8, int16, uint16, int32, uint32, int64, uint64,
+-            float8, ufloat8, float16, ufloat16, float32, ufloat32, float64, ufloat64 }
++            float8, ufloat8, float16, ufloat16, float32, ufloat32, float64, ufloat64,
++            Array_uint1, Array_int8, Array_uint8, Array_int16, Array_uint16, Array_int32, Array_uint32, Array_int64, Array_uint64,
++            Array_float8, Array_ufloat8, Array_float16, Array_ufloat16, Array_float32, Array_ufloat32, Array_float64, Array_ufloat64 }
+ 
+         private static bool IsSizedInteger(ValueKind kind) { return (int)kind >= (int)ValueKind.uint1 && (int)kind <= (int)ValueKind.uint64; }
+         private static bool IsSizedFloat(ValueKind kind) { return (int)kind >= (int)ValueKind.float8 && (int)kind <= (int)ValueKind.ufloat64; }
+@@ -115,8 +117,38 @@ namespace STL.Compiler.Native
+             else if (!IsNumericKind(kind)) throw new CompilerException("Native: condition must be numeric.", 0);
+         }
+ 
++        private static bool IsTypedArray(ValueKind kind)
++        { return (int)kind >= (int)ValueKind.Array_uint1 && (int)kind <= (int)ValueKind.Array_ufloat64; }
++        private static ValueKind TypedArrayKind(ValueKind element)
++        {
++            return (ValueKind)((int)ValueKind.Array_uint1 + (int)element - (int)ValueKind.uint1);
++        }
++        private static ValueKind ElementKind(ValueKind array)
++        {
++            return (ValueKind)((int)ValueKind.uint1 + (int)array - (int)ValueKind.Array_uint1);
++        }
++        private static int TypedArrayTag(ValueKind element)
++        { return 4 + (int)element - (int)ValueKind.uint1; }
+         private static bool IsArrayKind(ValueKind kind)
+-        { return kind == ValueKind.Array || kind == ValueKind.StringArray; }
++        { return kind == ValueKind.Array || kind == ValueKind.StringArray || IsTypedArray(kind); }
++        private static bool IsProtectedKind(ValueKind kind)
++        { return IsSizedNumeric(kind) || kind == ValueKind.String; }
++        private ValueKind PreserveAssignedKind(string name, ValueKind next, Expression expression)
++        {
++            ValueKind previous;
++            if (assigned.Contains(name) && kinds.TryGetValue(name, out previous) && IsProtectedKind(previous) &&
++                !SizedTypes.AllowsTypeChange(expression))
++            {
++                if (previous == ValueKind.String)
++                {
++                    if (next != ValueKind.String)
++                        throw new CompilerException("Native: '" + name + "' has string type; use an explicit numeric prefix to change it.", 0);
++                }
++                else ConvertTyped(next, previous, false, "variable or field '" + name + "' (" + previous + ")");
++                return previous;
++            }
++            return next;
++        }
+ 
+         private static bool IsNumericKind(ValueKind kind)
+         { return kind == ValueKind.Number || kind == ValueKind.Null; }
+@@ -736,8 +768,13 @@ namespace STL.Compiler.Native
+                 if (function != null) throw StructureError("global structure access inside functions is not supported.");
+                 if (!locals.ContainsKey(StructureKey(fieldAssignment.NativeStructureName)))
+                     throw StructureError("structure '" + fieldAssignment.NativeStructureName + "' is not definitely declared.");
+-                locals[FieldKey(fieldAssignment.NativeStructureName, fieldAssignment.NativeFieldName)] =
+-                    InferExpression(fieldAssignment.NativeExpression, locals);
++                string key = FieldKey(fieldAssignment.NativeStructureName, fieldAssignment.NativeFieldName);
++                ValueKind? next = InferExpression(fieldAssignment.NativeExpression, locals);
++                ValueKind? previous;
++                if (!SizedTypes.AllowsTypeChange(fieldAssignment.NativeExpression) &&
++                    locals.TryGetValue(key, out previous) && previous.HasValue && IsProtectedKind(previous.Value))
++                    next = previous;
++                locals[key] = next;
+                 return;
+             }
+             var assignment = statement as AssigmentStatement;
+@@ -745,8 +782,8 @@ namespace STL.Compiler.Native
+             {
+                 ValueKind? next = InferExpression(assignment.NativeExpression, locals);
+                 ValueKind? previous;
+-                if (!(assignment.NativeExpression is ExplicitTypeExpression) &&
+-                    locals.TryGetValue(assignment.NativeVariable, out previous) && previous.HasValue && IsSizedNumeric(previous.Value))
++                if (!SizedTypes.AllowsTypeChange(assignment.NativeExpression) &&
++                    locals.TryGetValue(assignment.NativeVariable, out previous) && previous.HasValue && IsProtectedKind(previous.Value))
+                     next = previous;
+                 locals[assignment.NativeVariable] = next;
+                 return;
+@@ -860,6 +897,7 @@ namespace STL.Compiler.Native
+                 if (!locals.TryGetValue(index.NativeVariable, out kind))
+                     throw new CompilerException("Native: variable '" + index.NativeVariable + "' is not definitely assigned.", 0);
+                 if (!kind.HasValue) return null;
++                if (IsTypedArray(kind.Value)) return ElementKind(kind.Value);
+                 return kind == ValueKind.String || kind == ValueKind.StringArray ? ValueKind.String : ValueKind.Number;
+             }
+             var binary = expression as BinaryExpression;
+@@ -981,11 +1019,19 @@ namespace STL.Compiler.Native
+                 }
+                 switch (call.NativeName)
+                 {
+-                    case "newArray": case "newNDArray": case "newMatrix": case "arrGetArray": return ValueKind.Array;
++                    case "newArray":
++                        if (args.Count > 1 && !known) return null;
++                        return args.Count > 1 && args[0] is ExplicitTypeExpression && IsSizedNumeric(types[0]) ? TypedArrayKind(types[0]) : ValueKind.Array;
++                    case "newNDArray": case "newMatrix": case "arrGetArray": return ValueKind.Array;
+                     case "stringToArray": return ValueKind.StringArray;
+                     case "arrGetString": case "input": case "readf": case "utf16Decode": return ValueKind.String;
+-                    case "arrSet": return args.Count >= 3 && known ? (ValueKind?)types[args.Count - 1] : null;
+-                    case "len": case "arrGet": case "matrixGet": case "matrixRows": case "matrixCols":
++                    case "arrSet":
++                        if (args.Count < 3 || !known) return null;
++                        return IsTypedArray(types[0]) ? ElementKind(types[0]) : types[args.Count - 1];
++                    case "arrGet":
++                        if (!known) return null;
++                        return args.Count > 0 && IsTypedArray(types[0]) ? ElementKind(types[0]) : ValueKind.Number;
++                    case "len": case "matrixGet": case "matrixRows": case "matrixCols":
+                     case "gcCollect": case "gcLiveBytes":
+                     case "sin": case "cos": case "tan": case "toNum":
+                     case "existsFile": case "writef": case "appendText": case "copy": case "move": case "del":
+@@ -1202,7 +1248,7 @@ namespace STL.Compiler.Native
+                 case "newArray":
+                     if (args.Count == 1)
+                     {
+-                        RequireNumber(args[0]);
++                        RequireArrayIndex(args[0]);
+                         emitter.NewArray();
+                         return ValueKind.Array;
+                     }
+@@ -1210,12 +1256,28 @@ namespace STL.Compiler.Native
+                     // Evaluate arguments before allocating, as the interpreter does.
+                     var slots = new List<int>();
+                     var tags = new List<int>();
++                    ValueKind? elementKind = null;
++                    var elementKinds = new List<ValueKind>();
+                     foreach (Expression arg in args)
+                     {
+-                        tags.Add(ArrayTag(EmitExpression(arg)));
++                        ValueKind argKind = EmitExpression(arg);
++                        if (slots.Count == 0 && arg is ExplicitTypeExpression && IsSizedNumeric(argKind)) elementKind = argKind;
+                         int slot = emitter.NewSlot();
+                         emitter.StoreSlot(slot);
+                         slots.Add(slot);
++                        elementKinds.Add(argKind);
++                    }
++                    // Evaluate all arguments before conversions, as in the interpreter.
++                    for (int i = 0; i < slots.Count; i++)
++                    {
++                        if (elementKind.HasValue)
++                        {
++                            emitter.LoadSlot(slots[i]);
++                            ConvertTyped(elementKinds[i], elementKind.Value, false, "typed array initializer");
++                            emitter.StoreSlot(slots[i]);
++                            tags.Add(TypedArrayTag(elementKind.Value));
++                        }
++                        else tags.Add(ArrayTag(elementKinds[i]));
+                     }
+                     emitter.LoadNumber(args.Count);
+                     emitter.NewArray();
+@@ -1232,7 +1294,7 @@ namespace STL.Compiler.Native
+                         }
+                     }
+                     emitter.LoadSlot(array);
+-                    return ValueKind.Array;
++                    return elementKind.HasValue ? TypedArrayKind(elementKind.Value) : ValueKind.Array;
+                 case "stringToArray":
+                     if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
+                     ConvertToText(EmitExpression(args[0]));
+@@ -1261,12 +1323,11 @@ namespace STL.Compiler.Native
+                         throw new CompilerException("Native: array getter expects array and index(es).", 0);
+                     ValueKind result = call.NativeName == "arrGetString" ? ValueKind.String :
+                         call.NativeName == "arrGetArray" ? ValueKind.Array : ValueKind.Number;
+-                    EmitIndexedCall(args, false, result);
+-                    return result;
++                    return EmitIndexedCall(args, false, result, call.NativeName == "arrGet");
+                 case "arrSet": case "matrixSet":
+                     if (args.Count < 3 || (call.NativeName == "matrixSet" && args.Count != 4))
+                         throw new CompilerException("Native: array setter expects array, index(es), value.", 0);
+-                    return EmitIndexedCall(args, true, ValueKind.Number);
++                    return EmitIndexedCall(args, true, ValueKind.Number, call.NativeName == "arrSet");
+                 case "matrixRows": case "matrixCols":
+                     if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
+                     RequireArray(args[0]);
+@@ -1288,27 +1349,36 @@ namespace STL.Compiler.Native
+ 
+         private static int ArrayTag(ValueKind kind)
+         {
+-            if (kind == ValueKind.Null || IsSizedNumeric(kind))
+-                throw new CompilerException("Native: null and explicitly sized numeric array elements are not supported yet.", 0);
++            if (kind == ValueKind.Null || IsSizedNumeric(kind) || IsTypedArray(kind))
++                throw new CompilerException("Native: use a typed first numeric element for typed arrays; nested typed arrays and null elements are not supported.", 0);
+             return kind == ValueKind.Number ? 1 : kind == ValueKind.String ? 2 : 3;
+         }
+ 
+         // Evaluate all call arguments before walking the array, matching the
+         // interpreter's function-call evaluation order.
+-        private ValueKind EmitIndexedCall(IList<Expression> args, bool set, ValueKind result)
++        private ValueKind EmitIndexedCall(IList<Expression> args, bool set, ValueKind result, bool allowTyped)
+         {
+-            RequireArray(args[0]);
++            ValueKind arrayKind = EmitExpression(args[0]);
++            if (!IsArrayKind(arrayKind)) throw new CompilerException("Native: an array is required.", 0);
++            bool typed = IsTypedArray(arrayKind);
++            if (typed && (!allowTyped || args.Count != (set ? 3 : 2)))
++                throw new CompilerException("Native: typed arrays require a single index and arrGet/arrSet.", 0);
+             int current = emitter.NewSlot(); emitter.StoreSlot(current);
+             var indices = new List<int>();
+             for (int i = 1; i < args.Count - (set ? 1 : 0); i++)
+             {
+-                RequireNumber(args[i]);
++                RequireArrayIndex(args[i]);
+                 int index = emitter.NewSlot(); emitter.StoreSlot(index); indices.Add(index);
+             }
+             int value = -1;
+             if (set)
+             {
+                 result = EmitExpression(args[args.Count - 1]);
++                if (typed)
++                {
++                    ConvertTyped(result, ElementKind(arrayKind), false, "typed array element");
++                    result = ElementKind(arrayKind);
++                }
+                 value = emitter.NewSlot(); emitter.StoreSlot(value);
+             }
+             for (int i = 0; i < indices.Count - 1; i++)
+@@ -1316,8 +1386,14 @@ namespace STL.Compiler.Native
+                 emitter.LoadSlot(indices[i]); emitter.ArrayGet(current, 3); emitter.StoreSlot(current);
+             }
+             int last = indices[indices.Count - 1];
+-            if (set) emitter.ArraySet(current, last, value, ArrayTag(result));
+-            else { emitter.LoadSlot(last); emitter.ArrayGet(current, ArrayTag(result)); }
++            if (typed) result = ElementKind(arrayKind);
++            int tag = typed ? TypedArrayTag(result) : ArrayTag(result);
++            if (set)
++            {
++                emitter.ArraySet(current, last, value, tag);
++                emitter.LoadSlot(value);
++            }
++            else { emitter.LoadSlot(last); emitter.ArrayGet(current, tag); }
+             return result;
+         }
+ 
+@@ -1385,18 +1461,26 @@ namespace STL.Compiler.Native
+             emitter.LoadSlot(offset);
+         }
+ 
+-        private void EmitArraySet(Expression index, Expression value)
++        private void EmitArraySet(Expression index, Expression value, ValueKind arrayKind)
+         {
+             // Save the reference before evaluating index/value; these may call functions.
+             int arraySlot = emitter.NewSlot();
+             emitter.StoreSlot(arraySlot);
+-            RequireNumber(index);
++            RequireArrayIndex(index);
+             int indexSlot = emitter.NewSlot();
+             emitter.StoreSlot(indexSlot);
+             ValueKind kind = EmitExpression(value);
++            int tag;
++            if (IsTypedArray(arrayKind))
++            {
++                ValueKind target = ElementKind(arrayKind);
++                ConvertTyped(kind, target, false, "typed array element");
++                tag = TypedArrayTag(target);
++            }
++            else tag = ArrayTag(kind);
+             int valueSlot = emitter.NewSlot();
+             emitter.StoreSlot(valueSlot);
+-            emitter.ArraySet(arraySlot, indexSlot, valueSlot, ArrayTag(kind));
++            emitter.ArraySet(arraySlot, indexSlot, valueSlot, tag);
+         }
+ 
+         private void EmitWrite(Expression expression, bool newline)
+@@ -1445,7 +1529,6 @@ namespace STL.Compiler.Native
+             foreach (string field in structure.NativeFields)
+             {
+                 ValueKind fieldKind = EmitExpression(structure.NativeInitializers[field]);
+-                if (IsSizedNumeric(fieldKind)) throw StructureError("explicitly typed fields are not supported yet.");
+                 types.Add(fieldKind);
+                 int slot = emitter.NewSlot();
+                 emitter.StoreSlot(slot);
+@@ -1492,7 +1575,7 @@ namespace STL.Compiler.Native
+             if (arrayAssignment != null)
+             {
+                 LoadArrayVariable(arrayAssignment.NativeVariable);
+-                EmitArraySet(arrayAssignment.NativeIndex, arrayAssignment.NativeExpression);
++                EmitArraySet(arrayAssignment.NativeIndex, arrayAssignment.NativeExpression, kinds[arrayAssignment.NativeVariable]);
+                 return;
+             }
+             var structure = statement as StructAssigmentStatement;
+@@ -1504,7 +1587,7 @@ namespace STL.Compiler.Native
+                     throw StructureError("structure '" + fieldAssignment.NativeStructureName + "' is not definitely declared in this scope.");
+                 string key = FieldKey(fieldAssignment.NativeStructureName, fieldAssignment.NativeFieldName);
+                 ValueKind fieldKind = EmitExpression(fieldAssignment.NativeExpression);
+-                if (IsSizedNumeric(fieldKind)) throw StructureError("explicitly typed fields are not supported yet.");
++                fieldKind = PreserveAssignedKind(key, fieldKind, fieldAssignment.NativeExpression);
+                 StoreNamedValue(key, fieldKind);
+                 return;
+             }
+@@ -1514,13 +1597,7 @@ namespace STL.Compiler.Native
+                 string name = assignment.NativeVariable;
+                 RejectRegister(name);
+                 ValueKind next = EmitExpression(assignment.NativeExpression);
+-                ValueKind previous;
+-                if (assigned.Contains(name) && kinds.TryGetValue(name, out previous) && IsSizedNumeric(previous) &&
+-                    !(assignment.NativeExpression is ExplicitTypeExpression))
+-                {
+-                    ConvertTyped(next, previous, false, "variable '" + name + "' (" + previous + ")");
+-                    next = previous;
+-                }
++                next = PreserveAssignedKind(name, next, assignment.NativeExpression);
+                 StoreNamedValue(name, next);
+                 return;
+             }
+@@ -1746,7 +1823,13 @@ namespace STL.Compiler.Native
+                 emitter.LoadSlot(offset);
+                 int arraySlot = emitter.NewSlot();
+                 emitter.StoreSlot(arraySlot);
+-                RequireNumber(arrayAccess.NativeIndex);
++                RequireArrayIndex(arrayAccess.NativeIndex);
++                if (IsTypedArray(kind))
++                {
++                    ValueKind element = ElementKind(kind);
++                    emitter.ArrayGet(arraySlot, TypedArrayTag(element));
++                    return element;
++                }
+                 if (kind == ValueKind.String)
+                 {
+                     emitter.StringIndex(arraySlot);
+@@ -1983,10 +2066,21 @@ namespace STL.Compiler.Native
+                 throw new CompilerException("Native: a numeric expression is required.", 0);
+         }
+ 
++        private void RequireArrayIndex(Expression expression)
++        {
++            ValueKind kind = EmitExpression(expression);
++            if (IsSizedInteger(kind)) emitter.SizedIntegerToDouble(UnsignedInteger(kind), false, "array index or size");
++            else if (!IsNumericKind(kind) && !IsSizedFloat(kind))
++                throw new CompilerException("Native: a numeric index or size is required.", 0);
++        }
++
+         private void RequireArray(Expression expression)
+         {
+-            if (!IsArrayKind(EmitExpression(expression)))
++            ValueKind kind = EmitExpression(expression);
++            if (!IsArrayKind(kind))
+                 throw new CompilerException("Native: an array is required.", 0);
++            if (IsTypedArray(kind))
++                throw new CompilerException("Native: this operation is not implemented for typed arrays.", 0);
+         }
+ 
+         private static void RejectRegister(string name)
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 18233d6..fbd2be9 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -1524,6 +1524,7 @@ namespace STL.Compiler.Native
+             Mark(cell);
+             Emit(0x4D, 0x85, 0xD2); JumpCondition(0x84, nextOwner);
+             Emit(0x49, 0x83, 0x79, 0x08, 0x02); JumpCondition(0x82, nextCell); // unset/number
++            Emit(0x49, 0x83, 0x79, 0x08, 0x03); JumpCondition(0x87, nextCell); // sized numeric tags 4..20, not references
+             Emit(0x49, 0x39, 0x11); JumpCondition(0x84, mark);
+             Mark(nextCell);
+             Emit(0x49, 0x83, 0xC1, 0x10);
+diff --git a/STL/Expressions/ExplicitTypeExpression.cs b/STL/Expressions/ExplicitTypeExpression.cs
+index be7c3e6..26abcc8 100644
+--- a/STL/Expressions/ExplicitTypeExpression.cs
++++ b/STL/Expressions/ExplicitTypeExpression.cs
+@@ -4,8 +4,8 @@ using STL.LIb;
+ 
+ namespace STL.Expressions
+ {
+-    // Prefix conversion. Only this AST node at the root of an assignment
+-    // authorizes replacing a variable's established explicit type.
++    // Prefix conversion for numeric values. A numeric prefix or a quoted
++    // string literal at the root of an assignment authorizes retyping.
+     internal sealed class ExplicitTypeExpression : Expression
+     {
+         internal string TypeName { get; private set; }
+@@ -92,11 +92,6 @@ namespace STL.LIb
+         public StructValue ToStruct() { throw SizedTypes.Error("A number is not a structure."); }
+     }
+ 
+-    internal sealed class SizedString : StringValue
+-    {
+-        internal SizedString(string value) : base(value) { }
+-    }
+-
+     internal static class SizedTypes
+     {
+         private static readonly CultureInfo Invariant = CultureInfo.InvariantCulture;
+@@ -112,7 +107,7 @@ namespace STL.LIb
+         }
+         internal static bool IsTypeName(string kind)
+         {
+-            return IsInteger(kind) || kind == "string" || kind == "float8" || kind == "float16" ||
++            return IsInteger(kind) || kind == "float8" || kind == "float16" ||
+                 kind == "float32" || kind == "float64" || kind == "ufloat8" || kind == "ufloat16" ||
+                 kind == "ufloat32" || kind == "ufloat64";
+         }
+@@ -191,11 +186,9 @@ namespace STL.LIb
+                     decimal n = Convert.ToUInt64(text, 16);
+                     if (negative) n = -n;
+                     if (IsInteger(kind)) return IntegerValue(kind, n);
+-                    if (kind == "string") return new SizedString(n.ToString(Invariant));
+                     return FloatValue(kind, (double)n);
+                 }
+                 if (IsInteger(kind)) return IntegerValue(kind, decimal.Parse(signed, NumberStyles.Float, Invariant));
+-                if (kind == "string") return new SizedString(signed);
+                 return FloatValue(kind, double.Parse(signed, NumberStyles.Float, Invariant));
+             }
+             catch (OverflowException) { throw Error("Literal is out of range for " + kind + "."); }
+@@ -203,12 +196,6 @@ namespace STL.LIb
+         }
+         internal static Value ConvertValue(string kind, Value value, bool explicitConversion)
+         {
+-            if (kind == "string")
+-            {
+-                if (value == null || (!explicitConversion && !(value is StringValue)))
+-                    throw Error("Expected string. Use an explicit type conversion.");
+-                return new SizedString(value.ToString());
+-            }
+             if (!(value is SizedNumber) && !(value is DoubleValue) && !(explicitConversion && value is StringValue))
+                 throw Error("Expected a number for " + kind + ".");
+             try
+@@ -238,11 +225,22 @@ namespace STL.LIb
+         }
+         // An explicitly typed value fixes the destination type until an
+         // explicit prefix appears at the root of a later assignment.
++        internal static bool AllowsTypeChange(STL.Expressions.Expression expression)
++        {
++            var literal = expression as STL.Expressions.ValueExpression;
++            return expression is STL.Expressions.ExplicitTypeExpression ||
++                (literal != null && literal.NativeValue is StringValue);
++        }
+         internal static Value Assign(string name, Value previous, Value next, bool explicitChange)
+         {
+             if (explicitChange) return next;
++            if (previous is StringValue)
++            {
++                if (!(next is StringValue)) throw Error("Variable or field '" + name + "' has string type. Use an explicit numeric prefix to change it.");
++                return next;
++            }
+             var typed = previous as SizedNumber;
+-            string kind = typed != null ? typed.Kind : previous is SizedString ? "string" : null;
++            string kind = typed != null ? typed.Kind : null;
+             if (kind == null) return next;
+             try { return ConvertValue(kind, next, false); }
+             catch (Exception e) when (e is STL.Parser.StlException || e is OverflowException)
+diff --git a/STL/Expressions/FunctionalExpression.cs b/STL/Expressions/FunctionalExpression.cs
+index 75da3d7..638bb4d 100644
+--- a/STL/Expressions/FunctionalExpression.cs
++++ b/STL/Expressions/FunctionalExpression.cs
+@@ -5,6 +5,8 @@
+             Value foreignValue;
+             if (STL.Compiler.Native.ForeignInterpreter.TryInvoke(name, values, out foreignValue, this)) return foreignValue;
+             Function function = Functions.Get(name);
++            if (function is ArrayFunction && size > 1 && arguments[0] is ExplicitTypeExpression)
++                return ArrayValue.FromTypedInitializers(values);
+             if (function is UserDefineFunction userDefineFunction)
+             {
+                 if (size != userDefineFunction.GetArgsCount())
+diff --git a/STL/LIb/ArrayValue.cs b/STL/LIb/ArrayValue.cs
+index 85680f3..96c9af5 100644
+--- a/STL/LIb/ArrayValue.cs
++++ b/STL/LIb/ArrayValue.cs
+@@ -5,6 +5,30 @@ namespace STL.LIb
+     internal class ArrayValue : Value
+     {
+         private Value[] elements;
++        // Null means an ordinary legacy array. A sized element kind belongs to
++        // the array object, so aliases and copies cannot bypass its checks.
++        private readonly string elementKind;
++        internal string ElementKind { get { return elementKind; } }
++
++        internal static ArrayValue FromTypedInitializers(Value[] values)
++        {
++            var first = values.Length == 0 ? null : values[0] as SizedNumber;
++            if (first == null) throw SizedTypes.Error("A typed array requires a numeric type prefix in its first initializer.");
++            return new ArrayValue(values, first.Kind);
++        }
++
++        private ArrayValue(Value[] values, string kind)
++        {
++            elementKind = kind;
++            elements = new Value[values.Length];
++            for (int i = 0; i < values.Length; i++) Set(i, values[i]);
++        }
++
++        private Value CheckElement(Value value)
++        {
++            if (elementKind != null) return SizedTypes.ConvertValue(elementKind, value, false);
++            return value;
++        }
+ 
+         public ArrayValue(Value[] elements)
+         {
+@@ -22,6 +46,7 @@ namespace STL.LIb
+         {
+             if (array == null)
+                 throw new System.ArgumentNullException(nameof(array));
++            elementKind = array.elementKind;
+             elements = new Value[array.elements.Length];
+             array.elements.CopyTo(elements, 0);
+         }
+@@ -53,7 +78,7 @@ namespace STL.LIb
+         public void Set(int index, Value value)
+         {
+             EnsureIndex(index);
+-            elements[index] = value;
++            elements[index] = CheckElement(value);
+         }
+ 
+         public Value GetAt(int[] indices)
+@@ -94,7 +119,7 @@ namespace STL.LIb
+         {
+             Value[] next = new Value[elements.Length + 1];
+             elements.CopyTo(next, 0);
+-            next[next.Length - 1] = value;
++            next[next.Length - 1] = CheckElement(value);
+             elements = next;
+             return this;
+         }
+diff --git a/STL/LIb/Functions.cs b/STL/LIb/Functions.cs
+index 1633fd6..c7d46c7 100644
+--- a/STL/LIb/Functions.cs
++++ b/STL/LIb/Functions.cs
+@@ -49,7 +49,7 @@
+             int[] indices = ArrayMath.ReadIndices(args, 1, args.Length - 2);
+             Value value = args[args.Length - 1];
+             array.SetAt(indices, value);
+-            return value;
++            return array.GetAt(indices);
+         }
+     }
+ 
+diff --git a/STL/LIb/Structures.cs b/STL/LIb/Structures.cs
+index a68c574..2e8e4d1 100644
+--- a/STL/LIb/Structures.cs
++++ b/STL/LIb/Structures.cs
+@@ -1,9 +1,10 @@
+-        public static void SetValue(string structName, string valueName, Value value)
++        public static void SetValue(string structName, string valueName, Value value, bool explicitTypeChange = false)
+         {
+             AccessControl.EnsureAccessible("structure", structName);
+             if (IsExistsValue(structName, valueName))
+             {
+-                structures[structName][valueName] = value;
++                structures[structName][valueName] = SizedTypes.Assign(structName + "." + valueName,
++                    structures[structName][valueName], value, explicitTypeChange);
+                 return;
+             }
+             if (!IsExistsStructure(structName))
+diff --git a/STL/Statements/AssigmentStatement.cs b/STL/Statements/AssigmentStatement.cs
+index 82e09a7..7082462 100644
+--- a/STL/Statements/AssigmentStatement.cs
++++ b/STL/Statements/AssigmentStatement.cs
+@@ -43,7 +43,7 @@
+             Value result = expression.Eval();
+             if (!Variables.InNumericWorker && !Variables.IsExists(variable))
+                 AccessControl.Declare("variable", variable, accessModifier);
+-            Variables.Set(variable, result, expression is ExplicitTypeExpression);
++            Variables.Set(variable, result, SizedTypes.AllowsTypeChange(expression));
+         }
+     }
+ }
+diff --git a/STL/Statements/StructValueAssigmentStatement.cs b/STL/Statements/StructValueAssigmentStatement.cs
+index f12aa97..450b6b0 100644
+--- a/STL/Statements/StructValueAssigmentStatement.cs
++++ b/STL/Statements/StructValueAssigmentStatement.cs
+@@ -21,7 +21,7 @@ namespace STL.Statements
+ 
+         public void Execute()
+         {
+-            Structures.SetValue(structName, valuesName, expression.Eval());
++            Structures.SetValue(structName, valuesName, expression.Eval(), SizedTypes.AllowsTypeChange(expression));
+         }
+     }
+ }
+diff --git a/docs/STL-EXPLICIT-TYPES.md b/docs/STL-EXPLICIT-TYPES.md
+index 1489f35..b740f68 100644
+--- a/docs/STL-EXPLICIT-TYPES.md
++++ b/docs/STL-EXPLICIT-TYPES.md
+@@ -1,4 +1,6 @@
+-# Explicit value types (experimental, interpreter)
++# Explicit value types (historical interpreter implementation)
++
++**Updated:** see `STL-TYPED-COLLECTIONS.md` for current array, structure and string rules.
+ 
+ `a = int8 10` establishes an explicit type. `a = 20` and `a = b` retain the existing type and check representability. `a = int64 b` explicitly changes the type. An explicit prefix at the root of the RHS authorizes the change; `a += int64 1` does not. Use `int64 (a + b)` to cast a complete expression. Unannotated legacy values remain dynamic until a sized value is assigned. Type names are reserved in expression position.
+ 
+diff --git a/docs/STL-NATIVE-EXPLICIT-FLOATS.md b/docs/STL-NATIVE-EXPLICIT-FLOATS.md
+index 9b13570..edab7f7 100644
+--- a/docs/STL-NATIVE-EXPLICIT-FLOATS.md
++++ b/docs/STL-NATIVE-EXPLICIT-FLOATS.md
+@@ -1,5 +1,7 @@
+ # Explicit floating-point types
+ 
++For subsequent string, typed array and structure changes, see `STL-TYPED-COLLECTIONS.md`.
++
+ Use a prefix on a value, e.g. `x = float16 1.5`, `x += int8 1`, `x = float64 x`. Arguments are separated by spaces. Plain and compound assignments retain an established explicit type; a prefix on the assignment's root expression permits retyping.
+ 
+ * `float8`: E4M3, exponent bias 7, exponent 15 reserved, finite maximum 240, minimum positive subnormal 2^-9.
+diff --git a/docs/STL-TYPED-COLLECTIONS.md b/docs/STL-TYPED-COLLECTIONS.md
+new file mode 100644
+index 0000000..aceab1c
+--- /dev/null
++++ b/docs/STL-TYPED-COLLECTIONS.md
+@@ -0,0 +1,11 @@
++# Typed collections and ordinary strings
++
++Apply after stl_explicit_types_floats.patch. This supersedes the old explicit `string` prefix and the old limitation on typed structure fields and one-dimensional typed arrays.
++
++* Strings have one type. A quoted string literal at the root of an assignment permits retyping, as does an explicit numeric prefix. String values from expressions establish the string type when assigned to untyped destinations. Ordinary assignment to an established string destination must produce a string. This intentionally rejects old code that assigns a number to a string variable/field without a prefix; e.g. change `S.t = 0` to `S.t = int32 0` to release an old string reference. `string` is no longer a reserved type prefix. The interpreter's explicit text-to-number conversion still accepts numeric strings; use `toNum` in native mode as before.
++* `newArray(int8 10 20 int16 30)` creates a homogeneous numeric array, because the first initializer has an explicit numeric prefix. At least two initializers are needed in this syntax. Later initializers and writes are converted to the array's established element type with checked range/fraction/sign rules. Explicit casts on individual writes do not change the array's element type. Create a replacement array to change that type. `newArray(n)` still means allocate a legacy array of length n; `newArray(1 2 3)` remains a legacy array. The interpreter retains its previous mixed-value array behavior when no explicit first prefix is used; native legacy arrays still reject explicitly sized elements.
++* Reads, writes, len, arrGet(array index), arrSet(array index value), and user function specialization on array types are implemented for one-dimensional typed arrays. arrSet returns the converted stored value. Array aliases retain their element type. No typed multidimensional arrays or nested typed arrays in native mode yet. Matrix routines, FFI buffers and parallel map are not adapted to typed native arrays. The interpreter continues to expose its existing additional array APIs; their typed-array parity is not guaranteed.
++* Structure fields can have any implemented numeric type and follow the same protected-assignment rules as variables. Native restrictions on structure scope and retyping in control flow remain unchanged.
++* Native cells retain the existing 8-byte payload plus 8-byte tag; all 17 numeric element types have distinct tags (4..20), and the collector traces only string/array tags 2 and 3. This is not packed storage. Native typed indexes are converted to the existing numeric indexing representation; huge nonexact indexes are rejected. Legacy fractional indexes still truncate. Typed array storage is independent of any future ABI/FFI changes.
++
++Run `tests/TypedCollections.stl` in both modes and compare `tests/TypedCollections.expected.txt`. The seven independent error programs are `TypedArrayOverflow`, `TypedArrayInitializerOverflow`, `TypedArrayExplicitWriteOverflow`, `TypedArrayUnsignedFloat`, `TypedArrayAliasOverflow`, `TypedStructureOverflow`, and `TypedStringImplicitChange`. `TypedArrayNativeGC.stl` checks the native collector while exact uint64 values are live. Existing `ExplicitTypes.stl` and `ExplicitTypesInvalidString.stl` are updated to remove the obsolete prefix.
+diff --git a/tests/ExplicitTypes.stl b/tests/ExplicitTypes.stl
+index 049b383..7d9ba7b 100644
+--- a/tests/ExplicitTypes.stl
++++ b/tests/ExplicitTypes.stl
+@@ -23,7 +23,7 @@ f += float32 0.25
+ writeln f
+ u = ufloat64 2.5
+ writeln u
+-s = string "STL"
++s = "STL"
+ s = "new"
+ writeln s
+ s = int16 123
+diff --git a/tests/ExplicitTypesInvalidString.stl b/tests/ExplicitTypesInvalidString.stl
+index 6da124b..ef89153 100644
+--- a/tests/ExplicitTypesInvalidString.stl
++++ b/tests/ExplicitTypesInvalidString.stl
+@@ -1,2 +1,2 @@
+-a = string "STL"
++a = "STL"
+ a = 10
+diff --git a/tests/TypedArrayAliasOverflow.stl b/tests/TypedArrayAliasOverflow.stl
+new file mode 100644
+index 0000000..c9397a9
+--- /dev/null
++++ b/tests/TypedArrayAliasOverflow.stl
+@@ -0,0 +1,3 @@
++a = newArray(uint8 1 2)
++b = a
++arrSet(b 0 256)
+diff --git a/tests/TypedArrayExplicitWriteOverflow.stl b/tests/TypedArrayExplicitWriteOverflow.stl
+new file mode 100644
+index 0000000..b36b1a5
+--- /dev/null
++++ b/tests/TypedArrayExplicitWriteOverflow.stl
+@@ -0,0 +1,2 @@
++a = newArray(int8 10 20)
++a[0] = int64 5000000
+diff --git a/tests/TypedArrayInitializerOverflow.stl b/tests/TypedArrayInitializerOverflow.stl
+new file mode 100644
+index 0000000..efc2f66
+--- /dev/null
++++ b/tests/TypedArrayInitializerOverflow.stl
+@@ -0,0 +1 @@
++a = newArray(int8 10 128)
+diff --git a/tests/TypedArrayNativeGC.expected.txt b/tests/TypedArrayNativeGC.expected.txt
+new file mode 100644
+index 0000000..ade3612
+--- /dev/null
++++ b/tests/TypedArrayNativeGC.expected.txt
+@@ -0,0 +1,2 @@
++18446744073709551615
++9007199254740993
+diff --git a/tests/TypedArrayNativeGC.stl b/tests/TypedArrayNativeGC.stl
+new file mode 100644
+index 0000000..0c6f19b
+--- /dev/null
++++ b/tests/TypedArrayNativeGC.stl
+@@ -0,0 +1,4 @@
++a = newArray(uint64 18446744073709551615 uint64 9007199254740993)
++gcCollect()
++writeln a[0]
++writeln a[1]
+diff --git a/tests/TypedArrayOverflow.stl b/tests/TypedArrayOverflow.stl
+new file mode 100644
+index 0000000..f641393
+--- /dev/null
++++ b/tests/TypedArrayOverflow.stl
+@@ -0,0 +1,2 @@
++a = newArray(int8 10 20)
++a[0] = 128
+diff --git a/tests/TypedArrayUnsignedFloat.stl b/tests/TypedArrayUnsignedFloat.stl
+new file mode 100644
+index 0000000..0ca246d
+--- /dev/null
++++ b/tests/TypedArrayUnsignedFloat.stl
+@@ -0,0 +1,2 @@
++a = newArray(ufloat16 1.5 2.5)
++a[1] = -1
+diff --git a/tests/TypedCollections.expected.txt b/tests/TypedCollections.expected.txt
+new file mode 100644
+index 0000000..342f94a
+--- /dev/null
++++ b/tests/TypedCollections.expected.txt
+@@ -0,0 +1,18 @@
++STL
++123
++text
++100
++25
++3
++50
++42
++42
++42
++18446744073709551615
++9007199254740993
++1.75
++120
++5000000
++changed
++15
++restored
+diff --git a/tests/TypedCollections.stl b/tests/TypedCollections.stl
+new file mode 100644
+index 0000000..4b037d0
+--- /dev/null
++++ b/tests/TypedCollections.stl
+@@ -0,0 +1,43 @@
++// Run in both modes. No comma-separated arguments.
++string = "STL"
++writeln string
++string = int32 123
++writeln string
++string = "text"
++writeln string
++nums = newArray(int8 10 20 int16 30)
++nums[0] = 100
++nums[1] += int8 5
++writeln nums[0]
++writeln nums[1]
++writeln len(nums)
++alias = nums
++alias[uint8 2] = int32 50
++writeln arrGet(nums 2)
++writeln arrSet(nums 0 42)
++writeln nums[0]
++function first(array) {
++    return array[0]
++}
++writeln first(nums)
++wide = newArray(uint64 18446744073709551615 uint64 9007199254740993)
++writeln wide[0]
++writeln wide[1]
++real = newArray(float16 1.5 2.5)
++real[0] += float32 0.25
++writeln real[0]
++struct Point {
++    x = int8 10
++    y = float16 2.5
++    title = "point"
++}
++Point.x = 120
++writeln Point.x
++Point.x = int64 5000000
++writeln Point.x
++Point.title = "changed"
++writeln Point.title
++Point.title = int16 15
++writeln Point.title
++Point.title = "restored"
++writeln Point.title
+diff --git a/tests/TypedStringImplicitChange.stl b/tests/TypedStringImplicitChange.stl
+new file mode 100644
+index 0000000..b96d24f
+--- /dev/null
++++ b/tests/TypedStringImplicitChange.stl
+@@ -0,0 +1,3 @@
++a = "STL"
++b = 10
++a = b
+diff --git a/tests/TypedStructureOverflow.stl b/tests/TypedStructureOverflow.stl
+new file mode 100644
+index 0000000..0f30a5f
+--- /dev/null
++++ b/tests/TypedStructureOverflow.stl
+@@ -0,0 +1,2 @@
++struct S { x = int8 10 }
++S.x = 1000

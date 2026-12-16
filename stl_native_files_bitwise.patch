@@ -1,0 +1,659 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 7b9e42c..1fd0a46 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -427,11 +427,13 @@ namespace STL.Compiler.Native
+                 switch (call.NativeName)
+                 {
+                     case "newArray": case "newNDArray": case "newMatrix": case "arrGetArray": return ValueKind.Array;
+-                    case "arrGetString": case "input": return ValueKind.String;
++                    case "arrGetString": case "input": case "readf": return ValueKind.String;
+                     case "arrSet": return args.Count >= 3 && known ? (ValueKind?)types[args.Count - 1] : null;
+                     case "len": case "arrGet": case "matrixGet": case "matrixRows": case "matrixCols":
+                     case "gcCollect": case "gcLiveBytes":
+-                    case "sin": case "cos": case "tan": case "toNum": return ValueKind.Number;
++                    case "sin": case "cos": case "tan": case "toNum":
++                    case "existsFile": case "writef": case "appendText": case "copy": case "move": case "del":
++                    case "band": case "bor": case "bxor": case "bnot": case "bshl": case "bshr": return ValueKind.Number;
+                     case "matrixSet": return args.Count == 4 && known ? (ValueKind?)types[3] : null;
+                     default: throw new CompilerException("Native: unknown or unsupported function '" + call.NativeName + "'.", 0);
+                 }
+@@ -439,11 +441,11 @@ namespace STL.Compiler.Native
+             throw Unsupported(expression);
+         }
+ 
+-        private ValueKind EmitCall(FunctionalExpression call)
++        private ValueKind EmitCall(FunctionalExpression call, bool discardResult = false)
+         {
+             FunctionDefineStatement definition;
+             if (!functions.TryGetValue(call.NativeName, out definition))
+-                return EmitBuiltin(call);
++                return EmitBuiltin(call, discardResult);
+             var args = call.NativeArguments;
+             if (args.Count != definition.NativeParameters.Count)
+                 throw new CompilerException("Native: incorrect argument count for '" + call.NativeName + "'.", 0);
+@@ -467,7 +469,7 @@ namespace STL.Compiler.Native
+             return info.ReturnKind.Value;
+         }
+ 
+-        private ValueKind EmitBuiltin(FunctionalExpression call)
++        private ValueKind EmitBuiltin(FunctionalExpression call, bool discardResult)
+         {
+             var args = call.NativeArguments;
+             switch (call.NativeName)
+@@ -484,6 +486,35 @@ namespace STL.Compiler.Native
+                     if (args.Count != 0) throw BuiltinArity(call.NativeName, 0);
+                     emitter.ReadLine();
+                     return ValueKind.String;
++                case "readf": case "existsFile": case "writef": case "del":
++                case "appendText": case "copy": case "move":
++                    string fileOperation = call.NativeName;
++                    bool twoArguments = fileOperation == "appendText" || fileOperation == "copy" || fileOperation == "move";
++                    if (args.Count != (twoArguments ? 2 : 1)) throw BuiltinArity(fileOperation, twoArguments ? 2 : 1);
++                    if (fileOperation != "readf" && fileOperation != "existsFile" && !discardResult)
++                        throw new CompilerException("Native: '" + fileOperation + "' returns no value; use it as a statement.", 0);
++                    int path = EmitTextArgument(args[0], false);
++                    int other = twoArguments ? EmitTextArgument(args[1], fileOperation == "appendText") : -1;
++                    switch (fileOperation)
++                    {
++                        case "readf": emitter.FileRead(path); return ValueKind.String;
++                        case "existsFile": emitter.FileExists(path); break;
++                        case "writef": emitter.FileWrite(path, -1, false); break;
++                        case "appendText": emitter.FileWrite(path, other, true); break;
++                        case "copy": case "move": emitter.FileTransfer(path, other, fileOperation == "copy"); break;
++                        case "del": emitter.FileDelete(path); break;
++                    }
++                    return ValueKind.Number;
++                case "band": case "bor": case "bxor": case "bshl": case "bshr":
++                    if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
++                    RequireNumber(args[0]); int bitLeft = emitter.NewSlot(); emitter.StoreSlot(bitLeft);
++                    RequireNumber(args[1]);
++                    string bitOperator = call.NativeName == "band" ? "&" : call.NativeName == "bor" ? "|" :
++                        call.NativeName == "bxor" ? "^" : call.NativeName == "bshl" ? "<<" : ">>";
++                    emitter.Bitwise(bitOperator, bitLeft); return ValueKind.Number;
++                case "bnot":
++                    if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
++                    RequireNumber(args[0]); emitter.BitwiseNot(); return ValueKind.Number;
+                 case "gcCollect":
+                     if (args.Count != 0) throw BuiltinArity(call.NativeName, 0);
+                     emitter.GcCollect();
+@@ -763,7 +794,9 @@ namespace STL.Compiler.Native
+             var callStatement = statement as FunctionalStatement;
+             if (callStatement != null)
+             {
+-                EmitExpression(callStatement.NativeFunction);
++                var standaloneCall = callStatement.NativeFunction as FunctionalExpression;
++                if (standaloneCall != null) EmitCall(standaloneCall, true);
++                else EmitExpression(callStatement.NativeFunction);
+                 return;
+             }
+             if (statement is FunctionDefineStatement)
+@@ -988,7 +1021,8 @@ namespace STL.Compiler.Native
+             if (binary != null)
+             {
+                 string operation = binary.NativeOperator;
+-                if (operation != "+" && operation != "-" && operation != "*" && operation != "/")
++                bool bitwise = operation == "&" || operation == "|" || operation == "^" || operation == "<<" || operation == ">>";
++                if (!bitwise && operation != "+" && operation != "-" && operation != "*" && operation != "/")
+                     throw new CompilerException("Native MVP: unsupported binary operator '" + operation + "'.", 0);
+                 ValueKind left = EmitExpression(binary.NativeLeft);
+                 int temporary = emitter.NewSlot();
+@@ -996,7 +1030,8 @@ namespace STL.Compiler.Native
+                 ValueKind right = EmitExpression(binary.NativeRight);
+                 if (left == ValueKind.Number && right == ValueKind.Number)
+                 {
+-                    emitter.Binary(operation, temporary);
++                    if (bitwise) emitter.Bitwise(operation, temporary);
++                    else emitter.Binary(operation, temporary);
+                     return ValueKind.Number;
+                 }
+                 if (operation != "+" || left == ValueKind.Array || right == ValueKind.Array)
+@@ -1035,16 +1070,25 @@ namespace STL.Compiler.Native
+                 return ValueKind.Number;
+             }
+             var unary = expression as UnaryExpression;
+-            if (unary != null && (unary.NativeOperator == '-' || unary.NativeOperator == '!'))
++            if (unary != null && (unary.NativeOperator == '-' || unary.NativeOperator == '!' || unary.NativeOperator == '~'))
+             {
+                 RequireNumber(unary.NativeOperand);
+                 if (unary.NativeOperator == '-') emitter.Negate();
++                else if (unary.NativeOperator == '~') emitter.BitwiseNot();
+                 else emitter.LogicalNot();
+                 return ValueKind.Number;
+             }
+             throw Unsupported(expression);
+         }
+ 
++        private int EmitTextArgument(Expression expression, bool allowNumber)
++        {
++            ValueKind kind = EmitExpression(expression);
++            if (kind == ValueKind.Number && allowNumber) emitter.NumberToString();
++            else if (kind != ValueKind.String) throw new CompilerException("Native: file operation requires a string.", 0);
++            int slot = emitter.NewSlot(); emitter.StoreSlot(slot); return slot;
++        }
++
+         private void RequireNumber(Expression expression)
+         {
+             if (EmitExpression(expression) != ValueKind.Number)
+diff --git a/STL/Compiler/Native/PeWriter.cs b/STL/Compiler/Native/PeWriter.cs
+index 6ebc981..2dca06f 100644
+--- a/STL/Compiler/Native/PeWriter.cs
++++ b/STL/Compiler/Native/PeWriter.cs
+@@ -10,47 +10,74 @@ namespace STL.Compiler.Native
+     internal static class PeWriter
+     {
+         internal const int TextRva = 0x1000;
+-        private const int ImportLookup = 40;
+-        internal const int PrintfIat = 160;
+-        internal const int ExitIat = 168;
+-        internal const int CallocIat = 176;
+-        internal const int StrlenIat = 184;
+-        internal const int MemcpyIat = 192;
+-        internal const int StrcmpIat = 200;
+-        internal const int SprintfIat = 208;
+-        internal const int FreeIat = 216;
+-        internal const int SinIat = 224;
+-        internal const int CosIat = 232;
+-        internal const int TanIat = 240;
+-        internal const int StrtodIat = 248;
+-        internal const int GetcharIat = 256;
+-        internal const int FflushIat = 264;
+-        private const int IatSize = 120;
+-        private const int PrintfName = 288;
+-        private const int ExitName = 304;
+-        private const int CallocName = 320;
+-        private const int StrlenName = 336;
+-        private const int MemcpyName = 352;
+-        private const int StrcmpName = 368;
+-        private const int SprintfName = 384;
+-        private const int FreeName = 400;
+-        private const int SinName = 416;
+-        private const int CosName = 432;
+-        private const int TanName = 448;
+-        private const int StrtodName = 464;
+-        private const int GetcharName = 480;
+-        private const int FflushName = 496;
+-        private const int DllName = 512;
+-        internal const int Format = 528;
+-        internal const int NewLineFormat = 536;
+-        internal const int StringFormat = 544;
+-        internal const int StringNewLineFormat = 548;
+-        // Zero-initialized, process-local GC state in the writable data section.
+-        internal const int GcFrames = 560;
+-        internal const int GcObjects = 568;
+-        internal const int GcLive = 576;
+-        internal const int GcBudget = 584;
+-        internal const int DataSize = 592;
++        private const int ImportLookup = 64;
++        private const int KernelLookup = 240;
++        internal const int PrintfIat = 296;
++        internal const int ExitIat = 304;
++        internal const int CallocIat = 312;
++        internal const int StrlenIat = 320;
++        internal const int MemcpyIat = 328;
++        internal const int StrcmpIat = 336;
++        internal const int SprintfIat = 344;
++        internal const int FreeIat = 352;
++        internal const int SinIat = 360;
++        internal const int CosIat = 368;
++        internal const int TanIat = 376;
++        internal const int StrtodIat = 384;
++        internal const int GetcharIat = 392;
++        internal const int FflushIat = 400;
++        internal const int WfopenIat = 408;
++        internal const int FcloseIat = 416;
++        internal const int FseekIat = 424;
++        internal const int FtellIat = 432;
++        internal const int FreadIat = 440;
++        internal const int FwriteIat = 448;
++        internal const int MemmoveIat = 456;
++        internal const int MultiByteToWideCharIat = 472;
++        internal const int GetFileAttributesWIat = 480;
++        internal const int CopyFileWIat = 488;
++        internal const int MoveFileWIat = 496;
++        internal const int DeleteFileWIat = 504;
++        internal const int GetLastErrorIat = 512;
++        private const int IatSize = 232;
++        private const int PrintfName = 528;
++        private const int ExitName = 560;
++        private const int CallocName = 592;
++        private const int StrlenName = 624;
++        private const int MemcpyName = 656;
++        private const int StrcmpName = 688;
++        private const int SprintfName = 720;
++        private const int FreeName = 752;
++        private const int SinName = 784;
++        private const int CosName = 816;
++        private const int TanName = 848;
++        private const int StrtodName = 880;
++        private const int GetcharName = 912;
++        private const int FflushName = 944;
++        private const int WfopenName = 976;
++        private const int FcloseName = 1008;
++        private const int FseekName = 1040;
++        private const int FtellName = 1072;
++        private const int FreadName = 1104;
++        private const int FwriteName = 1136;
++        private const int MemmoveName = 1168;
++        private const int MultiByteToWideCharName = 1200;
++        private const int GetFileAttributesWName = 1232;
++        private const int CopyFileWName = 1264;
++        private const int MoveFileWName = 1296;
++        private const int DeleteFileWName = 1328;
++        private const int GetLastErrorName = 1360;
++        private const int DllName = 1392;
++        private const int KernelName = 1408;
++        internal const int Format = 1424;
++        internal const int NewLineFormat = 1432;
++        internal const int StringFormat = 1440;
++        internal const int StringNewLineFormat = 1444;
++        internal const int GcFrames = 1456;
++        internal const int GcObjects = 1464;
++        internal const int GcLive = 1472;
++        internal const int GcBudget = 1480;
++        internal const int DataSize = 1488;
+         private const int FileAlignment = 0x200;
+         private const int SectionAlignment = 0x1000;
+         private const int HeadersSize = 0x200;
+@@ -116,7 +143,7 @@ namespace STL.Compiler.Native
+                 w.Write(0u); w.Write(16u);
+                 for (int i = 0; i < 16; i++)
+                 {
+-                    if (i == 1) { w.Write(dataRva); w.Write(40); } // import directory
++                    if (i == 1) { w.Write(dataRva); w.Write(60); } // import directory
+                     else if (i == 3) { w.Write(dataRva + pdata); w.Write(checked(frames.Count * 12)); } // exception table
+                     else if (i == 12) { w.Write(dataRva + PrintfIat); w.Write(IatSize); } // IAT
+                     else { w.Write(0u); w.Write(0u); }
+@@ -141,13 +168,24 @@ namespace STL.Compiler.Native
+                 w.Write(rva + ImportLookup); // OriginalFirstThunk
+                 w.Write(0u); w.Write(0u);
+                 w.Write(rva + DllName); w.Write(rva + PrintfIat);
+-                // The second import descriptor is all zeros.
++                w.Write(rva + KernelLookup);
++                w.Write(0u); w.Write(0u);
++                w.Write(rva + KernelName); w.Write(rva + MultiByteToWideCharIat);
++                // Third descriptor is zero; lookup and IAT arrays have zero terminators.
+                 stream.Position = ImportLookup;
+-                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName, SinName, CosName, TanName, StrtodName, GetcharName, FflushName })
++                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName, SinName, CosName, TanName, StrtodName, GetcharName, FflushName, WfopenName, FcloseName, FseekName, FtellName, FreadName, FwriteName, MemmoveName })
++                    w.Write((ulong)(rva + name));
++                w.Write(0UL);
++                stream.Position = KernelLookup;
++                foreach (int name in new[] { MultiByteToWideCharName, GetFileAttributesWName, CopyFileWName, MoveFileWName, DeleteFileWName, GetLastErrorName })
+                     w.Write((ulong)(rva + name));
+                 w.Write(0UL);
+                 stream.Position = PrintfIat;
+-                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName, SinName, CosName, TanName, StrtodName, GetcharName, FflushName })
++                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName, SinName, CosName, TanName, StrtodName, GetcharName, FflushName, WfopenName, FcloseName, FseekName, FtellName, FreadName, FwriteName, MemmoveName })
++                    w.Write((ulong)(rva + name));
++                w.Write(0UL);
++                stream.Position = MultiByteToWideCharIat;
++                foreach (int name in new[] { MultiByteToWideCharName, GetFileAttributesWName, CopyFileWName, MoveFileWName, DeleteFileWName, GetLastErrorName })
+                     w.Write((ulong)(rva + name));
+                 w.Write(0UL);
+                 stream.Position = PrintfName; w.Write((ushort)0); AsciiZ(w, "printf");
+@@ -164,7 +202,21 @@ namespace STL.Compiler.Native
+                 stream.Position = StrtodName; w.Write((ushort)0); AsciiZ(w, "strtod");
+                 stream.Position = GetcharName; w.Write((ushort)0); AsciiZ(w, "getchar");
+                 stream.Position = FflushName; w.Write((ushort)0); AsciiZ(w, "fflush");
++                stream.Position = WfopenName; w.Write((ushort)0); AsciiZ(w, "_wfopen");
++                stream.Position = FcloseName; w.Write((ushort)0); AsciiZ(w, "fclose");
++                stream.Position = FseekName; w.Write((ushort)0); AsciiZ(w, "fseek");
++                stream.Position = FtellName; w.Write((ushort)0); AsciiZ(w, "ftell");
++                stream.Position = FreadName; w.Write((ushort)0); AsciiZ(w, "fread");
++                stream.Position = FwriteName; w.Write((ushort)0); AsciiZ(w, "fwrite");
++                stream.Position = MemmoveName; w.Write((ushort)0); AsciiZ(w, "memmove");
++                stream.Position = MultiByteToWideCharName; w.Write((ushort)0); AsciiZ(w, "MultiByteToWideChar");
++                stream.Position = GetFileAttributesWName; w.Write((ushort)0); AsciiZ(w, "GetFileAttributesW");
++                stream.Position = CopyFileWName; w.Write((ushort)0); AsciiZ(w, "CopyFileW");
++                stream.Position = MoveFileWName; w.Write((ushort)0); AsciiZ(w, "MoveFileW");
++                stream.Position = DeleteFileWName; w.Write((ushort)0); AsciiZ(w, "DeleteFileW");
++                stream.Position = GetLastErrorName; w.Write((ushort)0); AsciiZ(w, "GetLastError");
+                 stream.Position = DllName; AsciiZ(w, "msvcrt.dll");
++                stream.Position = KernelName; AsciiZ(w, "kernel32.dll");
+                 stream.Position = Format; AsciiZ(w, "%.15g");
+                 stream.Position = NewLineFormat; AsciiZ(w, "%.15g\n");
+                 stream.Position = StringFormat; AsciiZ(w, "%s");
+diff --git a/STL/Compiler/Native/README.md b/STL/Compiler/Native/README.md
+index 2030618..b83cdf1 100644
+--- a/STL/Compiler/Native/README.md
++++ b/STL/Compiler/Native/README.md
+@@ -2,7 +2,8 @@
+ 
+ Experimental Windows x64 backend. It uses the existing `Lexer` and `Parser` and
+ reads their AST directly through read-only accessors. The interpreter and the
+-LLVM/Clang build commands remain available and unchanged.
++LLVM/Clang build commands remain available. The interpreter closes the file
++stream created by `writef` immediately, so subsequent operations can open it.
+ 
+ ## Build and use
+ 
+@@ -20,8 +21,7 @@ writeln b
+ ```
+ 
+ Expected output: `3`. No assembler, linker, Clang, LLVM, STL interpreter or .NET
+-runtime is required by the generated executable itself. It imports `printf`, `calloc`, `strlen`, `memcpy`, `strcmp`, `sprintf`,
+-`free` and `exit` from the Windows system library `msvcrt.dll`.
++runtime is required by the generated executable itself. It imports the Windows system libraries `msvcrt.dll` and `kernel32.dll`.
+ 
+ ## Tests
+ 
+@@ -162,9 +162,24 @@ been executed on Windows during preparation of this patch.
+   pending output first. EOF before any bytes is a runtime error; the interpreter
+   currently wraps a null string in that case. Input bytes are interpreted as
+   UTF-8; use a UTF-8 console or UTF-8 redirected input. Bare CR line endings
+-  and Windows CRT Ctrl-Z handling can differ from Console.ReadLine. File I/O
+-  is not implemented yet. Use the existing interpreter for those operations.
+-- Modules, graphics, simulated registers and bitwise operations remain unsupported. Unsupported nodes produce an error,
++  and Windows CRT Ctrl-Z handling can differ from Console.ReadLine. File I/O: `readf(path)` reads UTF-8 text (optional BOM, up to 64 MiB);
++  `writef(path)` creates/truncates a file; `appendText(path,text)` appends
++  UTF-8 text (or a formatted number) without inserting a newline.
++  `existsFile`, `copy`, `move`, `del` use Unicode Windows paths.
++  Copy/move fail if the destination exists. A missing file is ignored by
++  `del` if its parent exists. Write/copy/move/delete are statements, not
++  expressions. Paths must be strings. Errors exit with code 2; relative
++  paths resolve against the executable process's current working directory.
++  Native readf rejects NUL, invalid UTF-8 and UTF-16/32 files, which the
++  interpreter may accept. Concurrent file modification is not supported.
++  No file operation is performed at compile time. The executable imports
++  Windows kernel32.dll and msvcrt.dll; neither LLVM nor .NET is required.
++- Signed 32-bit bitwise operators `&`, `|`, `^`, `~`, `<<`, `>>` and the
++  corresponding `band`, `bor`, `bxor`, `bnot`, `bshl`, `bshr` functions
++  accept numbers; fractional inputs truncate toward zero and shift counts
++  are masked to five bits. Results are STL doubles. Out-of-range/NaN casts
++  follow the target x86 conversion instruction; do not rely on these casts.
++- Modules, graphics and simulated registers remain unsupported. Unsupported nodes produce an error,
+   rather than fallback execution.
+ - Each variable and binary expression uses a stack slot. The stack frame is
+   limited to 4088 bytes to avoid the need for stack probing (including 32 bytes
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 8379d34..7cd982c 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -19,6 +19,7 @@ namespace STL.Compiler.Native
+         private readonly HashSet<int> persistentSlots = new HashSet<int>();
+         private readonly Label heapAllocate = new Label();
+         private readonly Label heapCollect = new Label();
++        private readonly Label utf8Convert = new Label();
+         private const int SlotBase = 48; // shadow space + 16-byte root frame header
+         private readonly List<Frame> frames = new List<Frame>();
+ 
+@@ -468,6 +469,7 @@ namespace STL.Compiler.Native
+         {
+             EmitAllocator();
+             EmitCollector();
++            EmitUtf8Converter();
+         }
+ 
+         private void EmitAllocator()
+@@ -580,6 +582,209 @@ namespace STL.Compiler.Native
+             EndFrame(false);
+         }
+ 
++        // Private helper: RCX=UTF-8 source, RDX=UTF-16 destination or 0,
++        // R8D=destination capacity. Use a non-root frame for the fifth and
++        // sixth Win64 arguments: [rsp+32] and [rsp+40] are root metadata
++        // in ordinary STL frames. No allocation or GC occurs in this helper.
++        private void EmitUtf8Converter()
++        {
++            Mark(utf8Convert);
++            BeginFrame(false);
++            Emit(0x48, 0x89, 0x54, 0x24, 0x20); // dest
++            Emit(0x44, 0x89, 0x44, 0x24, 0x28); // capacity
++            Emit(0x49, 0x89, 0xC8); // mov r8,rcx
++            Emit(0x41, 0xB9); Int32(-1); // NUL-terminated source
++            Emit(0xB9); Int32(65001); // CP_UTF8
++            Emit(0xBA); Int32(8); // MB_ERR_INVALID_CHARS
++            CallImport(PeWriter.MultiByteToWideCharIat);
++            EndFrame(false);
++        }
++
++        private void CheckEaxNonzero(string message)
++        {
++            Emit(0x85, 0xC0); RuntimeCheck(0x85, message);
++        }
++
++        private void CheckRaxNonzero(string message)
++        {
++            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, message);
++        }
++
++        private void CheckEaxZero(string message)
++        {
++            Emit(0x85, 0xC0); RuntimeCheck(0x84, message);
++        }
++
++        private int SaveRax()
++        {
++            RaxToValue(); int slot = NewSlot(); StoreSlot(slot); return slot;
++        }
++
++        private void LoadR8(int slot)
++        {
++            Emit(0x4C, 0x8B, 0x84, 0x24); Int32(slot);
++        }
++
++        private void LoadR9(int slot)
++        {
++            Emit(0x4C, 0x8B, 0x8C, 0x24); Int32(slot);
++        }
++
++        private void CheckRaxEqualsSlot(int slot, string message)
++        {
++            Emit(0x48, 0x3B, 0x84, 0x24); Int32(slot);
++            RuntimeCheck(0x84, message);
++        }
++
++        private int WidePath(int source)
++        {
++            // Query UTF-16 size including terminator; preserve the source
++            // in its root slot across allocation of the destination.
++            LoadPointerRcx(source);
++            Emit(0x31, 0xD2, 0x45, 0x31, 0xC0);
++            CallRaw(utf8Convert);
++            CheckEaxNonzero("invalid UTF-8 file path");
++            Emit(0x3D); Int32(32768); RuntimeCheck(0x86, "file path too long");
++            Emit(0x89, 0xC0); // zero-extend the Win32 int result
++            int count = SaveRax();
++            Emit(0x8D, 0x0C, 0x00); // lea ecx,[rax+rax]
++            AllocateString(); int wide = SaveRax();
++            LoadPointerRcx(source); LoadPointerRdx(wide); LoadR8(count);
++            CallRaw(utf8Convert); CheckEaxNonzero("file path conversion failed");
++            return wide;
++        }
++
++        private void LoadWideMode(string mode)
++        {
++            if ((strings.Count & 1) != 0) strings.Add(0);
++            int offset = checked(PeWriter.DataSize + strings.Count);
++            strings.AddRange(Encoding.Unicode.GetBytes(mode + "\0"));
++            Emit(0x48, 0x8D, 0x15); DataReference(offset); // lea rdx, mode
++        }
++
++        private int OpenFile(int widePath, string mode)
++        {
++            LoadPointerRcx(widePath); LoadWideMode(mode);
++            CallImport(PeWriter.WfopenIat); CheckRaxNonzero("cannot open file");
++            return SaveRax();
++        }
++
++        private void CloseFile(int file)
++        {
++            LoadPointerRcx(file); CallImport(PeWriter.FcloseIat);
++            CheckEaxZero("file close failed");
++        }
++
++        public void FileRead(int path)
++        {
++            int file = OpenFile(WidePath(path), "rb");
++            LoadPointerRcx(file); Emit(0x31, 0xD2, 0x41, 0xB8); Int32(2);
++            CallImport(PeWriter.FseekIat); CheckEaxZero("file seek failed");
++            LoadPointerRcx(file); CallImport(PeWriter.FtellIat);
++            Emit(0x85, 0xC0); RuntimeCheck(0x89, "file size unavailable");
++            Emit(0x3D); Int32(67108864); RuntimeCheck(0x86, "file exceeds 64 MiB");
++            // ftell returns a 32-bit signed long in Windows; zero-extend.
++            Emit(0x89, 0xC0); int size = SaveRax();
++            LoadPointerRcx(file); Emit(0x31, 0xD2, 0x45, 0x31, 0xC0);
++            CallImport(PeWriter.FseekIat); CheckEaxZero("file seek failed");
++            LoadPointerRcx(size); Emit(0x48, 0xFF, 0xC1);
++            AllocateString(); int buffer = SaveRax();
++            LoadPointerRcx(buffer); Emit(0xBA); Int32(1);
++            LoadR8(size); LoadR9(file); CallImport(PeWriter.FreadIat);
++            CheckRaxEqualsSlot(size, "file read failed or file size changed");
++            CloseFile(file);
++            // Reject embedded NUL: native strings are NUL-terminated.
++            LoadPointerRcx(buffer); CallImport(PeWriter.StrlenIat);
++            CheckRaxEqualsSlot(size, "NUL in text file");
++            // Strip an optional UTF-8 BOM without returning an interior
++            // pointer (the GC recognizes only allocation base addresses).
++            var noBom = new Label();
++            LoadPointerRcx(size); Emit(0x48, 0x83, 0xF9, 0x03); JumpCondition(0x82, noBom);
++            LoadPointerRcx(buffer);
++            Emit(0x66, 0x81, 0x39, 0xEF, 0xBB); JumpCondition(0x85, noBom);
++            Emit(0x80, 0x79, 0x02, 0xBF); JumpCondition(0x85, noBom);
++            Emit(0x48, 0x8D, 0x51, 0x03); LoadR8(size);
++            Emit(0x49, 0x83, 0xE8, 0x02); // len - 3 + terminator
++            CallImport(PeWriter.MemmoveIat);
++            Mark(noBom);
++            LoadPointerRcx(buffer); Emit(0x31, 0xD2, 0x45, 0x31, 0xC0);
++            CallRaw(utf8Convert); CheckEaxNonzero("text file is not valid UTF-8");
++            LoadSlot(buffer);
++        }
++
++        public void FileWrite(int path, int text, bool append)
++        {
++            int file = OpenFile(WidePath(path), append ? "ab" : "wb");
++            if (text >= 0)
++            {
++                LoadPointerRcx(text); CallImport(PeWriter.StrlenIat);
++                int count = SaveRax();
++                LoadPointerRcx(text); Emit(0xBA); Int32(1);
++                LoadR8(count); LoadR9(file); CallImport(PeWriter.FwriteIat);
++                CheckRaxEqualsSlot(count, "file write failed");
++            }
++            CloseFile(file); LoadNumber(0);
++        }
++
++        public void FileExists(int path)
++        {
++            LoadPointerRcx(WidePath(path)); CallImport(PeWriter.GetFileAttributesWIat);
++            // INVALID_FILE_ATTRIBUTES and directories are not files.
++            var missing = new Label(); var done = new Label();
++            Emit(0x83, 0xF8, 0xFF); JumpCondition(0x84, missing);
++            Emit(0xA9); Int32(16); JumpCondition(0x85, missing);
++            Emit(0xB8); Int32(1); Jump(done);
++            Mark(missing); Emit(0x31, 0xC0); Mark(done); EaxToNumber();
++        }
++
++        public void FileTransfer(int source, int destination, bool copy)
++        {
++            int from = WidePath(source); int to = WidePath(destination);
++            LoadPointerRcx(from); LoadPointerRdx(to);
++            if (copy)
++            {
++                Emit(0x41, 0xB8); Int32(1); // bFailIfExists
++                CallImport(PeWriter.CopyFileWIat);
++            }
++            else CallImport(PeWriter.MoveFileWIat);
++            CheckEaxNonzero(copy ? "file copy failed" : "file move failed");
++            LoadNumber(0);
++        }
++
++        public void FileDelete(int path)
++        {
++            LoadPointerRcx(WidePath(path)); CallImport(PeWriter.DeleteFileWIat);
++            var done = new Label(); Emit(0x85, 0xC0); JumpCondition(0x85, done);
++            CallImport(PeWriter.GetLastErrorIat);
++            Emit(0x83, 0xF8, 0x02); RuntimeCheck(0x84, "file delete failed");
++            Mark(done); LoadNumber(0);
++        }
++
++        public void Bitwise(string operation, int leftSlot)
++        {
++            // C# DoubleValue.ToInt truncates to int32; x86 CVTTSD2SI
++            // yields INT_MIN for NaN and out-of-range input on this target.
++            Emit(0xF2, 0x0F, 0x2C, 0xC8); // cvttsd2si ecx,xmm0
++            LoadSlot(leftSlot);
++            Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax,xmm0
++            switch (operation)
++            {
++                case "&": Emit(0x21, 0xC8); break;
++                case "|": Emit(0x09, 0xC8); break;
++                case "^": Emit(0x31, 0xC8); break;
++                case "<<": Emit(0xD3, 0xE0); break;
++                case ">>": Emit(0xD3, 0xF8); break;
++                default: throw new ArgumentException("Unknown bitwise operation.");
++            }
++            EaxToNumber();
++        }
++
++        public void BitwiseNot()
++        {
++            Emit(0xF2, 0x0F, 0x2C, 0xC0, 0xF7, 0xD0);
++            EaxToNumber();
++        }
++
+         public void MathUnary(string name)
+         {
+             // Win64 scalar-double argument and result are both XMM0.
+diff --git a/tests/NativeCompilerSmoke.ps1 b/tests/NativeCompilerSmoke.ps1
+index 5c6fc57..4f13f88 100644
+--- a/tests/NativeCompilerSmoke.ps1
++++ b/tests/NativeCompilerSmoke.ps1
+@@ -22,6 +22,7 @@ function Test-Program([string] $name, [string] $source, [string] $expected, [int
+         [BitConverter]::ToUInt16($bytes, $pe + 24) -ne 0x20B) { throw "$name : invalid AMD64 PE32+" }
+     $process = New-Object System.Diagnostics.Process
+     $process.StartInfo.FileName = $exe
++    $process.StartInfo.WorkingDirectory = $temp
+     $process.StartInfo.UseShellExecute = $false
+     $process.StartInfo.RedirectStandardOutput = $true
+     $process.StartInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
+@@ -273,6 +274,33 @@ try {
+     Test-Rejected 'stdlib-math-arity' 'writeln sin()'
+     Test-Rejected 'stdlib-convert-array' 'writeln toNum(newArray(1))'
+     Test-Rejected 'stdlib-input-arity' 'writeln input(1)'
++    Test-StructureParity 'bitwise-operators' 'writeln 6 & 3 writeln 6 | 3 writeln 6 ^ 3 writeln ~0 writeln 1 << 31 writeln -8 >> 2' "2`n7`n5`n-1`n-2147483648`n-2"
++    Test-StructureParity 'bitwise-functions' 'writeln band(6,3) writeln bor(6,3) writeln bxor(6,3) writeln bnot(0) writeln bshl(1,33) writeln bshr(-8,2)' "2`n7`n5`n-1`n2`n-2"
++    Test-StructureParity 'bitwise-compound' 'x = 6 x &= 3 x |= 8 x ^= 1 x <<= 2 x >>= 1 writeln x' '22'
++    Test-StructureParity 'bitwise-truncate' 'writeln band(7.9,3.8) writeln bshr(-7.9,1)' "3`n-4"
++    Test-Rejected 'bitwise-arity' 'writeln band(1)'
++    Test-Program 'file-lifecycle' 'p = "sample.txt" writeln existsFile(p) writef(p) appendText(p,"Hello") appendText(p,42) writeln readf(p) copy(p,"copy.txt") move("copy.txt","moved.txt") writeln readf("moved.txt") del(p) del("moved.txt") writeln existsFile(p)' "0`nHello42`nHello42`n0"
++    $parityPath = (Join-Path $temp 'parity.txt').Replace('\','/')
++    $paritySource = 'p = "' + $parityPath + '" writef(p) appendText(p,"hello") writeln readf(p) del(p) writeln existsFile(p)'
++    Test-StructureParity 'file-interpreter-parity' $paritySource "hello`n0"
++    Test-Program 'file-empty-truncate' 'p = "empty.txt" appendText(p,"old") writef(p) writeln len(readf(p)) del(p)' '0'
++    Test-Program 'file-missing-delete' 'del("missing.txt") writeln existsFile("missing.txt")' '0'
++    Test-Program 'file-directory' 'writeln existsFile(".")' '0'
++    Test-Program 'file-missing-read' 'writeln readf("missing.txt")' 'STL runtime error: cannot open file' 2
++    Test-Program 'file-no-overwrite' 'writef("a.txt") writef("b.txt") copy("a.txt","b.txt")' 'STL runtime error: file copy failed' 2
++    Test-Program 'file-gc' 'appendText("gc.txt","a" + "b") s = readf("gc.txt") gcCollect() writeln s del("gc.txt")' 'ab'
++    $ukr = [string][char]0x0421 + [char]0x0422 + [char]0x041B
++    $source = 'p = "' + $ukr + '.txt" appendText(p,"' + $ukr + '") writeln readf(p) del(p)'
++    Test-Program 'file-unicode-path-and-content' $source $ukr
++    [IO.File]::WriteAllBytes((Join-Path $temp 'bom.txt'), [byte[]](0xEF,0xBB,0xBF,65,66))
++    Test-Program 'file-bom' 'writeln readf("bom.txt")' 'AB'
++    [IO.File]::WriteAllBytes((Join-Path $temp 'nul.txt'), [byte[]](65,0,66))
++    Test-Program 'file-nul' 'writeln readf("nul.txt")' 'STL runtime error: NUL in text file' 2
++    [IO.File]::WriteAllBytes((Join-Path $temp 'badutf8.txt'), [byte[]](0xFF,0xFE))
++    Test-Program 'file-invalid-utf8' 'writeln readf("badutf8.txt")' 'STL runtime error: text file is not valid UTF-8' 2
++    Test-Rejected 'file-arity' 'readf()'
++    Test-Rejected 'file-void-result' 'x = writef("unexpected.txt")'
++    Test-Rejected 'file-path-type' 'writeln existsFile(5)'
+     Write-Host 'Native compiler smoke tests passed.'
+ }
+ finally { Remove-Item $temp -Recurse -Force }
+diff --git a/STL/LIb/Functions.cs b/STL/LIb/Functions.cs
+--- a/STL/LIb/Functions.cs
++++ b/STL/LIb/Functions.cs
+@@ -602,10 +602,10 @@
+     class WriteFile : Function
+     {
+         public Value Execute(Value[] args)
+         {
+-            File.Create(args[0].ToString());
++            using (File.Create(args[0].ToString())) { }
+             return null;
+         }
+     }
+ 
+     class Delete : Function

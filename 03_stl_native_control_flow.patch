@@ -1,0 +1,520 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index c578a2c..ec2c93e 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -16,6 +16,27 @@ namespace STL.Compiler.Native
+         private readonly Dictionary<string, int> variables = new Dictionary<string, int>(StringComparer.Ordinal);
+         private readonly HashSet<string> stringVariables = new HashSet<string>(StringComparer.Ordinal);
+ 
++        private HashSet<string> assigned = new HashSet<string>(StringComparer.Ordinal);
++        private readonly Stack<X64Emitter.Label> breakTargets = new Stack<X64Emitter.Label>();
++        private readonly Stack<X64Emitter.Label> continueTargets = new Stack<X64Emitter.Label>();
++        private int controlDepth;
++
++        private NativeCompiler()
++        {
++            InitializeNumber("pi", Math.PI);
++            InitializeNumber("e", Math.E);
++            InitializeNumber("zero", 0);
++        }
++
++        private void InitializeNumber(string name, double value)
++        {
++            int slot = emitter.NewSlot();
++            variables.Add(name, slot);
++            assigned.Add(name);
++            emitter.LoadNumber(value);
++            emitter.StoreSlot(slot);
++        }
++
+         public static void CompileToFile(string source, string outputPath)
+         {
+             if (string.IsNullOrWhiteSpace(outputPath)) throw new ArgumentException("Output path is required.");
+@@ -49,6 +70,9 @@ namespace STL.Compiler.Native
+                 string name = assignment.NativeVariable;
+                 RejectRegister(name);
+                 bool isString = EmitExpression(assignment.NativeExpression);
++                if (controlDepth > 0 && variables.ContainsKey(name) &&
++                    stringVariables.Contains(name) != isString)
++                    throw new CompilerException("Native MVP: variable '" + name + "' cannot change type inside control flow.", 0);
+                 if (isString) stringVariables.Add(name);
+                 else stringVariables.Remove(name);
+                 int offset;
+@@ -58,6 +82,7 @@ namespace STL.Compiler.Native
+                     variables.Add(name, offset);
+                 }
+                 emitter.StoreSlot(offset);
++                assigned.Add(name);
+                 return;
+             }
+             var write = statement as WriteStatement;
+@@ -72,9 +97,107 @@ namespace STL.Compiler.Native
+                 emitter.Write(true, EmitExpression(writeLine.NativeExpression));
+                 return;
+             }
++            var conditional = statement as IfStatement;
++            if (conditional != null)
++            {
++                EmitIf(conditional);
++                return;
++            }
++            var whileLoop = statement as WhileStatement;
++            if (whileLoop != null)
++            {
++                EmitLoop(whileLoop.NativeCondition, whileLoop.NativeBody, null, false);
++                return;
++            }
++            var doLoop = statement as DoWhileStatement;
++            if (doLoop != null)
++            {
++                EmitLoop(doLoop.NativeCondition, doLoop.NativeBody, null, true);
++                return;
++            }
++            var forLoop = statement as ForStatement;
++            if (forLoop != null)
++            {
++                EmitStatement(forLoop.NativeInitialization);
++                EmitLoop(forLoop.NativeCondition, forLoop.NativeBody, forLoop.NativeIncrement, false);
++                return;
++            }
++            if (statement is BreakStatement || statement is ContinueStatement)
++            {
++                if (breakTargets.Count == 0)
++                    throw new CompilerException("Native MVP: break/continue outside a loop.", 0);
++                emitter.Jump(statement is BreakStatement ? breakTargets.Peek() : continueTargets.Peek());
++                return;
++            }
+             throw Unsupported(statement);
+         }
+ 
++        private HashSet<string> CopyAssigned()
++        {
++            return new HashSet<string>(assigned, StringComparer.Ordinal);
++        }
++
++        private void EmitIf(IfStatement conditional)
++        {
++            var otherwise = new X64Emitter.Label();
++            var end = new X64Emitter.Label();
++            RequireNumber(conditional.NativeCondition);
++            emitter.JumpIfFalse(otherwise);
++            var before = CopyAssigned();
++            controlDepth++;
++            EmitStatement(conditional.NativeThen);
++            var thenAssigned = CopyAssigned();
++            emitter.Jump(end);
++            emitter.Mark(otherwise);
++            assigned = before;
++            if (conditional.NativeElse != null) EmitStatement(conditional.NativeElse);
++            assigned.IntersectWith(thenAssigned);
++            controlDepth--;
++            emitter.Mark(end);
++        }
++
++        private void EmitLoop(Expression condition, Statement body, Statement increment, bool postTest)
++        {
++            var test = new X64Emitter.Label();
++            var start = new X64Emitter.Label();
++            var next = new X64Emitter.Label();
++            var end = new X64Emitter.Label();
++            var before = CopyAssigned();
++            controlDepth++;
++            breakTargets.Push(end);
++            continueTargets.Push(next);
++            if (!postTest)
++            {
++                emitter.Mark(test);
++                RequireNumber(condition);
++                emitter.JumpIfFalse(end);
++            }
++            emitter.Mark(start);
++            EmitStatement(body);
++            emitter.Mark(next);
++            // A continue may bypass any assignment in the body. Only facts
++            // known before the loop are guaranteed at its next/test point.
++            assigned = CopySet(before);
++            if (increment != null) EmitStatement(increment);
++            if (postTest)
++            {
++                RequireNumber(condition);
++                emitter.JumpIfFalse(end);
++                emitter.Jump(start);
++            }
++            else emitter.Jump(test);
++            emitter.Mark(end);
++            continueTargets.Pop();
++            breakTargets.Pop();
++            controlDepth--;
++            assigned = before;
++        }
++
++        private static HashSet<string> CopySet(HashSet<string> source)
++        {
++            return new HashSet<string>(source, StringComparer.Ordinal);
++        }
++
+         // True means XMM0 contains a string pointer; false means a binary64 number.
+         private bool EmitExpression(Expression expression)
+         {
+@@ -102,16 +225,10 @@ namespace STL.Compiler.Native
+                 string name = variable.NativeName;
+                 RejectRegister(name);
+                 int offset;
+-                if (variables.TryGetValue(name, out offset))
+-                {
+-                    emitter.LoadSlot(offset);
+-                    return stringVariables.Contains(name);
+-                }
+-                if (name == "pi") emitter.LoadNumber(Math.PI);
+-                else if (name == "e") emitter.LoadNumber(Math.E);
+-                else if (name == "zero") emitter.LoadNumber(0);
+-                else throw new CompilerException("Native MVP: variable '" + name + "' has not been assigned.", 0);
+-                return false;
++                if (!assigned.Contains(name) || !variables.TryGetValue(name, out offset))
++                    throw new CompilerException("Native MVP: variable '" + name + "' is not definitely assigned.", 0);
++                emitter.LoadSlot(offset);
++                return stringVariables.Contains(name);
+             }
+             var binary = expression as BinaryExpression;
+             if (binary != null)
+@@ -126,11 +243,22 @@ namespace STL.Compiler.Native
+                 emitter.Binary(operation, temporary);
+                 return false;
+             }
++            var comparison = expression as ConditionalExpression;
++            if (comparison != null)
++            {
++                RequireNumber(comparison.NativeLeft);
++                int temporary = emitter.NewSlot();
++                emitter.StoreSlot(temporary);
++                RequireNumber(comparison.NativeRight);
++                emitter.Compare(comparison.NativeOperator, temporary);
++                return false;
++            }
+             var unary = expression as UnaryExpression;
+-            if (unary != null && unary.NativeOperator == '-')
++            if (unary != null && (unary.NativeOperator == '-' || unary.NativeOperator == '!'))
+             {
+                 RequireNumber(unary.NativeOperand);
+-                emitter.Negate();
++                if (unary.NativeOperator == '-') emitter.Negate();
++                else emitter.LogicalNot();
+                 return false;
+             }
+             throw Unsupported(expression);
+diff --git a/STL/Compiler/Native/README.md b/STL/Compiler/Native/README.md
+index 41e5d06..7fcc9cd 100644
+--- a/STL/Compiler/Native/README.md
++++ b/STL/Compiler/Native/README.md
+@@ -46,9 +46,18 @@ been executed on Windows during preparation of this patch.
+ - String literals, assignment, copying and output are supported. Strings are
+   stored as UTF-8; use `chcp 65001` in CMD for non-ASCII output. Embedded NUL,
+   concatenation and other string operations are not supported.
+-- Straight-line programs only: no comparisons, branches, loops, functions,
+-  arrays, modules, graphics, simulated registers or bitwise operations.
+-  Unsupported nodes produce an explicit error, rather than fallback execution.
++- Numeric comparisons (`== != < <= > >=`), eager logical `&& ||`, unary `!`,
++  `if/else`, `while`, `do/while`, `for`, nested loops, `break`, `continue`.
++  Use the existing STL grammar (e.g. `for i = 0 i < 3 i++ { ... }`).
++- Variables must be definitely assigned before use. Both branches of an if
++  can initialize the same variable. A variable first assigned inside a loop
++  is not considered definitely assigned after the loop or in its increment
++  or post-test condition, even if the loop is guaranteed to execute.
++  Changes between numeric and string types inside control flow are rejected;
++  straight-line reassignments remain supported. Comparisons are numeric only.
++- Functions, arrays, modules, graphics, simulated registers, bitwise and
++  string operations remain unsupported. Unsupported nodes produce an error,
++  rather than fallback execution.
+ - Each variable and binary expression uses a stack slot. The stack frame is
+   limited to 4088 bytes to avoid the need for stack probing.
+ - Fixed image base, NX enabled; relocations/ASLR and optimization are future work.
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index d54d358..8f8dded 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -1,6 +1,7 @@
+ using System;
+ using System.Collections.Generic;
+ using System.Text;
++using STL.Expressions;
+ 
+ namespace STL.Compiler.Native
+ {
+@@ -10,6 +11,7 @@ namespace STL.Compiler.Native
+         private readonly List<byte> code = new List<byte>();
+         private readonly List<Fixup> fixups = new List<Fixup>();
+         private readonly List<byte> strings = new List<byte>();
++        private readonly List<BranchFixup> branches = new List<BranchFixup>();
+         private int slots;
+         private int frameSize;
+ 
+@@ -19,6 +21,120 @@ namespace STL.Compiler.Native
+             public int DataOffset;
+         }
+ 
++        internal sealed class Label
++        {
++            internal int Position = -1;
++        }
++
++        private sealed class BranchFixup
++        {
++            public int Position;
++            public Label Target;
++        }
++
++        public void Mark(Label label)
++        {
++            if (label.Position >= 0) throw new InvalidOperationException("Label already marked.");
++            label.Position = code.Count;
++        }
++
++        private void BranchReference(Label label)
++        {
++            branches.Add(new BranchFixup { Position = code.Count, Target = label });
++            Int32(0);
++        }
++
++        public void Jump(Label label)
++        {
++            Emit(0xE9); // jmp rel32
++            BranchReference(label);
++        }
++
++        public void JumpIfFalse(Label label)
++        {
++            TruthToEax();
++            Emit(0x85, 0xC0); // test eax, eax
++            Emit(0x0F, 0x84); // jz rel32
++            BranchReference(label);
++        }
++
++        // STL numeric truth is value != 0, including NaN. UCOMISD sets
++        // parity for unordered comparisons; +/-0 are both false.
++        private void TruthToEax()
++        {
++            Emit(0x66, 0x0F, 0x57, 0xC9); // xorpd xmm1, xmm1
++            Emit(0x66, 0x0F, 0x2E, 0xC1); // ucomisd xmm0, xmm1
++            Emit(0x0F, 0x95, 0xC0); // setne al
++            Emit(0x0F, 0x9A, 0xC2); // setp dl
++            Emit(0x08, 0xD0); // or al, dl
++            Emit(0x0F, 0xB6, 0xC0); // movzx eax, al
++        }
++
++        private void EaxToNumber()
++        {
++            Emit(0xF2, 0x0F, 0x2A, 0xC0); // cvtsi2sd xmm0, eax
++        }
++
++        public void LogicalNot()
++        {
++            TruthToEax();
++            Emit(0x83, 0xF0, 0x01); // xor eax, 1
++            EaxToNumber();
++        }
++
++        public void Compare(ConditionalExpression.Operator operation, int leftSlot)
++        {
++            // The interpreter evaluates both operands, including && and ||.
++            if (operation == ConditionalExpression.Operator.And || operation == ConditionalExpression.Operator.Or)
++            {
++                TruthToEax();
++                Emit(0x89, 0xC1); // mov ecx, eax
++                LoadSlot(leftSlot);
++                TruthToEax();
++                Emit(operation == ConditionalExpression.Operator.And ? (byte)0x21 : (byte)0x09, 0xC8);
++                EaxToNumber();
++                return;
++            }
++            Emit(0x66, 0x0F, 0x28, 0xC8); // movapd xmm1, xmm0
++            LoadSlot(leftSlot);
++            Emit(0x66, 0x0F, 0x2E, 0xC1); // ucomisd left, right
++            switch (operation)
++            {
++                case ConditionalExpression.Operator.Equals:
++                    Emit(0x0F, 0x94, 0xC0); // sete al
++                    OrderedOnly();
++                    break;
++                case ConditionalExpression.Operator.NotEquals:
++                    Emit(0x0F, 0x95, 0xC0); // setne al
++                    Emit(0x0F, 0x9A, 0xC2); // setp dl
++                    Emit(0x08, 0xD0); // or al, dl
++                    break;
++                case ConditionalExpression.Operator.LT:
++                    Emit(0x0F, 0x92, 0xC0); // setb al
++                    OrderedOnly();
++                    break;
++                case ConditionalExpression.Operator.LTEQ:
++                    Emit(0x0F, 0x96, 0xC0); // setbe al
++                    OrderedOnly();
++                    break;
++                case ConditionalExpression.Operator.GT:
++                    Emit(0x0F, 0x97, 0xC0); // seta al
++                    break;
++                case ConditionalExpression.Operator.GTEQ:
++                    Emit(0x0F, 0x93, 0xC0); // setae al
++                    break;
++                default: throw new CompilerException("Native MVP: unsupported comparison.", 0);
++            }
++            Emit(0x0F, 0xB6, 0xC0); // movzx eax, al
++            EaxToNumber();
++        }
++
++        private void OrderedOnly()
++        {
++            Emit(0x0F, 0x9B, 0xC2); // setnp dl
++            Emit(0x20, 0xD0); // and al, dl
++        }
++
+         public X64Emitter()
+         {
+             Emit(0x48, 0x81, 0xEC); // sub rsp, imm32; patched at Finish
+@@ -118,6 +234,11 @@ namespace STL.Compiler.Native
+             Emit(0xFF, 0x15); // call exit(0), which flushes stdout
+             DataReference(PeWriter.ExitIat);
+             Emit(0x0F, 0x0B); // ud2: exit must not return
++            foreach (BranchFixup branch in branches)
++            {
++                if (branch.Target.Position < 0) throw new InvalidOperationException("Unbound branch label.");
++                Patch32(branch.Position, checked(branch.Target.Position - (branch.Position + 4)));
++            }
+             int dataRva = PeWriter.DataRva(code.Count);
+             foreach (Fixup fixup in fixups)
+                 Patch32(fixup.Position, checked(dataRva + fixup.DataOffset -
+diff --git a/STL/Expressions/ContitionalExpression.cs b/STL/Expressions/ContitionalExpression.cs
+index d8b6015..5cf48f2 100644
+--- a/STL/Expressions/ContitionalExpression.cs
++++ b/STL/Expressions/ContitionalExpression.cs
+@@ -25,6 +25,10 @@ namespace STL.Expressions
+         private readonly Expression expr2;
+         private readonly Operator operration;
+ 
++        internal Expression NativeLeft { get { return expr1; } }
++        internal Expression NativeRight { get { return expr2; } }
++        internal Operator NativeOperator { get { return operration; } }
++
+         public ConditionalExpression(Operator operration, Expression expr1, Expression expr2)
+         {
+             this.operration = operration;
+diff --git a/STL/Statements/DoWhileStatement.cs b/STL/Statements/DoWhileStatement.cs
+index b5337db..4e47f1a 100644
+--- a/STL/Statements/DoWhileStatement.cs
++++ b/STL/Statements/DoWhileStatement.cs
+@@ -7,6 +7,9 @@ namespace STL.Statements
+         private readonly Expression condition;
+         private readonly Statement statement;
+ 
++        internal Expression NativeCondition { get { return condition; } }
++        internal Statement NativeBody { get { return statement; } }
++
+         public DoWhileStatement(Expression condition, Statement statement)
+         {
+             this.condition = condition;
+diff --git a/STL/Statements/ForStatement.cs b/STL/Statements/ForStatement.cs
+index f799ff5..33703ac 100644
+--- a/STL/Statements/ForStatement.cs
++++ b/STL/Statements/ForStatement.cs
+@@ -9,6 +9,11 @@ namespace STL.Statements
+         private readonly Statement increment;
+         private readonly Statement statement;
+ 
++        internal Statement NativeInitialization { get { return initialization; } }
++        internal Expression NativeCondition { get { return termination; } }
++        internal Statement NativeIncrement { get { return increment; } }
++        internal Statement NativeBody { get { return statement; } }
++
+         public ForStatement(Statement initialization, Expression termination, Statement increment, Statement statement)
+         {
+             this.initialization = initialization;
+diff --git a/STL/Statements/IfStatement.cs b/STL/Statements/IfStatement.cs
+index 9348e43..2bd9c14 100644
+--- a/STL/Statements/IfStatement.cs
++++ b/STL/Statements/IfStatement.cs
+@@ -7,6 +7,10 @@ namespace STL.Statements
+         private readonly Expression expression;
+         private readonly Statement ifStatement, elseStatement;
+ 
++        internal Expression NativeCondition { get { return expression; } }
++        internal Statement NativeThen { get { return ifStatement; } }
++        internal Statement NativeElse { get { return elseStatement; } }
++
+         public IfStatement(Expression expression, Statement ifStatement, Statement elseStatement)
+         {
+             this.expression = expression;
+diff --git a/STL/Statements/WhileStatement.cs b/STL/Statements/WhileStatement.cs
+index 78175bd..1a2dfeb 100644
+--- a/STL/Statements/WhileStatement.cs
++++ b/STL/Statements/WhileStatement.cs
+@@ -7,6 +7,9 @@ namespace STL.Statements
+         private readonly Expression condition;
+         private readonly Statement statement;
+ 
++        internal Expression NativeCondition { get { return condition; } }
++        internal Statement NativeBody { get { return statement; } }
++
+         public WhileStatement(Expression condition, Statement statement)
+         {
+             this.condition = condition;
+diff --git a/tests/NativeCompilerSmoke.ps1 b/tests/NativeCompilerSmoke.ps1
+index 49a4220..52d91b9 100644
+--- a/tests/NativeCompilerSmoke.ps1
++++ b/tests/NativeCompilerSmoke.ps1
+@@ -20,10 +20,28 @@ function Test-Program([string] $name, [string] $source, [string] $expected) {
+     if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+         [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664 -or
+         [BitConverter]::ToUInt16($bytes, $pe + 24) -ne 0x20B) { throw "$name : invalid AMD64 PE32+" }
+-    $actual = (& $exe) -join "`n"
+-    if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) {
+-        throw "$name : expected '$expected', got '$actual', exit=$LASTEXITCODE"
++    $process = New-Object System.Diagnostics.Process
++    $process.StartInfo.FileName = $exe
++    $process.StartInfo.UseShellExecute = $false
++    $process.StartInfo.RedirectStandardOutput = $true
++    $process.StartInfo.RedirectStandardError = $true
++    $process.StartInfo.CreateNoWindow = $true
++    try {
++        [void] $process.Start()
++        $stdout = $process.StandardOutput.ReadToEndAsync()
++        $stderr = $process.StandardError.ReadToEndAsync()
++        if (-not $process.WaitForExit(10000)) {
++            $process.Kill()
++            $process.WaitForExit()
++            throw "$name : execution timed out"
++        }
++        $actual = $stdout.GetAwaiter().GetResult().Replace("`r`n", "`n").TrimEnd([char]10)
++        $details = $stderr.GetAwaiter().GetResult()
++        if ($process.ExitCode -ne 0 -or $actual -cne $expected) {
++            throw "$name : expected '$expected', got '$actual', exit=$($process.ExitCode), stderr=$details"
++        }
+     }
++    finally { $process.Dispose() }
+     Write-Host "PASS $name"
+ }
+ function Test-Rejected([string] $name, [string] $source) {
+@@ -53,6 +71,26 @@ try {
+     Test-Program 'string-var' ('a = "hello"' + "`n" + 'b = a' + "`n" + 'a = 5' + "`n" + 'write b' + "`n" + 'writeln a') 'hello5'
+     Test-Rejected 'string-operations' 'writeln "a" + "b"'
+     Test-Rejected 'register' 'AX = 1'
++    Test-Program 'if-else' 'a = 2 if a > 1 { writeln 10 } else { writeln 20 } if a < 1 { writeln 30 } else { writeln 40 }' "10`n40"
++    Test-Program 'comparison' 'writeln 2 == 2 writeln 2 != 2 writeln 2 < 3 writeln 3 <= 2 writeln 3 > 2 writeln 2 >= 2' "1`n0`n1`n0`n1`n1"
++    Test-Program 'logic' 'writeln 1 && 2 writeln 1 && 0 writeln 0 || -2 writeln !0 writeln !3' "1`n0`n1`n1`n0"
++    Test-Program 'unordered' 'n = 0 / 0 writeln n == n writeln n != n writeln n < 1 writeln n <= 1 writeln n > 1 writeln n >= 1 if n { writeln 1 } writeln !n' "0`n1`n0`n0`n0`n0`n1`n0"
++    Test-Program 'while' 'i = 0 while i < 3 { i++ writeln i }' "1`n2`n3"
++    Test-Program 'zero-iterations' 'i = 5 while i < 2 { i++ } writeln i' '5'
++    Test-Program 'do-while' 'i = 0 do { i++ } while i < 3 writeln i' '3'
++    Test-Program 'do-once' 'i = 0 do { i++ } while 0 writeln i' '1'
++    Test-Program 'for' 'sum = 0 for i = 0 i < 4 i++ { sum += i } writeln sum' '6'
++    Test-Program 'break-continue' 'i = 0 while i < 6 { i++ if i == 2 { continue } if i == 5 { break } writeln i }' "1`n3`n4"
++    Test-Program 'for-continue' 'for i = 0 i < 4 i++ { if i == 1 { continue } writeln i }' "0`n2`n3"
++    Test-Program 'do-continue' 'i = 0 do { i++ if i < 3 { continue } writeln i } while i < 3' '3'
++    Test-Program 'nested-loops' 'for i = 0 i < 2 i++ { j = 0 while j < 3 { j++ if j == 2 { break } writeln i * 10 + j } }' "1`n11"
++    Test-Program 'both-branches' 'if 1 { x = 2 } else { x = 3 } writeln x' '2'
++    Test-Program 'string-branches' 'a = "before" if 1 { a = "after" } writeln a' 'after'
++    Test-Rejected 'maybe-assigned' 'if 0 { x = 2 } writeln x'
++    Test-Rejected 'loop-assigned' 'while 0 { x = 2 } writeln x'
++    Test-Rejected 'type-change-in-loop' 'a = 1 while a { a = "text" }'
++    Test-Rejected 'break-outside-loop' 'break'
++    Test-Rejected 'continue-outside-loop' 'continue'
+     Write-Host 'Native compiler smoke tests passed.'
+ }
+ finally { Remove-Item $temp -Recurse -Force }

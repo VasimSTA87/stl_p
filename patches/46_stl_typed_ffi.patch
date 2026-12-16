@@ -1,0 +1,646 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 398482c..6e48814 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -1033,10 +1033,10 @@ namespace STL.Compiler.Native
+                             GetSpecialization(callback, DialogParameterKinds());
+                             if (!windowEntries.ContainsKey(name)) windowEntries.Add(name, new X64Emitter.Label());
+                         }
+-                        if (known && types[i] != ForeignArgumentKind(foreign.Parameters[i]))
++                        if (known && !AcceptsForeignArgument(foreign.Parameters[i], types[i]))
+                             throw new CompilerException("Native: incorrect extern argument type for '" + call.NativeName + "'.", 0);
+                     }
+-                    return ValueKind.Number;
++                    return ForeignResultKind(foreign.Result);
+                 }
+                 if (IsKernel32Function(call.NativeName))
+                 {
+@@ -1080,6 +1080,18 @@ namespace STL.Compiler.Native
+                 ? ValueKind.String : ValueKind.Number;
+         }
+ 
++        private static ValueKind ForeignResultKind(ForeignKind kind)
++        {
++            string name = kind.SizedName();
++            return name == null ? ValueKind.Number : ExplicitKind(name);
++        }
++        private static bool AcceptsForeignArgument(ForeignKind target, ValueKind source)
++        {
++            ValueKind expected = ForeignArgumentKind(target);
++            return source == expected || (expected == ValueKind.Number && IsSizedNumeric(source)) ||
++                (target.IsBuffer() && source == TypedArrayKind(ValueKind.uint8));
++        }
++
+         private ValueKind EmitCall(FunctionalExpression call, bool discardResult = false)
+         {
+             FunctionDefineStatement definition;
+@@ -1090,12 +1102,14 @@ namespace STL.Compiler.Native
+                 if (arguments.Count != foreign.Parameters.Length) throw BuiltinArity(call.NativeName, foreign.Parameters.Length);
+                 var originals = new int[arguments.Count];
+                 var slots = new int[arguments.Count];
++                var sourceKinds = new ValueKind[arguments.Count];
+                 // Evaluate every argument first (as the interpreter does), retaining
+                 // original references across any allocation in later arguments.
+                 for (int i = 0; i < arguments.Count; i++)
+                 {
+                     ValueKind kind = EmitExpression(arguments[i]);
+-                    if (kind != ForeignArgumentKind(foreign.Parameters[i]))
++                    sourceKinds[i] = kind;
++                    if (!AcceptsForeignArgument(foreign.Parameters[i], kind))
+                         throw new CompilerException("Native: incorrect extern argument type for '" + call.NativeName + "'.", 0);
+                     originals[i] = emitter.NewSlot();
+                     emitter.StoreSlot(originals[i]);
+@@ -1120,12 +1134,30 @@ namespace STL.Compiler.Native
+                     {
+                         bufferIndex = i;
+                         slots[i] = emitter.PrepareForeignBuffer(originals[i], foreign.Parameters[i] == ForeignKind.InOutBytes,
+-                            foreign.MinimumBufferLength, foreign.BufferSizeMessage);
++                            foreign.MinimumBufferLength, foreign.BufferSizeMessage, sourceKinds[i] == TypedArrayKind(ValueKind.uint8));
+                     }
+                     else
+                     {
+                         emitter.LoadSlot(originals[i]);
+-                        slots[i] = emitter.PrepareForeignArgument(foreign.Parameters[i], foreign.IsGdiHandleArgument(i));
++                        ForeignKind parameter = foreign.Parameters[i];
++                        string typedName = parameter.SizedName();
++                        if (typedName != null)
++                        {
++                            ValueKind target = ExplicitKind(typedName);
++                            ConvertTyped(sourceKinds[i], target, false, "extern " + foreign.Alias + " argument " + (i + 1));
++                            if (IsSizedInteger(target))
++                            {
++                                // A checked, sign/zero-extended integer ABI word already lives in XMM0.
++                                slots[i] = emitter.NewSlot(); emitter.StoreSlot(slots[i]);
++                            }
++                            else slots[i] = emitter.PrepareForeignArgument(parameter == ForeignKind.TypedFloat32 ? ForeignKind.F32 : ForeignKind.F64);
++                        }
++                        else
++                        {
++                            if (IsSizedInteger(sourceKinds[i]))
++                                emitter.SizedIntegerToDouble(UnsignedInteger(sourceKinds[i]), false, "extern " + foreign.Alias);
++                            slots[i] = emitter.PrepareForeignArgument(parameter, foreign.IsGdiHandleArgument(i));
++                        }
+                     }
+                 }
+                 if (foreign.IsWindowText) emitter.CheckWideBufferCapacity(originals[1], slots[2]);
+@@ -1145,10 +1177,11 @@ namespace STL.Compiler.Native
+                 if (bufferIndex >= 0)
+                 {
+                     int result = emitter.NewSlot(); emitter.StoreSlot(result);
+-                    emitter.CopyForeignBufferBack(originals[bufferIndex], slots[bufferIndex]);
++                    emitter.CopyForeignBufferBack(originals[bufferIndex], slots[bufferIndex],
++                        sourceKinds[bufferIndex] == TypedArrayKind(ValueKind.uint8));
+                     emitter.LoadSlot(result);
+                 }
+-                return ValueKind.Number;
++                return ForeignResultKind(foreign.Result);
+             }
+             if (!functions.TryGetValue(call.NativeName, out definition))
+                 return EmitBuiltin(call, discardResult);
+@@ -2179,10 +2212,30 @@ namespace STL.Compiler.Native
+ 
+ namespace STL.Compiler.Native
+ {
+-    internal enum ForeignKind { I32, U32, F64, Utf8, Utf16, NullPointer, Void, I64, U64, F32, Handle, OutBytes, InOutBytes, EnumCallback, DialogCallback, WindowClass, FileDialog }
++    internal enum ForeignKind { I32, U32, F64, Utf8, Utf16, NullPointer, Void, I64, U64, F32, Handle, OutBytes, InOutBytes, EnumCallback, DialogCallback, WindowClass, FileDialog,
++        TypedInt8, TypedUInt8, TypedInt16, TypedUInt16, TypedInt32, TypedUInt32,
++        TypedInt64, TypedUInt64, TypedFloat32, TypedFloat64 }
+ 
+     internal static class ForeignKinds
+     {
++        // Full STL names opt into exact, typed ABI values; legacy names retain their behavior.
++        internal static string SizedName(this ForeignKind kind)
++        {
++            switch (kind)
++            {
++                case ForeignKind.TypedInt8: return "int8";
++                case ForeignKind.TypedUInt8: return "uint8";
++                case ForeignKind.TypedInt16: return "int16";
++                case ForeignKind.TypedUInt16: return "uint16";
++                case ForeignKind.TypedInt32: return "int32";
++                case ForeignKind.TypedUInt32: return "uint32";
++                case ForeignKind.TypedInt64: return "int64";
++                case ForeignKind.TypedUInt64: return "uint64";
++                case ForeignKind.TypedFloat32: return "float32";
++                case ForeignKind.TypedFloat64: return "float64";
++                default: return null;
++            }
++        }
+         internal static bool IsText(this ForeignKind kind)
+         { return kind == ForeignKind.Utf8 || kind == ForeignKind.Utf16; }
+         internal static bool IsBuffer(this ForeignKind kind)
+@@ -2380,6 +2433,16 @@ namespace STL.Compiler.Native
+         {
+             switch (text)
+             {
++                case "int8": return ForeignKind.TypedInt8;
++                case "uint8": return ForeignKind.TypedUInt8;
++                case "int16": return ForeignKind.TypedInt16;
++                case "uint16": return ForeignKind.TypedUInt16;
++                case "int32": return ForeignKind.TypedInt32;
++                case "uint32": return ForeignKind.TypedUInt32;
++                case "int64": return ForeignKind.TypedInt64;
++                case "uint64": return ForeignKind.TypedUInt64;
++                case "float32": return ForeignKind.TypedFloat32;
++                case "float64": return ForeignKind.TypedFloat64;
+                 case "i32": return ForeignKind.I32;
+                 case "u32": return ForeignKind.U32;
+                 case "f64": return ForeignKind.F64;
+@@ -2529,6 +2592,16 @@ namespace STL.Compiler.Native
+         {
+             switch (kind)
+             {
++                case ForeignKind.TypedInt8: return typeof(sbyte);
++                case ForeignKind.TypedUInt8: return typeof(byte);
++                case ForeignKind.TypedInt16: return typeof(short);
++                case ForeignKind.TypedUInt16: return typeof(ushort);
++                case ForeignKind.TypedInt32: return typeof(int);
++                case ForeignKind.TypedUInt32: return typeof(uint);
++                case ForeignKind.TypedInt64: return typeof(long);
++                case ForeignKind.TypedUInt64: return typeof(ulong);
++                case ForeignKind.TypedFloat32: return typeof(float);
++                case ForeignKind.TypedFloat64: return typeof(double);
+                 case ForeignKind.I32: return typeof(int);
+                 case ForeignKind.U32: return typeof(uint);
+                 case ForeignKind.F64: return typeof(double);
+@@ -2773,7 +2846,9 @@ namespace STL.Compiler.Native
+                     if (types[i].IsBuffer())
+                     {
+                         mutableArray = args[i] as ArrayValue;
+-                        if (mutableArray == null) throw new Exception("STL extern: expected a byte array.");
++                        if (mutableArray == null || (mutableArray.TypedRank != 0 &&
++                            (mutableArray.TypedRank != 1 || mutableArray.ElementKind != "uint8")))
++                            throw new Exception("STL extern: expected a legacy byte array or a one-dimensional uint8 array.");
+                         int length = mutableArray.Length();
+                         if (length < 1 || length > 1048576)
+                             throw new Exception("STL extern: byte buffer size out of range (1..1048576).");
+@@ -2784,8 +2859,8 @@ namespace STL.Compiler.Native
+                         {
+                             for (int j = 0; j < length; j++)
+                             {
+-                                var item = mutableArray.GetValue(j) as DoubleValue;
+-                                if (item == null) throw new Exception("STL extern: byte buffer requires initialized numeric cells.");
++                                Value item = mutableArray.GetValue(j);
++                                if (!(item is DoubleValue) && !(mutableArray.TypedRank == 1 && item is SizedNumber)) throw new Exception("STL extern: byte buffer requires initialized numeric cells.");
+                                 double b = item.ToDouble();
+                                 if (double.IsNaN(b) || b < 0 || b > 255 || b != Math.Truncate(b))
+                                     throw new Exception("STL extern: byte buffer requires integers in 0..255.");
+@@ -2827,9 +2902,28 @@ namespace STL.Compiler.Native
+                         values[i] = buffer;
+                         continue;
+                     }
+-                    var number = args[i] as DoubleValue;
+-                    if (number == null) throw new Exception("STL extern: expected a number.");
+-                    double n = number.ToDouble(), integer = Math.Truncate(n);
++                    string typedName = types[i].SizedName();
++                    if (typedName != null)
++                    {
++                        var typed = (SizedNumber)SizedTypes.ConvertValue(typedName, args[i], false);
++                        switch (types[i])
++                        {
++                            case ForeignKind.TypedInt8: values[i] = (sbyte)typed.Integer; break;
++                            case ForeignKind.TypedUInt8: values[i] = (byte)typed.Integer; break;
++                            case ForeignKind.TypedInt16: values[i] = (short)typed.Integer; break;
++                            case ForeignKind.TypedUInt16: values[i] = (ushort)typed.Integer; break;
++                            case ForeignKind.TypedInt32: values[i] = (int)typed.Integer; break;
++                            case ForeignKind.TypedUInt32: values[i] = (uint)typed.Integer; break;
++                            case ForeignKind.TypedInt64: values[i] = (long)typed.Integer; break;
++                            case ForeignKind.TypedUInt64: values[i] = (ulong)typed.Integer; break;
++                            case ForeignKind.TypedFloat32: values[i] = (float)typed.Real; break;
++                            case ForeignKind.TypedFloat64: values[i] = typed.Real; break;
++                        }
++                        continue;
++                    }
++                    if (!(args[i] is DoubleValue) && !(args[i] is SizedNumber))
++                        throw new Exception("STL extern: expected a number.");
++                    double n = args[i].ToDouble(), integer = Math.Truncate(n);
+                     switch (types[i])
+                     {
+                         case ForeignKind.F64: values[i] = n; break;
+@@ -2869,6 +2963,21 @@ namespace STL.Compiler.Native
+                 try { result = binding.Target.DynamicInvoke(values); }
+                 finally { if (modal) modalDepth--; }
+                 if (callbackError != null) throw new Exception("STL extern: callback failed.", callbackError);
++                string resultName = binding.Signature.Result.SizedName();
++                if (resultName != null)
++                {
++                    // Copy-back must occur even for a typed result; do not convert integers through double.
++                    if (mutableArray != null)
++                    {
++                        System.Runtime.InteropServices.Marshal.Copy(mutableBuffer, mutableBytes, 0, mutableBytes.Length);
++                        for (int j = 0; j < mutableBytes.Length; j++)
++                            mutableArray.Set(j, new DoubleValue(mutableBytes[j]));
++                    }
++                    value = SizedTypes.IsInteger(resultName)
++                        ? (Value)new SizedNumber(resultName, Convert.ToDecimal(result))
++                        : SizedTypes.ConvertValue(resultName, new DoubleValue(Convert.ToDouble(result)), false);
++                    return true;
++                }
+                 double numeric;
+                 const long maxExact = 9007199254740991L;
+                 switch (binding.Signature.Result)
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 58beaf6..6974f64 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -766,9 +766,14 @@ namespace STL.Compiler.Native
+ 
+         // A temporary contiguous byte buffer is distinct from the tagged array.
+         // Both pointers remain rooted until the DLL returns and copy-back completes.
+-        public int PrepareForeignBuffer(int arraySlot, bool copyIn, int minimumLength, string sizeMessage)
++        public int PrepareForeignBuffer(int arraySlot, bool copyIn, int minimumLength, string sizeMessage, bool packedByte = false)
+         {
+             LoadPointerRdx(arraySlot);
++            if (packedByte)
++            {
++                Emit(0x83, 0x7A, 0xFC, 0x04); RuntimeCheck(0x84, "extern buffer storage mismatch");
++                Emit(0x48, 0x83, 0x7A, 0x08, 0x06); RuntimeCheck(0x84, "extern packed byte buffer requires uint8");
++            }
+             Emit(0x48, 0x8B, 0x0A); // mov rcx,[rdx] (length)
+             Emit(0x48, 0x83, 0xF9, 0x01); RuntimeCheck(0x83, "extern byte buffer size out of range (1..1048576)");
+             Emit(0x48, 0x81, 0xF9); Int32(1048576); RuntimeCheck(0x86, "extern byte buffer size out of range (1..1048576)");
+@@ -780,7 +785,7 @@ namespace STL.Compiler.Native
+             CallRaw(heapAllocate); // calloc-backed, untagged GC object
+             Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "extern byte buffer allocation failed");
+             int buffer = SaveRax();
+-            if (copyIn) TransferForeignBytes(arraySlot, buffer, true);
++            if (copyIn) TransferForeignBytes(arraySlot, buffer, true, packedByte);
+             return buffer;
+         }
+ 
+@@ -857,22 +862,27 @@ namespace STL.Compiler.Native
+             Mark(empty); LoadString(""); Mark(done);
+         }
+ 
+-        public void CopyForeignBufferBack(int arraySlot, int bufferSlot)
++        public void CopyForeignBufferBack(int arraySlot, int bufferSlot, bool packedByte = false)
+         {
+-            TransferForeignBytes(arraySlot, bufferSlot, false);
++            TransferForeignBytes(arraySlot, bufferSlot, false, packedByte);
+         }
+ 
+-        private void TransferForeignBytes(int arraySlot, int bufferSlot, bool copyIn)
++        private void TransferForeignBytes(int arraySlot, int bufferSlot, bool copyIn, bool packedByte = false)
+         {
+             // RDX = current tagged cell; R9 = current byte; R8 = remaining length.
+             // No calls or allocations on the successful path.
+             LoadPointerRdx(arraySlot); LoadR9(bufferSlot);
+             Emit(0x4C, 0x8B, 0x02); // mov r8,[rdx]
+-            Emit(0x48, 0x83, 0xC2, 0x08); // add rdx,8
++            Emit(0x48, 0x83, 0xC2, packedByte ? (byte)0x10 : (byte)0x08); // skip array header
+             var loop = new Label(); var done = new Label();
+             Mark(loop);
+             Emit(0x4D, 0x85, 0xC0); JumpCondition(0x84, done);
+-            if (copyIn)
++            if (packedByte)
++            {
++                if (copyIn) Emit(0x8A, 0x02, 0x41, 0x88, 0x01); // [rdx] -> [r9]
++                else Emit(0x41, 0x8A, 0x01, 0x88, 0x02); // [r9] -> [rdx]
++            }
++            else if (copyIn)
+             {
+                 Emit(0x48, 0x83, 0x7A, 0x08, 0x01); // numeric tag
+                 RuntimeCheck(0x84, "extern byte buffer requires initialized numeric cells");
+@@ -891,7 +901,7 @@ namespace STL.Compiler.Native
+                 Emit(0xF2, 0x0F, 0x11, 0x02); // movsd [rdx],xmm0
+                 Emit(0x48, 0xC7, 0x42, 0x08); Int32(1); // numeric tag
+             }
+-            Emit(0x48, 0x83, 0xC2, 0x10); // add rdx,16
++            Emit(0x48, 0x83, 0xC2, packedByte ? (byte)1 : (byte)16);
+             Emit(0x49, 0xFF, 0xC1); // inc r9
+             Emit(0x49, 0xFF, 0xC8); // dec r8
+             Jump(loop);
+@@ -1239,9 +1249,10 @@ namespace STL.Compiler.Native
+             }
+             for (int i = 0; i < Math.Min(4, slots.Length); i++)
+             {
+-                if (signature.Parameters[i] == ForeignKind.F64 || signature.Parameters[i] == ForeignKind.F32)
++                if (signature.Parameters[i] == ForeignKind.F64 || signature.Parameters[i] == ForeignKind.F32 ||
++                    signature.Parameters[i] == ForeignKind.TypedFloat64 || signature.Parameters[i] == ForeignKind.TypedFloat32)
+                 {
+-                    Emit(signature.Parameters[i] == ForeignKind.F32 ? (byte)0xF3 : (byte)0xF2,
++                    Emit(signature.Parameters[i] == ForeignKind.F32 || signature.Parameters[i] == ForeignKind.TypedFloat32 ? (byte)0xF3 : (byte)0xF2,
+                         0x0F, 0x10, (byte)(0x84 + i * 8), 0x24); Int32(slots[i]);
+                 }
+                 else
+@@ -1264,6 +1275,19 @@ namespace STL.Compiler.Native
+             }
+             switch (signature.Result)
+             {
++                // Win64 leaves unused return-register bits undefined. Normalize narrow integer returns.
++                case ForeignKind.TypedInt8: Emit(0x48, 0x0F, 0xBE, 0xC0); RaxToValue(); break;
++                case ForeignKind.TypedUInt8: Emit(0x0F, 0xB6, 0xC0); RaxToValue(); break;
++                case ForeignKind.TypedInt16: Emit(0x48, 0x0F, 0xBF, 0xC0); RaxToValue(); break;
++                case ForeignKind.TypedUInt16: Emit(0x0F, 0xB7, 0xC0); RaxToValue(); break;
++                case ForeignKind.TypedInt32: Emit(0x48, 0x63, 0xC0); RaxToValue(); break;
++                case ForeignKind.TypedUInt32: Emit(0x89, 0xC0); RaxToValue(); break;
++                case ForeignKind.TypedInt64: case ForeignKind.TypedUInt64: RaxToValue(); break;
++                case ForeignKind.TypedFloat32:
++                    Emit(0xF3, 0x0F, 0x5A, 0xC0); // cvtss2sd
++                    CheckSizedFloat(32, false, "extern " + signature.Alias + " result"); break;
++                case ForeignKind.TypedFloat64:
++                    CheckSizedFloat(64, false, "extern " + signature.Alias + " result"); break;
+                 case ForeignKind.I32: Emit(0x48, 0x63, 0xC0); RaxToNumber(); break; // movsxd rax,eax
+                 case ForeignKind.U32:
+                     if (signature.Parameters.Length == 1 && signature.Parameters[0] == ForeignKind.WindowClass)
+diff --git a/docs/STL-TYPED-FFI.md b/docs/STL-TYPED-FFI.md
+new file mode 100644
+index 0000000..4ac2bf2
+--- /dev/null
++++ b/docs/STL-TYPED-FFI.md
+@@ -0,0 +1,25 @@
++# Exact typed foreign calls (Windows x64)
++
++Full type names in `extern` opt into the corresponding scalar ABI: `int8`, `uint8`, `int16`, `uint16`, `int32`, `uint32`, `int64`, `uint64`, `float32`, `float64`. Old names `i32`, `u32`, `i64`, `u64`, `f32`, `f64` retain legacy result semantics and exact-range checks. Typed numeric arguments are also accepted by the old names if they can be converted to the legacy numeric representation without losing integer precision.
++
++```stl
++extern("echo" "stltypedffi.dll" "echo_u64" "uint64" "uint64")
++a = echo(uint64 18446744073709551615)
++writeln a
++```
++
++Integer arguments to full type names must be integral and in range. Integer results are normalized to the declared width, not converted to double. Floating arguments and results are checked for finite representability. The actual exported DLL signature must match; declarations cannot verify it. No automatic ABI mapping is supplied for uint1, float8, float16, or unsigned floats; explicitly convert to a supported ABI type. Existing opaque `handle` semantics and restricted Windows API signatures are unchanged. Pointer-sized addresses are not general scalar handles.
++
++`outbytes`/`inoutbytes` (and existing special byte-buffer declarations) accept rank-one compact `uint8` arrays as well as old arrays. Calls copy through a temporary contiguous buffer. DLLs must not retain the pointer or write outside the supplied size. Higher-rank and non-byte typed buffers remain unsupported. `utf16Decode` still uses the legacy byte-array representation. Callback ABI is unchanged.
++
++## Windows verification
++
++From an x64 Visual Studio Developer Command Prompt, build the fixture:
++
++```cmd
++cl /nologo /LD /O2 tests\fixtures\typed_ffi.c /link /OUT:stltypedffi.dll
++```
++
++Put the DLL next to the generated test EXE and in the DLL search location of the STL interpreter. Run `tests/TypedFFI.stl` in both modes and compare with `tests/TypedFFI.expected.txt`. The five other TypedFFI tests should fail cleanly. This fixture is a test of FFI, not a required runtime dependency.
++
++Optional Linux x86-64 component check: `python3 tests/fixtures/verify_typed_ffi_x64.py` (requires GCC). It tests standalone ABI instruction sequences, not the C# compiler or Windows executable loader.
+diff --git a/tests/TypedFFI.expected.txt b/tests/TypedFFI.expected.txt
+new file mode 100644
+index 0000000..667b217
+--- /dev/null
++++ b/tests/TypedFFI.expected.txt
+@@ -0,0 +1,18 @@
++-128
++255
++-32768
++65535
++-2147483648
++4294967295
++-9223372036854775808
++18446744073709551615
++1.5
++-2.25
++18446744073709551615
++382
++255
++128
++0
++10
++12
++42
+diff --git a/tests/TypedFFI.stl b/tests/TypedFFI.stl
+new file mode 100644
+index 0000000..d610624
+--- /dev/null
++++ b/tests/TypedFFI.stl
+@@ -0,0 +1,36 @@
++// Build the test DLL first; see docs/STL-TYPED-FFI.md.
++extern("ei8" "stltypedffi.dll" "echo_i8" "int8" "int8")
++extern("eu8" "stltypedffi.dll" "echo_u8" "uint8" "uint8")
++extern("ei16" "stltypedffi.dll" "echo_i16" "int16" "int16")
++extern("eu16" "stltypedffi.dll" "echo_u16" "uint16" "uint16")
++extern("ei32" "stltypedffi.dll" "echo_i32" "int32" "int32")
++extern("eu32" "stltypedffi.dll" "echo_u32" "uint32" "uint32")
++extern("ei64" "stltypedffi.dll" "echo_i64" "int64" "int64")
++extern("eu64" "stltypedffi.dll" "echo_u64" "uint64" "uint64")
++extern("ef32" "stltypedffi.dll" "echo_f32" "float32" "float32")
++extern("ef64" "stltypedffi.dll" "echo_f64" "float64" "float64")
++extern("mix" "stltypedffi.dll" "mixed" "uint64" "int8" "float32" "uint16" "float64" "uint64" "float32")
++extern("mut" "stltypedffi.dll" "mutate" "uint64" "inoutbytes" "uint32")
++extern("setbytes" "stltypedffi.dll" "fill" "void" "outbytes" "uint32")
++extern("legacy" "stltypedffi.dll" "echo_u64" "u64" "u64")
++writeln ei8(int8 -128)
++writeln eu8(uint8 255)
++writeln ei16(int16 -32768)
++writeln eu16(uint16 65535)
++writeln ei32(int32 -2147483648)
++writeln eu32(uint32 4294967295)
++writeln ei64(int64 -9223372036854775808)
++v = eu64(uint64 18446744073709551615)
++writeln v
++writeln ef32(float32 1.5)
++writeln ef64(float64 -2.25)
++writeln mix(int8 -128 float32 1.5 uint16 65535 float64 -2.25 uint64 18446744073709551615 float32 3.5)
++bytes = newArray(uint8 0 127 255)
++writeln mut(bytes uint32 3)
++writeln bytes[0]
++writeln bytes[1]
++writeln bytes[2]
++setbytes(bytes uint32 3)
++writeln bytes[0]
++writeln bytes[2]
++writeln legacy(42)
+diff --git a/tests/TypedFFIFraction.stl b/tests/TypedFFIFraction.stl
+new file mode 100644
+index 0000000..4706ff8
+--- /dev/null
++++ b/tests/TypedFFIFraction.stl
+@@ -0,0 +1,2 @@
++extern("echo" "stltypedffi.dll" "echo_i16" "int16" "int16")
++writeln echo(1.5)
+diff --git a/tests/TypedFFIOverflow.stl b/tests/TypedFFIOverflow.stl
+new file mode 100644
+index 0000000..384cec4
+--- /dev/null
++++ b/tests/TypedFFIOverflow.stl
+@@ -0,0 +1,2 @@
++extern("echo" "stltypedffi.dll" "echo_u8" "uint8" "uint8")
++writeln echo(256)
+diff --git a/tests/TypedFFIReturnType.stl b/tests/TypedFFIReturnType.stl
+new file mode 100644
+index 0000000..a0b6a21
+--- /dev/null
++++ b/tests/TypedFFIReturnType.stl
+@@ -0,0 +1,3 @@
++extern("echo" "stltypedffi.dll" "echo_u8" "uint8" "uint8")
++a = echo(1)
++a = 256
+diff --git a/tests/TypedFFIUnsupportedABI.stl b/tests/TypedFFIUnsupportedABI.stl
+new file mode 100644
+index 0000000..ad0324b
+--- /dev/null
++++ b/tests/TypedFFIUnsupportedABI.stl
+@@ -0,0 +1 @@
++extern("echo" "stltypedffi.dll" "echo_f32" "float16" "float16")
+diff --git a/tests/TypedFFIWrongBuffer.stl b/tests/TypedFFIWrongBuffer.stl
+new file mode 100644
+index 0000000..5b196e2
+--- /dev/null
++++ b/tests/TypedFFIWrongBuffer.stl
+@@ -0,0 +1,3 @@
++extern("mut" "stltypedffi.dll" "mutate" "uint64" "inoutbytes" "uint32")
++bytes = newArray(int16 1 2 3)
++writeln mut(bytes uint32 3)
+diff --git a/tests/fixtures/typed_ffi.c b/tests/fixtures/typed_ffi.c
+new file mode 100644
+index 0000000..3967cb4
+--- /dev/null
++++ b/tests/fixtures/typed_ffi.c
+@@ -0,0 +1,26 @@
++#include <stdint.h>
++#if defined(_WIN32)
++#define API __declspec(dllexport)
++#else
++#define API __attribute__((ms_abi, visibility("default")))
++#endif
++#define ECHO(T, N) API T echo_##N(T n) { return n; }
++ECHO(int8_t, i8)
++ECHO(uint8_t, u8)
++ECHO(int16_t, i16)
++ECHO(uint16_t, u16)
++ECHO(int32_t, i32)
++ECHO(uint32_t, u32)
++ECHO(int64_t, i64)
++ECHO(uint64_t, u64)
++ECHO(float, f32)
++ECHO(double, f64)
++API uint64_t mixed(int8_t a, float b, uint16_t c, double d, uint64_t e, float f) {
++    return a == -128 && b == 1.5f && c == 65535 && d == -2.25 && f == 3.5f ? e : 0;
++}
++API uint64_t mutate(uint8_t *p, uint32_t n) {
++    uint64_t total = 0;
++    for (uint32_t i = 0; i < n; i++) { total += p[i]; p[i] = (uint8_t)(255 - p[i]); }
++    return total;
++}
++API void fill(uint8_t *p, uint32_t n) { for (uint32_t i = 0; i < n; i++) p[i] = (uint8_t)(i + 10); }
+diff --git a/tests/fixtures/verify_typed_ffi_x64.py b/tests/fixtures/verify_typed_ffi_x64.py
+new file mode 100644
+index 0000000..0c43af2
+--- /dev/null
++++ b/tests/fixtures/verify_typed_ffi_x64.py
+@@ -0,0 +1,125 @@
++#!/usr/bin/env python3
++"""Linux x86-64 component test, not an STL end-to-end test.
++Exercises the new result-normalization opcodes and positional Win64 ABI loads
++against a GCC ms_abi DLL-equivalent, plus the packed byte copy loop.
++"""
++import ctypes as C
++import mmap
++import pathlib
++import platform
++import random
++import struct
++import subprocess
++import tempfile
++
++assert platform.system() == 'Linux' and platform.machine() == 'x86_64'
++ROOT = pathlib.Path(__file__).resolve().parent
++MASK = (1 << 64) - 1
++p32 = lambda n: struct.pack('<I', n)
++p64 = lambda n: struct.pack('<Q', n & MASK)
++hexbytes = bytes.fromhex
++maps = []
++
++def executable(code, restype, *argtypes):
++    m = mmap.mmap(-1, len(code), prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
++    m.write(code)
++    maps.append(m)
++    return C.CFUNCTYPE(restype, *argtypes)(C.addressof(C.c_char.from_buffer(m)))
++
++# The wrapper uses a SysV entry, but the actual call uses Windows x64 ABI.
++# The argument words are copied to the same shadow/stack positions as ForeignCall.
++# The normalization bytes match X64Emitter.ForeignCall.
++NORMAL = dict(i8='48 0f be c0', u8='0f b6 c0', i16='48 0f bf c0', u16='0f b7 c0',
++              i32='48 63 c0', u32='89 c0', i64='', u64='')
++
++def wrapper(target, kinds, result):
++    # Save the input pointer in r10; reserve shadow space, two stack arguments,
++    # and six local slots with the stack aligned to 16 before call.
++    code = bytearray(hexbytes('49 89 fa 48 81 ec') + p32(136))
++    for i in range(len(kinds)):
++        code += hexbytes('49 8b 82') + p32(i * 8)
++        code += hexbytes('48 89 84 24') + p32(64 + i * 8)
++    for i in range(4, len(kinds)):
++        code += hexbytes('48 8b 84 24') + p32(64 + i * 8)
++        code += hexbytes('48 89 84 24') + p32(i * 8)
++    for i, kind in enumerate(kinds[:4]):
++        if kind in ('f32', 'f64'):
++            code += bytes([0xF3 if kind == 'f32' else 0xF2, 0x0F, 0x10, 0x84 + 8*i, 0x24])
++        else:
++            code += hexbytes(['48 8b 8c 24', '48 8b 94 24', '4c 8b 84 24', '4c 8b 8c 24'][i])
++        code += p32(64 + i * 8)
++    code += hexbytes('49 bb') + p64(target) + hexbytes('41 ff d3')
++    if result in NORMAL:
++        code += hexbytes(NORMAL[result]) + hexbytes('66 48 0f 6e c0')
++    elif result == 'f32':
++        code += hexbytes('f3 0f 5a c0')
++    # Return the internal XMM0 payload as a raw SysV uint64 result.
++    code += hexbytes('66 48 0f 7e c0 48 81 c4') + p32(136) + hexbytes('c3')
++    return executable(code, C.c_uint64, C.POINTER(C.c_uint64))
++
++def address(obj):
++    return C.cast(obj, C.c_void_p).value
++
++def invoke(fn, *words):
++    return fn((C.c_uint64 * len(words))(*(w & MASK for w in words)))
++
++def floatword(x, kind):
++    return int.from_bytes(struct.pack('<f' if kind == 'f32' else '<d', x), 'little')
++
++def copy_function(copy_in):
++    code = bytearray(hexbytes('48 89 fa 49 89 f1 4c 8b 02 48 83 c2 10'))
++    loop = len(code)
++    code += hexbytes('4d 85 c0 0f 84')
++    branch = len(code); code += p32(0)
++    code += hexbytes('8a 02 41 88 01' if copy_in else '41 8a 01 88 02')
++    code += hexbytes('48 83 c2 01 49 ff c1 49 ff c8 e9')
++    code += p32((loop - (len(code) + 4)) & 0xffffffff)
++    struct.pack_into('<i', code, branch, len(code) - branch - 4)
++    code += hexbytes('c3')
++    return executable(code, None, C.c_void_p, C.c_void_p)
++
++rng = random.Random(812)
++count = 0
++with tempfile.TemporaryDirectory() as tmp:
++    lib = pathlib.Path(tmp) / 'typed.so'
++    subprocess.run(['gcc', '-shared', '-fPIC', '-O2', str(ROOT / 'typed_ffi.c'), '-o', str(lib)], check=True)
++    dll = C.CDLL(str(lib))
++    for kind in NORMAL:
++        bits = int(kind[1:]); signed = kind[0] == 'i'
++        lo = -(1 << (bits-1)) if signed else 0
++        hi = (1 << (bits-1))-1 if signed else (1 << bits)-1
++        fn = wrapper(address(getattr(dll, 'echo_'+kind)), [kind], kind)
++        for n in [lo, hi, 0, 1] + [rng.randint(lo, hi) for _ in range(1000)]:
++            assert invoke(fn, n) == n & MASK, (kind, n)
++            count += 1
++        if bits < 64:
++            # Callee deliberately leaves non-value upper RAX bits dirty.
++            stub = executable(hexbytes('48 b8') + p64(0xdeadbeefffffffff) + hexbytes('c3'), C.c_uint64)
++            dirty = wrapper(address(stub), [], kind)
++            assert invoke(dirty) == (MASK if signed else (1 << bits)-1)
++            count += 1
++    for kind in ('f32', 'f64'):
++        fn = wrapper(address(getattr(dll, 'echo_'+kind)), [kind], kind)
++        for x in [-0.0, 0.0, 1.5, -2.25] + [rng.uniform(-1e10, 1e10) for _ in range(1000)]:
++            word = floatword(x, kind)
++            expected = struct.unpack('<f', p32(word))[0] if kind == 'f32' else x
++            assert invoke(fn, word) == floatword(expected, 'f64')
++            count += 1
++    mixed = wrapper(address(dll.mixed), ['i8','f32','u16','f64','u64','f32'], 'u64')
++    for n in [0, MASK, 2**53+1] + [rng.getrandbits(64) for _ in range(1000)]:
++        assert invoke(mixed, -128, floatword(1.5,'f32'), 65535, floatword(-2.25,'f64'), n, floatword(3.5,'f32')) == n
++        count += 1
++    mutate = wrapper(address(dll.mutate), ['u64','u32'], 'u64')
++    copy_in, copy_back = copy_function(True), copy_function(False)
++    for length in [1,2,3,7,8,9,63,64,65,255,256,4096]:
++        raw = bytes(rng.randrange(256) for _ in range(length))
++        array = C.create_string_buffer(p64(length)+p64(6)+raw+b'GUARD', 16+length+5)
++        buf = C.create_string_buffer(length+5); buf[length:] = b'GUARD'
++        copy_in(array, buf)
++        assert buf.raw == raw+b'GUARD'
++        assert invoke(mutate, C.addressof(buf), length) == sum(raw)
++        copy_back(array, buf)
++        assert array.raw == p64(length)+p64(6)+bytes(255-x for x in raw)+b'GUARD'
++        assert buf.raw[-5:] == b'GUARD'
++        count += 4
++print(f'{count} x86-64 component checks passed')

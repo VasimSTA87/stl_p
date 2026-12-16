@@ -1,0 +1,1789 @@
+using System;
+using System.Collections.Generic;
+using System.Text;
+using STL.Expressions;
+
+namespace STL.Compiler.Native
+{
+    // Windows x64: XMM0 is the expression result; slots are RSP-relative.
+    internal sealed class X64Emitter
+    {
+        private readonly List<byte> code = new List<byte>();
+        private readonly List<Fixup> fixups = new List<Fixup>();
+        private readonly List<byte> strings = new List<byte>();
+        // Immutable, aligned binary64 data, keyed by raw bits (including -0).
+        private readonly Dictionary<long, int> numberConstants = new Dictionary<long, int>();
+        private readonly List<BranchFixup> branches = new List<BranchFixup>();
+        private int slots;
+        private int frameStart = -1;
+        private int frameBoundFixup;
+        private bool registerFrame;
+        private readonly HashSet<int> persistentSlots = new HashSet<int>();
+        private readonly Label heapAllocate = new Label();
+        private readonly Label heapCollect = new Label();
+        private readonly Label utf8Convert = new Label();
+        private const int SlotBase = 112; // 12 outgoing ABI slots + 16-byte root frame header
+        private readonly List<Frame> frames = new List<Frame>();
+        internal int ForeignIatStart { get; private set; }
+        internal int ForeignIatSize { get; private set; }
+
+        internal sealed class Frame
+        {
+            internal int Start, End, Size;
+        }
+
+        internal IList<Frame> Frames { get { return frames.AsReadOnly(); } }
+
+        private sealed class Fixup
+        {
+            public int Position;
+            public int DataOffset;
+        }
+
+        internal sealed class Label
+        {
+            internal int Position = -1;
+        }
+
+        private sealed class BranchFixup
+        {
+            public int Position;
+            public Label Target;
+        }
+
+        public void Mark(Label label)
+        {
+            if (label.Position >= 0) throw new InvalidOperationException("Label already marked.");
+            label.Position = code.Count;
+        }
+
+        private void BranchReference(Label label)
+        {
+            branches.Add(new BranchFixup { Position = code.Count, Target = label });
+            Int32(0);
+        }
+
+        public void Jump(Label label)
+        {
+            Emit(0xE9); // jmp rel32
+            BranchReference(label);
+        }
+
+        public void JumpIfFalse(Label label)
+        {
+            TruthToEax();
+            Emit(0x85, 0xC0); // test eax, eax
+            Emit(0x0F, 0x84); // jz rel32
+            BranchReference(label);
+        }
+
+        // STL numeric truth is value != 0, including NaN. UCOMISD sets
+        // parity for unordered comparisons; +/-0 are both false.
+        private void TruthToEax()
+        {
+            Emit(0x66, 0x0F, 0x57, 0xC9); // xorpd xmm1, xmm1
+            Emit(0x66, 0x0F, 0x2E, 0xC1); // ucomisd xmm0, xmm1
+            Emit(0x0F, 0x95, 0xC0); // setne al
+            Emit(0x0F, 0x9A, 0xC2); // setp dl
+            Emit(0x08, 0xD0); // or al, dl
+            Emit(0x0F, 0xB6, 0xC0); // movzx eax, al
+        }
+
+        private void EaxToNumber()
+        {
+            Emit(0xF2, 0x0F, 0x2A, 0xC0); // cvtsi2sd xmm0, eax
+        }
+
+        public void LogicalNot()
+        {
+            TruthToEax();
+            Emit(0x83, 0xF0, 0x01); // xor eax, 1
+            EaxToNumber();
+        }
+
+        public void Compare(ConditionalExpression.Operator operation, int leftSlot)
+        {
+            // The interpreter evaluates both operands, including && and ||.
+            if (operation == ConditionalExpression.Operator.And || operation == ConditionalExpression.Operator.Or)
+            {
+                TruthToEax();
+                Emit(0x89, 0xC1); // mov ecx, eax
+                LoadSlot(leftSlot);
+                TruthToEax();
+                Emit(operation == ConditionalExpression.Operator.And ? (byte)0x21 : (byte)0x09, 0xC8);
+                EaxToNumber();
+                return;
+            }
+            Emit(0x66, 0x0F, 0x28, 0xC8); // movapd xmm1, xmm0
+            LoadSlot(leftSlot);
+            Emit(0x66, 0x0F, 0x2E, 0xC1); // ucomisd left, right
+            switch (operation)
+            {
+                case ConditionalExpression.Operator.Equals:
+                    Emit(0x0F, 0x94, 0xC0); // sete al
+                    OrderedOnly();
+                    break;
+                case ConditionalExpression.Operator.NotEquals:
+                    Emit(0x0F, 0x95, 0xC0); // setne al
+                    Emit(0x0F, 0x9A, 0xC2); // setp dl
+                    Emit(0x08, 0xD0); // or al, dl
+                    break;
+                case ConditionalExpression.Operator.LT:
+                    Emit(0x0F, 0x92, 0xC0); // setb al
+                    OrderedOnly();
+                    break;
+                case ConditionalExpression.Operator.LTEQ:
+                    Emit(0x0F, 0x96, 0xC0); // setbe al
+                    OrderedOnly();
+                    break;
+                case ConditionalExpression.Operator.GT:
+                    Emit(0x0F, 0x97, 0xC0); // seta al
+                    break;
+                case ConditionalExpression.Operator.GTEQ:
+                    Emit(0x0F, 0x93, 0xC0); // setae al
+                    break;
+                default: throw new CompilerException("Native MVP: unsupported comparison.", 0);
+            }
+            Emit(0x0F, 0xB6, 0xC0); // movzx eax, al
+            EaxToNumber();
+        }
+
+        private void OrderedOnly()
+        {
+            Emit(0x0F, 0x9B, 0xC2); // setnp dl
+            Emit(0x20, 0xD0); // and al, dl
+        }
+
+        public X64Emitter() { BeginFrame(); }
+
+        public void BeginFrame(bool roots = true)
+        {
+            if (frameStart >= 0) throw new InvalidOperationException("Previous frame is open.");
+            frameStart = code.Count;
+            slots = 0;
+            persistentSlots.Clear();
+            registerFrame = roots;
+            Emit(0x48, 0x81, 0xEC); // sub rsp, imm32
+            Int32(0);
+            if (roots)
+            {
+                // Root frame header: previous header, exclusive end of slots.
+                // Preserve RCX (private ABI argument pointer) and all nonvolatile registers.
+                Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcFrames);
+                Emit(0x48, 0x89, 0x44, 0x24, 0x60); // mov [rsp+96], rax
+                Emit(0x4C, 0x8D, 0x94, 0x24); // lea r10, [rsp+frameSize]
+                frameBoundFixup = code.Count; Int32(0);
+                Emit(0x4C, 0x89, 0x54, 0x24, 0x68); // mov [rsp+104], r10
+                Emit(0x48, 0x8D, 0x44, 0x24, 0x70); // lea rax, [rsp+112]
+                var clear = new Label(); var done = new Label();
+                Mark(clear);
+                Emit(0x4C, 0x39, 0xD0); JumpCondition(0x83, done); // cmp rax,r10; jae
+                Emit(0x48, 0xC7, 0x00); Int32(0); // mov qword [rax],0
+                Emit(0x48, 0x83, 0xC0, 0x08); Jump(clear);
+                Mark(done);
+                Emit(0x48, 0x8D, 0x44, 0x24, 0x60);
+                Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcFrames);
+            }
+        }
+
+        // Private STL ABI: RCX points to consecutive 64-bit argument words
+        // (binary64 or raw pointers) in the caller frame. The callee copies
+        // the bits into its own local slots without numeric conversion.
+        // This pointer stays valid across the call, and XMM0 is the result.
+        public void LoadArgument(int index)
+        {
+            Emit(0xF2, 0x0F, 0x10, 0x81); // movsd xmm0, [rcx+disp32]
+            Int32(checked(index * 8));
+        }
+
+        public void Call(Label target, int firstArgumentSlot)
+        {
+            if (firstArgumentSlot < 0) Emit(0x31, 0xC9); // xor ecx, ecx
+            else
+            {
+                Emit(0x48, 0x8D, 0x8C, 0x24); // lea rcx, [rsp+disp32]
+                Int32(firstArgumentSlot);
+            }
+            Emit(0xE8); // call rel32
+            BranchReference(target);
+        }
+
+        public void EndFrame(bool entryPoint)
+        {
+            if (frameStart < 0) throw new InvalidOperationException("No open frame.");
+            int required = SlotBase + slots * 8;
+            int frameSize = ((required + 8 + 15) & ~15) - 8;
+            Patch32(frameStart + 3, frameSize);
+            if (registerFrame)
+            {
+                Patch32(frameBoundFixup, frameSize);
+                // Restore previous root frame without changing the XMM0 result.
+                Emit(0x48, 0x8B, 0x44, 0x24, 0x60);
+                Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcFrames);
+            }
+            if (entryPoint)
+            {
+                Emit(0x31, 0xC9); // xor ecx, ecx
+                Emit(0xFF, 0x15); // call exit(0)
+                DataReference(PeWriter.ExitIat);
+                Emit(0x0F, 0x0B); // ud2
+            }
+            else
+            {
+                Emit(0x48, 0x81, 0xC4); // add rsp, imm32
+                Int32(frameSize);
+                Emit(0xC3); // ret
+            }
+            frames.Add(new Frame { Start = frameStart, End = code.Count, Size = frameSize });
+            frameStart = -1;
+        }
+
+        public int NewSlot()
+        {
+            // Shadow space and GC root header are not expression slots.
+            int offset = SlotBase + slots * 8;
+            if (offset + 8 > 4088)
+                throw new CompilerException("Native MVP: stack frame limit exceeded.", 0);
+            slots++;
+            return offset;
+        }
+
+        public int NewVariableSlot()
+        {
+            int offset = NewSlot();
+            persistentSlots.Add(offset);
+            return offset;
+        }
+
+        public int SlotCount { get { return slots; } }
+
+        // Release expression temporaries when their enclosing statement ends.
+        // MOV does not modify flags or the XMM0 expression result.
+        public void ClearTemporariesSince(int first)
+        {
+            for (int i = first; i < slots; i++)
+            {
+                int offset = SlotBase + i * 8;
+                if (persistentSlots.Contains(offset)) continue;
+                Emit(0x48, 0xC7, 0x84, 0x24); Int32(offset); Int32(0);
+            }
+        }
+
+        public void LoadNumber(double value)
+        {
+            long bits = BitConverter.DoubleToInt64Bits(value);
+            if (bits >= 0 && bits <= uint.MaxValue)
+            {
+                // mov eax,imm32 zero-extends RAX, preserving flags like MOV r64.
+                Emit(0xB8); Int32(unchecked((int)bits));
+            }
+            else
+            {
+                Emit(0x48, 0xB8); Int64(bits);
+            }
+            Emit(0x66, 0x48, 0x0F, 0x6E, 0xC0); // movq xmm0, rax
+        }
+
+        public byte[] StringData { get { return strings.ToArray(); } }
+
+        private int ReserveData(byte[] bytes, int alignment)
+        {
+            while ((PeWriter.DataSize + strings.Count) % alignment != 0) strings.Add(0);
+            int offset = checked(PeWriter.DataSize + strings.Count);
+            strings.AddRange(bytes);
+            return offset;
+        }
+
+        // Reserve all new IAT/ILT words before emission, keeping existing runtime
+        // offsets unchanged. PE writer fills in their RVAs after code size is known.
+        internal IList<PeWriter.ForeignLibrary> PrepareForeignImports(IList<ForeignSignature> declarations)
+        {
+            var groups = new List<PeWriter.ForeignLibrary>();
+            var lookup = new Dictionary<string, PeWriter.ForeignLibrary>(StringComparer.OrdinalIgnoreCase);
+            foreach (ForeignSignature signature in declarations)
+            {
+                PeWriter.ForeignLibrary group;
+                if (!lookup.TryGetValue(signature.Library, out group))
+                {
+                    group = new PeWriter.ForeignLibrary();
+                    group.Name = ReserveData(Encoding.ASCII.GetBytes(signature.Library + "\0"), 1);
+                    lookup.Add(signature.Library, group); groups.Add(group);
+                }
+                group.Signatures.Add(signature);
+            }
+            if (groups.Count == 0) return groups;
+            int total = PeWriter.IatSize;
+            foreach (PeWriter.ForeignLibrary group in groups)
+                total = checked(total + (group.Signatures.Count + 1) * 8);
+            // Keep the complete IAT contiguous for the PE IAT data directory.
+            // Existing runtime fixups will be redirected to this new region.
+            ForeignIatStart = ReserveData(new byte[total], 8);
+            ForeignIatSize = total;
+            int nextIat = ForeignIatStart + PeWriter.IatSize;
+            foreach (PeWriter.ForeignLibrary group in groups)
+            {
+                int size = checked((group.Signatures.Count + 1) * 8);
+                group.Lookup = ReserveData(new byte[size], 8);
+                group.Iat = nextIat;
+                nextIat += size;
+                for (int i = 0; i < group.Signatures.Count; i++)
+                {
+                    ForeignSignature signature = group.Signatures[i];
+                    signature.IatOffset = group.Iat + i * 8;
+                    group.Names.Add(ReserveData(Encoding.ASCII.GetBytes("\0\0" + signature.Export + "\0"), 2));
+                }
+            }
+            return groups;
+        }
+
+        // Convert arguments before loading any volatile ABI registers. Subsequent
+        // conversions can call the tracked allocator/CRT, so all words are rooted.
+        public int PrepareForeignArgument(ForeignKind kind, bool gdiHandle = false)
+        {
+            if (kind == ForeignKind.Utf16)
+            {
+                int source = NewSlot(); StoreSlot(source);
+                return WidePath(source);
+            }
+            if (kind == ForeignKind.I32 || kind == ForeignKind.U32)
+            {
+                // cvttsd2si rax,xmm0; invalid values produce INT64_MIN and fail bounds.
+                Emit(0xF2, 0x48, 0x0F, 0x2C, 0xC0);
+                if (kind == ForeignKind.I32)
+                {
+                    Emit(0x48, 0x3D); Int32(int.MinValue); RuntimeCheck(0x8D, "extern i32 argument out of range");
+                    Emit(0x48, 0x3D); Int32(int.MaxValue); RuntimeCheck(0x8E, "extern i32 argument out of range");
+                }
+                else
+                {
+                    Emit(0x41, 0xBA); Int32(-1); // mov r10d,0xffffffff (zero extended)
+                    Emit(0x4C, 0x39, 0xD0); RuntimeCheck(0x86, "extern u32 argument out of range");
+                }
+                RaxToValue();
+            }
+            else if (kind == ForeignKind.I64 || kind == ForeignKind.U64 || kind == ForeignKind.Handle)
+            {
+                // STL numbers are binary64. Reject values that cannot be round-tripped exactly.
+                Emit(0x66, 0x0F, 0x28, 0xC8); // movapd xmm1,xmm0
+                Emit(0xF2, 0x48, 0x0F, 0x2C, 0xC0); // cvttsd2si rax,xmm0
+                CheckForeignExactInteger(kind, "extern 64-bit argument out of exact range");
+                RaxToNumber();
+                Emit(0x66, 0x0F, 0x2E, 0xC1); // ucomisd xmm0,xmm1
+                RuntimeCheck(0x8B, "extern 64-bit argument must be an exact integer"); // jnp
+                RuntimeCheck(0x84, "extern 64-bit argument must be an exact integer"); // je
+                if (gdiHandle)
+                {
+                    Emit(0x41, 0xBA); Int32(-1); // mov r10d,0xffffffff
+                    Emit(0x4C, 0x39, 0xD0); RuntimeCheck(0x86, "extern GDI handle out of range");
+                    Emit(0x48, 0x63, 0xC0); // movsxd rax,eax: Win64 handle sign extension
+                }
+                RaxToValue();
+            }
+            else if (kind == ForeignKind.F32)
+            {
+                Emit(0xF2, 0x0F, 0x5A, 0xC0); // cvtsd2ss xmm0,xmm0
+            }
+            else if (kind == ForeignKind.NullPointer)
+            {
+                TruthToEax(); Emit(0x85, 0xC0); RuntimeCheck(0x84, "extern nullptr requires numeric zero");
+                LoadNumber(0);
+            }
+            int slot = NewSlot(); StoreSlot(slot); return slot;
+        }
+
+        private void CheckForeignExactInteger(ForeignKind kind, string message)
+        {
+            const long maxExact = 9007199254740991L;
+            Emit(0x49, 0xBA); Int64(maxExact); // mov r10, maxExact
+            Emit(0x4C, 0x39, 0xD0); // cmp rax,r10
+            RuntimeCheck(kind == ForeignKind.I64 ? (byte)0x8E : (byte)0x86, message);
+            if (kind == ForeignKind.I64)
+            {
+                Emit(0x49, 0xBA); Int64(-maxExact);
+                Emit(0x4C, 0x39, 0xD0);
+                RuntimeCheck(0x8D, message);
+            }
+        }
+
+        // A temporary contiguous byte buffer is distinct from the tagged array.
+        // Both pointers remain rooted until the DLL returns and copy-back completes.
+        public int PrepareForeignBuffer(int arraySlot, bool copyIn, int minimumLength, string sizeMessage)
+        {
+            LoadPointerRdx(arraySlot);
+            Emit(0x48, 0x8B, 0x0A); // mov rcx,[rdx] (length)
+            Emit(0x48, 0x83, 0xF9, 0x01); RuntimeCheck(0x83, "extern byte buffer size out of range (1..1048576)");
+            Emit(0x48, 0x81, 0xF9); Int32(1048576); RuntimeCheck(0x86, "extern byte buffer size out of range (1..1048576)");
+            if (minimumLength > 1)
+            {
+                Emit(0x48, 0x81, 0xF9); Int32(minimumLength); // cmp rcx, minimumLength
+                RuntimeCheck(0x83, sizeMessage); // jae
+            }
+            CallRaw(heapAllocate); // calloc-backed, untagged GC object
+            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "extern byte buffer allocation failed");
+            int buffer = SaveRax();
+            if (copyIn) TransferForeignBytes(arraySlot, buffer, true);
+            return buffer;
+        }
+
+        // Build a zero-initialized OPENFILENAMEW (Windows x64, 152 bytes).
+        // Keep both GC pointers in frame slots for the entire synchronous call.
+        public int PrepareFileDialog(int arraySlot, int bufferSlot, int flags)
+        {
+            LoadPointerRdx(arraySlot);
+            Emit(0x48, 0x8B, 0x0A); // mov rcx,[rdx] (length)
+            Emit(0x48, 0x81, 0xF9); Int32(65536);
+            RuntimeCheck(0x86, "extern file dialog buffer must be even and at most 65536 bytes");
+            Emit(0xF6, 0xC1, 0x01); // test cl,1
+            RuntimeCheck(0x84, "extern file dialog buffer must be even and at most 65536 bytes");
+            Emit(0xB9); Int32(152);
+            CallRaw(heapAllocate);
+            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "extern file dialog allocation failed");
+            int structure = SaveRax();
+            Emit(0xC7, 0x00); Int32(152); // lStructSize
+            LoadPointerRdx(bufferSlot);
+            Emit(0x48, 0x89, 0x50, 0x30); // lpstrFile [rax+48]
+            LoadPointerRdx(arraySlot);
+            Emit(0x48, 0x8B, 0x0A, 0x48, 0xD1, 0xE9); // rcx = length / 2
+            Emit(0x89, 0x48, 0x38); // nMaxFile [rax+56]
+            Emit(0xC7, 0x40, 0x60); Int32(flags); // Flags [rax+96]
+            return structure;
+        }
+
+        // Capacity is in UTF-16 code units, not bytes. Check the actual
+        // converted Win32 argument before the DLL can write into the buffer.
+        public void CheckWideBufferCapacity(int arraySlot, int capacitySlot)
+        {
+            LoadPointerRdx(arraySlot);
+            Emit(0x48, 0x8B, 0x0A, 0x48, 0xD1, 0xE9); // rcx = length / 2
+            LoadR8(capacitySlot);
+            Emit(0x49, 0x83, 0xF8, 0x01); RuntimeCheck(0x8D, "extern UTF-16 buffer capacity out of range");
+            Emit(0x49, 0x39, 0xC8); RuntimeCheck(0x86, "extern UTF-16 buffer capacity out of range");
+        }
+
+        // Decode exactly count UTF-16LE code units from an initialized byte
+        // array. The destination is GC rooted and NUL-terminated by calloc.
+        public void DecodeUtf16(int arraySlot)
+        {
+            int units = PrepareForeignArgument(ForeignKind.I64);
+            var empty = new Label(); var done = new Label();
+            LoadR8(units);
+            Emit(0x49, 0x83, 0xF8, 0); RuntimeCheck(0x8D, "utf16Decode count out of range");
+            Emit(0x49, 0x81, 0xF8); Int32(32767); RuntimeCheck(0x86, "utf16Decode count out of range");
+            Emit(0x4D, 0x85, 0xC0); JumpCondition(0x84, empty);
+            LoadPointerRdx(arraySlot);
+            Emit(0x48, 0x8B, 0x0A, 0x48, 0xD1, 0xE9);
+            Emit(0x49, 0x39, 0xC8); RuntimeCheck(0x86, "utf16Decode count exceeds array length");
+            int source = PrepareForeignBuffer(arraySlot, true, 1, "");
+            LoadPointerRcx(units);
+            Emit(0x48, 0x8D, 0x0C, 0x49); // lea rcx,[rcx+rcx*2]
+            int capacity = NewSlot();
+            Emit(0x48, 0x89, 0x8C, 0x24); Int32(capacity);
+            Emit(0x48, 0xFF, 0xC1); // inc rcx (extra NUL)
+            AllocateString(); int destination = SaveRax();
+            LoadPointerRcx(destination);
+            Emit(0x48, 0x89, 0x4C, 0x24, 0x20); // lpMultiByteStr
+            LoadPointerRcx(capacity);
+            Emit(0x48, 0x89, 0x4C, 0x24, 0x28); // cbMultiByte
+            Emit(0x31, 0xC0);
+            Emit(0x48, 0x89, 0x44, 0x24, 0x30, 0x48, 0x89, 0x44, 0x24, 0x38);
+            Emit(0xB9); Int32(65001); // CP_UTF8
+            Emit(0xBA); Int32(128); // WC_ERR_INVALID_CHARS
+            LoadR8(source); LoadR9(units);
+            CallImport(PeWriter.WideCharToMultiByteIat);
+            CheckEaxNonzero("utf16Decode invalid UTF-16");
+            Emit(0x89, 0xC0); int written = SaveRax();
+            LoadPointerRcx(destination); CallImport(PeWriter.StrlenIat);
+            CheckRaxEqualsSlot(written, "utf16Decode embedded NUL");
+            LoadSlot(destination); Jump(done);
+            Mark(empty); LoadString(""); Mark(done);
+        }
+
+        public void CopyForeignBufferBack(int arraySlot, int bufferSlot)
+        {
+            TransferForeignBytes(arraySlot, bufferSlot, false);
+        }
+
+        private void TransferForeignBytes(int arraySlot, int bufferSlot, bool copyIn)
+        {
+            // RDX = current tagged cell; R9 = current byte; R8 = remaining length.
+            // No calls or allocations on the successful path.
+            LoadPointerRdx(arraySlot); LoadR9(bufferSlot);
+            Emit(0x4C, 0x8B, 0x02); // mov r8,[rdx]
+            Emit(0x48, 0x83, 0xC2, 0x08); // add rdx,8
+            var loop = new Label(); var done = new Label();
+            Mark(loop);
+            Emit(0x4D, 0x85, 0xC0); JumpCondition(0x84, done);
+            if (copyIn)
+            {
+                Emit(0x48, 0x83, 0x7A, 0x08, 0x01); // numeric tag
+                RuntimeCheck(0x84, "extern byte buffer requires initialized numeric cells");
+                Emit(0xF2, 0x0F, 0x10, 0x02); // movsd xmm0,[rdx]
+                Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax,xmm0
+                Emit(0x3D); Int32(255); RuntimeCheck(0x86, "extern byte buffer requires integers in 0..255");
+                Emit(0xF2, 0x0F, 0x2A, 0xC8); // cvtsi2sd xmm1,eax
+                Emit(0x66, 0x0F, 0x2E, 0xC1); // ucomisd xmm0,xmm1
+                RuntimeCheck(0x84, "extern byte buffer requires integers in 0..255");
+                Emit(0x41, 0x88, 0x01); // mov [r9],al
+            }
+            else
+            {
+                Emit(0x41, 0x0F, 0xB6, 0x01); // movzx eax,byte [r9]
+                EaxToNumber();
+                Emit(0xF2, 0x0F, 0x11, 0x02); // movsd [rdx],xmm0
+                Emit(0x48, 0xC7, 0x42, 0x08); Int32(1); // numeric tag
+            }
+            Emit(0x48, 0x83, 0xC2, 0x10); // add rdx,16
+            Emit(0x49, 0xFF, 0xC1); // inc r9
+            Emit(0x49, 0xFF, 0xC8); // dec r8
+            Jump(loop);
+            Mark(done);
+        }
+
+        // Use the process's default Windows thread pool. The work object is
+        // scoped to this invocation; the OS owns and can reuse worker threads.
+        private void CreateParallelWork(Label thunk, ForeignSignature create, int context, int work)
+        {
+            Emit(0x48, 0x8D, 0x0D); BranchReference(thunk); // lea rcx,[rip+callback]
+            Emit(0x48, 0x8D, 0x94, 0x24); Int32(context); // lea rdx,[rsp+context]
+            Emit(0x45, 0x31, 0xC0); // xor r8d,r8d (default environment)
+            CallImport(create.IatOffset);
+            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "parallel: CreateThreadpoolWork failed");
+            RaxToValue(); StoreSlot(work); // preserve raw pointer bits, not a numeric handle
+        }
+
+        private void SubmitParallelWork(ForeignSignature submit, int work)
+        {
+            LoadPointerRcx(work); CallImport(submit.IatOffset);
+        }
+
+        private void JoinParallelWork(ForeignSignature wait, ForeignSignature close, int work)
+        {
+            LoadPointerRcx(work); Emit(0x31, 0xD2); // FALSE: never cancel queued work
+            CallImport(wait.IatOffset); // void return; do not inspect EAX
+            LoadPointerRcx(work); CallImport(close.IatOffset); // void return
+            Emit(0x48, 0xC7, 0x84, 0x24); Int32(work); Int32(0);
+        }
+
+        // One numeric-only worker runs in the OS pool, the other on the
+        // original thread. Context stays alive until all callbacks finish.
+        public void ParallelPair(Label thunk, Label target, ForeignSignature create, ForeignSignature submit,
+            ForeignSignature wait, ForeignSignature close, int firstInput, int secondInput, int secondResult)
+        {
+            int work = NewSlot();
+            CreateParallelWork(thunk, create, firstInput, work);
+            SubmitParallelWork(submit, work);
+            Call(target, secondInput); StoreSlot(secondResult);
+            JoinParallelWork(wait, close, work);
+        }
+
+        // VOID CALLBACK worker(PTP_CALLBACK_INSTANCE, void* context, PTP_WORK).
+        // No root registration, shared heap, CRT or interpreter state.
+        public void EmitParallelWorker(Label thunk, Label target)
+        {
+            Mark(thunk); BeginFrame(false);
+            int context = NewSlot();
+            Emit(0x48, 0x89, 0xD1); // mov rcx,rdx: private STL ABI argument pointer
+            Emit(0x48, 0x89, 0x8C, 0x24); Int32(context);
+            CallRaw(target);
+            Emit(0x48, 0x8B, 0x84, 0x24); Int32(context);
+            Emit(0xF2, 0x0F, 0x11, 0x40, 0x08); // movsd [rax+8],xmm0
+            EndFrame(false);
+        }
+
+        // XMM0 contains the requested logical worker count. Reject fractions,
+        // NaN, infinity and out-of-range counts before creating any work.
+        public int CheckParallelMapWorkers()
+        {
+            const string error = "parallelMap: worker count must be an integer from 1 to 8";
+            Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax,xmm0
+            Emit(0x83, 0xF8, 0x01); RuntimeCheck(0x83, error); // unsigned >= 1
+            Emit(0x83, 0xF8, 0x08); RuntimeCheck(0x86, error); // unsigned <= 8
+            Emit(0xF2, 0x0F, 0x2A, 0xC8); // cvtsi2sd xmm1,eax
+            Emit(0x66, 0x0F, 0x2E, 0xC1); RuntimeCheck(0x84, error); // exact integer
+            int slot = NewSlot(); RaxToValue(); StoreSlot(slot);
+            return slot; // raw unsigned integer, not an STL double
+        }
+
+        private void SkipInactiveStripe(int count, int index, Label skip)
+        {
+            Emit(0x48, 0x83, 0xBC, 0x24); Int32(count); Emit((byte)index);
+            JumpCondition(0x86, skip); // cmp qword [rsp+count],index; jbe
+        }
+
+        // Validate the entire input on the owner thread before publishing any
+        // context. No GC, allocation or STL state changes while workers run.
+        // Each context holds [input pointer, output pointer, index, stride].
+        public void ParallelMap(Label thunk, ForeignSignature create, ForeignSignature submit,
+            ForeignSignature wait, ForeignSignature close, int input, int output, int count, int maxWorkers)
+        {
+            var validate = new Label(); var done = new Label();
+            LoadPointerRdx(input);
+            Emit(0x48, 0x8B, 0x0A); // mov rcx,[rdx] (length)
+            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, done); // empty array
+            // Effective count = min(requested count, array length).
+            Emit(0x48, 0x8B, 0x84, 0x24); Int32(count); // mov rax,[rsp+count]
+            Emit(0x48, 0x39, 0xC1); // cmp rcx,rax
+            Emit(0x48, 0x0F, 0x42, 0xC1); // cmovb rax,rcx
+            Emit(0x48, 0x89, 0x84, 0x24); Int32(count);
+            Emit(0x48, 0x8D, 0x42, 0x08); // lea rax,[rdx+8]
+            Mark(validate);
+            Emit(0x48, 0x83, 0x78, 0x08, 0x01); // cmp qword [rax+8],1
+            RuntimeCheck(0x84, "parallelMap: input must contain only initialized numbers");
+            Emit(0x48, 0x83, 0xC0, 0x10); // add rax,16
+            Emit(0x48, 0xFF, 0xC9); JumpCondition(0x85, validate); // dec rcx; jnz
+
+            var contexts = new int[maxWorkers];
+            var works = new int[maxWorkers];
+            for (int i = 0; i < maxWorkers; i++)
+            {
+                contexts[i] = NewSlot(); int outSlot = NewSlot();
+                int index = NewSlot(); int stride = NewSlot();
+                if (i != 0) works[i] = NewSlot();
+                var skip = new Label();
+                SkipInactiveStripe(count, i, skip);
+                LoadSlot(input); StoreSlot(contexts[i]);
+                LoadSlot(output); StoreSlot(outSlot);
+                Emit(0x48, 0xC7, 0x84, 0x24); Int32(index); Int32(i);
+                LoadSlot(count); StoreSlot(stride);
+                Mark(skip);
+            }
+            // Allocate all active work objects before scheduling callbacks.
+            for (int i = 1; i < maxWorkers; i++)
+            {
+                var skip = new Label(); SkipInactiveStripe(count, i, skip);
+                CreateParallelWork(thunk, create, contexts[i], works[i]);
+                Mark(skip);
+            }
+            for (int i = 1; i < maxWorkers; i++)
+            {
+                var skip = new Label(); SkipInactiveStripe(count, i, skip);
+                SubmitParallelWork(submit, works[i]);
+                Mark(skip);
+            }
+            // Owner executes stripe zero using the same callback ABI, with
+            // unused instance/work arguments null and context in RDX.
+            Emit(0x31, 0xC9); // xor ecx,ecx
+            Emit(0x48, 0x8D, 0x94, 0x24); Int32(contexts[0]);
+            Emit(0x45, 0x31, 0xC0); // xor r8d,r8d
+            CallRaw(thunk);
+            for (int i = 1; i < maxWorkers; i++)
+            {
+                var skip = new Label(); SkipInactiveStripe(count, i, skip);
+                JoinParallelWork(wait, close, works[i]);
+                Mark(skip);
+            }
+            Mark(done);
+        }
+
+        // VOID CALLBACK thunk(instance, context, work). Only volatile registers; the context
+        // stays in the owner's frame until join. The worker calls the same
+        // checked numeric specialization as parallelPair with no root frames.
+        public void EmitParallelMapWorker(Label thunk, Label target)
+        {
+            Mark(thunk); BeginFrame(false);
+            int context = NewSlot();
+            Emit(0x48, 0x89, 0x94, 0x24); Int32(context); // save RDX (callback context)
+            var loop = new Label(); var end = new Label();
+            Mark(loop);
+            LoadPointerRcx(context);
+            Emit(0x48, 0x8B, 0x01); // rax=input
+            Emit(0x48, 0x8B, 0x51, 0x10); // rdx=index
+            Emit(0x48, 0x3B, 0x10); JumpCondition(0x83, end); // cmp rdx,[rax]; jae
+            Emit(0x48, 0xC1, 0xE2, 0x04); // shl rdx,4
+            Emit(0x48, 0x8D, 0x4C, 0x10, 0x08); // lea rcx,[rax+rdx+8]
+            CallRaw(target); // XMM0 = f(input[index])
+            LoadPointerRcx(context);
+            Emit(0x48, 0x8B, 0x41, 0x08); // rax=output
+            Emit(0x48, 0x8B, 0x51, 0x10); // rdx=index
+            Emit(0x48, 0xC1, 0xE2, 0x04);
+            Emit(0x48, 0x8D, 0x44, 0x10, 0x08); // lea rax,[rax+rdx+8]
+            Emit(0xF2, 0x0F, 0x11, 0x00); // movsd [rax],xmm0
+            Emit(0x48, 0xC7, 0x40, 0x08); Int32(1); // numeric tag
+            Emit(0x48, 0x8B, 0x51, 0x18); // rdx=stride
+            Emit(0x48, 0x01, 0x51, 0x10); // add [rcx+16],rdx
+            Jump(loop);
+            Mark(end); EndFrame(false);
+        }
+
+        // The pointer is RIP-relative, so ASLR does not require a relocation.
+        public int PrepareEnumCallback(Label thunk)
+        {
+            Emit(0x48, 0x8D, 0x05); BranchReference(thunk); // lea rax,[rip+rel32]
+            RaxToValue();
+            int slot = NewSlot(); StoreSlot(slot); return slot;
+        }
+
+        // WNDENUMPROC: BOOL CALLBACK(HWND, LPARAM). Both arguments are
+        // restricted to nonnegative exact STL numbers. The private STL ABI
+        // takes an RCX pointer to consecutive binary64 words and returns XMM0.
+        public void EmitEnumCallback(Label thunk, Label target)
+        {
+            Mark(thunk);
+            BeginFrame(false); // no references in adapter slots; callee registers its own roots
+            int first = NewSlot(); int second = NewSlot();
+            Emit(0x48, 0x89, 0xC8); // mov rax,rcx
+            CheckForeignExactInteger(ForeignKind.Handle, "callback argument out of exact range");
+            RaxToNumber(); StoreSlot(first);
+            Emit(0x48, 0x89, 0xD0); // mov rax,rdx (success path above preserves RDX)
+            CheckForeignExactInteger(ForeignKind.Handle, "callback argument out of exact range");
+            RaxToNumber(); StoreSlot(second);
+            Call(target, first);
+            TruthToEax(); // map STL truth to Win32 BOOL, including NaN
+            EndFrame(false); // roots=false preserves EAX
+        }
+
+        // DLGPROC: INT_PTR CALLBACK(HWND, UINT, WPARAM, LPARAM). The modal
+        // dialog owns the message loop and does not retain the callback after
+        // DialogBoxIndirectParamW returns. Unknown messages go to DefDlgProc.
+        public void EmitDialogCallback(Label thunk, Label target)
+        {
+            Mark(thunk);
+            BeginFrame(false);
+            int hwnd = NewSlot(); int message = NewSlot(); int w = NewSlot(); int l = NewSlot();
+            var invoke = new Label(); var close = new Label(); var command = new Label();
+            var accepted = new Label(); var done = new Label();
+            Emit(0x81, 0xFA); Int32(0x110); JumpCondition(0x84, accepted); // WM_INITDIALOG
+            Emit(0x81, 0xFA); Int32(0x111); JumpCondition(0x84, accepted); // WM_COMMAND
+            Emit(0x83, 0xFA, 0x10); JumpCondition(0x84, accepted); // WM_CLOSE
+            Emit(0x31, 0xC0); Jump(done); // FALSE: default dialog processing
+            Mark(accepted);
+            Emit(0x48, 0x89, 0xC8); // mov rax,rcx
+            CheckForeignExactInteger(ForeignKind.Handle, "dialog callback argument out of exact range");
+            RaxToNumber(); StoreSlot(hwnd);
+            Emit(0x89, 0xD0); RaxToNumber(); StoreSlot(message); // zero-extend UINT
+            Emit(0x83, 0xFA, 0x10); JumpCondition(0x84, close);
+            Emit(0x81, 0xFA); Int32(0x111); JumpCondition(0x84, command);
+            Emit(0x4C, 0x89, 0xC0); // WM_INITDIALOG: mov rax,r8 (focus HWND)
+            CheckForeignExactInteger(ForeignKind.Handle, "dialog callback argument out of exact range");
+            RaxToNumber(); StoreSlot(w);
+            var readL = new Label(); Jump(readL);
+            Mark(command);
+            Emit(0x44, 0x89, 0xC0); RaxToNumber(); StoreSlot(w); // WM_COMMAND: low DWORD only
+            Mark(readL);
+            Emit(0x4C, 0x89, 0xC8); // mov rax,r9 (context or control HWND)
+            CheckForeignExactInteger(ForeignKind.Handle, "dialog callback argument out of exact range");
+            RaxToNumber(); StoreSlot(l); Jump(invoke);
+            Mark(close);
+            LoadNumber(0); StoreSlot(w); StoreSlot(l);
+            Mark(invoke);
+            Call(target, hwnd);
+            TruthToEax(); // TRUE/FALSE as pointer-sized result, EAX zero-extends RAX
+            Mark(done);
+            EndFrame(false);
+        }
+
+        // WNDCLASSW (Windows x64): 72 bytes, all fields initialized. The name
+        // and WndProc are PE-image addresses and survive any GC collection.
+        private readonly Dictionary<Label, int> windowThreads = new Dictionary<Label, int>();
+
+        private int WindowThreadSlot(Label thunk)
+        {
+            int offset;
+            if (!windowThreads.TryGetValue(thunk, out offset))
+            {
+                offset = ReserveData(new byte[8], 8);
+                windowThreads.Add(thunk, offset);
+            }
+            return offset;
+        }
+
+        public int PrepareWindowClass(string name, Label thunk, ForeignSignature module)
+        {
+            int first = NewSlot();
+            for (int i = 1; i < 9; i++) NewSlot();
+            for (int i = 0; i < 9; i++)
+            {
+                Emit(0x48, 0xC7, 0x84, 0x24); Int32(first + i * 8); Int32(0);
+            }
+            Emit(0x48, 0x8D, 0x05); BranchReference(thunk);
+            RaxToValue(); StoreSlot(first + 8); // lpfnWndProc
+            Emit(0x31, 0xC9); CallImport(module.IatOffset); // GetModuleHandleW(NULL)
+            CheckRaxNonzero("cannot get window module");
+            RaxToValue(); StoreSlot(first + 24); // hInstance
+            Emit(0x48, 0xC7, 0x84, 0x24); Int32(first + 48); Int32(6); // COLOR_WINDOW + 1
+            int className = ReserveData(Encoding.Unicode.GetBytes("STL_" + name + "\0"), 2);
+            Emit(0x48, 0x8D, 0x05); DataReference(className);
+            RaxToValue(); StoreSlot(first + 64);
+            CallImport(PeWriter.GetCurrentThreadIdIat);
+            Emit(0x89, 0x05); DataReference(WindowThreadSlot(thunk)); // owner thread ID
+            Emit(0x48, 0x8D, 0x84, 0x24); Int32(first); // address of WNDCLASSW
+            RaxToValue(); int pointer = NewSlot(); StoreSlot(pointer); return pointer;
+        }
+
+        // WNDPROC: selected numeric messages only. Return 1 from STL to
+        // consume a message (LRESULT=0), 0 for DefWindowProcW. The raw
+        // arguments are saved before any conversion or call. Other threads
+        // bypass STL entirely because its collector is not thread-safe.
+        public void EmitWindowCallback(Label thunk, Label target, ForeignSignature defaultProc)
+        {
+            Mark(thunk);
+            BeginFrame(false);
+            int rawH = NewSlot(), rawM = NewSlot(), rawW = NewSlot(), rawL = NewSlot();
+            Emit(0x48, 0x89, 0x8C, 0x24); Int32(rawH);
+            Emit(0x89, 0xD0); Emit(0x48, 0x89, 0x84, 0x24); Int32(rawM);
+            Emit(0x4C, 0x89, 0x84, 0x24); Int32(rawW);
+            Emit(0x4C, 0x89, 0x8C, 0x24); Int32(rawL);
+            int hwnd = NewSlot(), message = NewSlot(), w = NewSlot(), l = NewSlot();
+            var fallback = new Label(); var selected = new Label(); var noData = new Label();
+            var command = new Label(); var timer = new Label(); var invoke = new Label(); var done = new Label();
+            CallImport(PeWriter.GetCurrentThreadIdIat);
+            Emit(0x3B, 0x05); DataReference(WindowThreadSlot(thunk)); JumpCondition(0x85, fallback);
+            LoadPointerRdx(rawM);
+            // WM_PAINT has no payload. Do not expose WM_NCCREATE/CREATE or pointer-bearing messages.
+            foreach (int id in new[] { 2, 0x0F, 0x10, 0x100, 0x101, 0x111, 0x113, 0x200, 0x201, 0x202, 0x8001 })
+            {
+                Emit(0x81, 0xFA); Int32(id); JumpCondition(0x84, selected);
+            }
+            Jump(fallback);
+            Mark(selected);
+            LoadSlot(rawH); Emit(0x66, 0x48, 0x0F, 0x7E, 0xC0); // raw HWND bits
+            CheckForeignExactInteger(ForeignKind.Handle, "window callback argument out of exact range");
+            RaxToNumber(); StoreSlot(hwnd);
+            LoadPointerRdx(rawM); Emit(0x89, 0xD0); RaxToNumber(); StoreSlot(message);
+            Emit(0x83, 0xFA, 0x02); JumpCondition(0x84, noData);
+            Emit(0x83, 0xFA, 0x10); JumpCondition(0x84, noData);
+            Emit(0x83, 0xFA, 0x0F); JumpCondition(0x84, noData);
+            Emit(0x81, 0xFA); Int32(0x111); JumpCondition(0x84, command);
+            Emit(0x81, 0xFA); Int32(0x113); JumpCondition(0x84, timer);
+            // Keyboard/mouse/application messages: expose only the low DWORDs.
+            Emit(0x8B, 0x84, 0x24); Int32(rawW); RaxToNumber(); StoreSlot(w);
+            Emit(0x8B, 0x84, 0x24); Int32(rawL); RaxToNumber(); StoreSlot(l); Jump(invoke);
+            Mark(command);
+            Emit(0x8B, 0x84, 0x24); Int32(rawW); RaxToNumber(); StoreSlot(w);
+            Emit(0x48, 0x8B, 0x84, 0x24); Int32(rawL);
+            CheckForeignExactInteger(ForeignKind.Handle, "window command control handle out of exact range");
+            RaxToNumber(); StoreSlot(l); Jump(invoke);
+            Mark(timer);
+            Emit(0x48, 0x8B, 0x84, 0x24); Int32(rawW);
+            CheckForeignExactInteger(ForeignKind.Handle, "window timer ID out of exact range");
+            RaxToNumber(); StoreSlot(w); LoadNumber(0); StoreSlot(l); Jump(invoke);
+            Mark(noData); LoadNumber(0); StoreSlot(w); StoreSlot(l);
+            Mark(invoke);
+            Call(target, hwnd);
+            JumpIfFalse(fallback);
+            Emit(0x31, 0xC0); Jump(done); // handled, LRESULT=0
+            Mark(fallback);
+            LoadPointerRcx(rawH); LoadPointerRdx(rawM); LoadR8(rawW); LoadR9(rawL);
+            CallImport(defaultProc.IatOffset); // preserve complete LRESULT, not a double
+            Mark(done); EndFrame(false);
+        }
+
+        public void ForeignCall(ForeignSignature signature, int[] slots, bool discardResult = false)
+        {
+            // Win64 uses positional registers for the first four arguments.
+            // Stack arguments 5..12 use the reserved outgoing area [rsp+32..88].
+            // Copy them before loading any volatile argument registers.
+            for (int i = 4; i < slots.Length; i++)
+            {
+                Emit(0x48, 0x8B, 0x84, 0x24); Int32(slots[i]); // mov rax,[rsp+slot]
+                Emit(0x48, 0x89, 0x84, 0x24); Int32(i * 8); // mov [rsp+8*i],rax
+            }
+            for (int i = 0; i < Math.Min(4, slots.Length); i++)
+            {
+                if (signature.Parameters[i] == ForeignKind.F64 || signature.Parameters[i] == ForeignKind.F32)
+                {
+                    Emit(signature.Parameters[i] == ForeignKind.F32 ? (byte)0xF3 : (byte)0xF2,
+                        0x0F, 0x10, (byte)(0x84 + i * 8), 0x24); Int32(slots[i]);
+                }
+                else
+                {
+                    switch (i)
+                    {
+                        case 0: LoadPointerRcx(slots[i]); break;
+                        case 1: LoadPointerRdx(slots[i]); break;
+                        case 2: LoadR8(slots[i]); break;
+                        case 3: LoadR9(slots[i]); break;
+                    }
+                }
+            }
+            CallImport(signature.IatOffset);
+            if (discardResult)
+            {
+                // The external call already happened; the caller can still copy back buffers.
+                LoadNumber(0);
+                return;
+            }
+            switch (signature.Result)
+            {
+                case ForeignKind.I32: Emit(0x48, 0x63, 0xC0); RaxToNumber(); break; // movsxd rax,eax
+                case ForeignKind.U32:
+                    if (signature.Parameters.Length == 1 && signature.Parameters[0] == ForeignKind.WindowClass)
+                        Emit(0x0F, 0xB7, 0xC0); // RegisterClassW returns ATOM (16 bits)
+                    else Emit(0x89, 0xC0);
+                    RaxToNumber(); break;
+                case ForeignKind.Void: LoadNumber(0); break;
+                case ForeignKind.F64: break;
+                case ForeignKind.F32: Emit(0xF3, 0x0F, 0x5A, 0xC0); break; // cvtss2sd xmm0,xmm0
+                case ForeignKind.I64: case ForeignKind.U64: case ForeignKind.Handle:
+                    if (signature.IsGdiHandleResult)
+                    {
+                        Emit(0x89, 0xC0); // mov eax,eax: keep unsigned low 32 significant bits
+                        RaxToNumber(); break;
+                    }
+                    CheckForeignExactInteger(signature.Result, "extern 64-bit result out of exact range: " +
+                        signature.Library + "!" + signature.Export + " (" + signature.Alias + ")");
+                    RaxToNumber(); break;
+                default: throw new InvalidOperationException("Invalid extern return type.");
+            }
+        }
+
+        public void LoadString(string value)
+        {
+            if (value.IndexOf('\0') >= 0)
+                throw new CompilerException("Native MVP: embedded NUL in string is not supported.", 0);
+            int offset = checked(PeWriter.DataSize + strings.Count);
+            byte[] bytes = new UTF8Encoding(false, true).GetBytes(value);
+            if (bytes.Length > 67108864)
+                throw new CompilerException("Native: string literal exceeds 64 MiB.", 0);
+            strings.AddRange(bytes);
+            strings.Add(0);
+            Emit(0x48, 0x8D, 0x05); // lea rax, [rip+disp32]
+            DataReference(offset);
+            Emit(0x66, 0x48, 0x0F, 0x6E, 0xC0); // movq xmm0, rax
+        }
+
+        public void LoadSlot(int offset)
+        {
+            Emit(0xF2, 0x0F, 0x10, 0x84, 0x24); // movsd xmm0, [rsp+disp32]
+            Int32(offset);
+        }
+
+        public void StoreSlot(int offset)
+        {
+            Emit(0xF2, 0x0F, 0x11, 0x84, 0x24); // movsd [rsp+disp32], xmm0
+            Int32(offset);
+        }
+
+        private static byte ArithmeticOpcode(string operation)
+        {
+            switch (operation)
+            {
+                case "+": return 0x58;
+                case "-": return 0x5C;
+                case "*": return 0x59;
+                case "/": return 0x5E;
+                default: throw new CompilerException("Native: unsupported arithmetic operator '" + operation + "'.", 0);
+            }
+        }
+
+        // Left operand is already in XMM0. Read a numeric right operand directly
+        // from immutable data or its local slot; no temporary root is needed.
+        public void BinaryConstant(string operation, double value)
+        {
+            long bits = BitConverter.DoubleToInt64Bits(value);
+            int offset;
+            if (!numberConstants.TryGetValue(bits, out offset))
+            {
+                offset = ReserveData(BitConverter.GetBytes(bits), 8);
+                numberConstants.Add(bits, offset);
+            }
+            Emit(0xF2, 0x0F, ArithmeticOpcode(operation), 0x05); // addsd/subsd/mulsd/divsd xmm0,[rip+disp32]
+            DataReference(offset);
+        }
+
+        public void BinaryRightSlot(string operation, int rightSlot)
+        {
+            Emit(0xF2, 0x0F, ArithmeticOpcode(operation), 0x84, 0x24); // xmm0,[rsp+disp32]
+            Int32(rightSlot);
+        }
+
+        // Right operand is in XMM0; the left operand is in a stack slot.
+        public void Binary(string operation, int leftSlot)
+        {
+            Emit(0x66, 0x0F, 0x28, 0xC8); // movapd xmm1, xmm0
+            LoadSlot(leftSlot);
+            switch (operation)
+            {
+                case "+": Emit(0xF2, 0x0F, 0x58, 0xC1); break;
+                case "-": Emit(0xF2, 0x0F, 0x5C, 0xC1); break;
+                case "*": Emit(0xF2, 0x0F, 0x59, 0xC1); break;
+                case "/": Emit(0xF2, 0x0F, 0x5E, 0xC1); break;
+                default: throw new CompilerException("Native MVP: unsupported binary operator '" + operation + "'.", 0);
+            }
+        }
+
+        public void Negate()
+        {
+            // Flip the sign bit rather than subtracting from zero (preserves -0).
+            Emit(0x48, 0xB8);
+            Int64(long.MinValue);
+            Emit(0x66, 0x48, 0x0F, 0x6E, 0xC8); // movq xmm1, rax
+            Emit(0x66, 0x0F, 0x57, 0xC1); // xorpd xmm0, xmm1
+        }
+
+        // Array layout: uint64 length, then 16-byte cells (binary64 value,
+        // uint64 type tag (0=unset, 1=number, 2=string, 3=array)). A reference is carried bitwise in XMM0.
+        // The CLR's null entries are represented by a zero type tag.
+        private void RuntimeCheck(byte condition, string message)
+        {
+            var ok = new Label();
+            Emit(0x0F, condition); // jcc rel32
+            BranchReference(ok);
+            LoadString("STL runtime error: " + message);
+            Write(true, true);
+            Emit(0xB9); Int32(2); // mov ecx, 2
+            Emit(0xFF, 0x15); DataReference(PeWriter.ExitIat);
+            Emit(0x0F, 0x0B); // exit is noreturn
+            Mark(ok);
+        }
+
+        public void CheckArraySize()
+        {
+            Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax, xmm0
+            Emit(0x3D); Int32(10000000);
+            RuntimeCheck(0x86, "array size out of range (0..10000000)");
+        }
+
+        public void NewArray()
+        {
+            int sizeSlot = NewSlot();
+            StoreSlot(sizeSlot);
+            CheckArraySize();
+            Emit(0x48, 0xC1, 0xE0, 0x04); // shl rax, 4
+            Emit(0x48, 0x8D, 0x48, 0x08); // lea rcx, [rax+8]
+            CallRaw(heapAllocate);
+            Emit(0x48, 0x85, 0xC0); // test rax, rax
+            RuntimeCheck(0x85, "array allocation failed"); // jnz
+            Emit(0xC7, 0x40, 0xFC); Int32(2); // header flags: array
+            Emit(0x48, 0x89, 0xC2); // mov rdx, rax
+            LoadSlot(sizeSlot);
+            Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax, xmm0
+            Emit(0x48, 0x89, 0x02); // mov [rdx], rax
+            Emit(0x66, 0x48, 0x0F, 0x6E, 0xC2); // movq xmm0, rdx
+        }
+
+        public void ArrayLength()
+        {
+            Emit(0x66, 0x48, 0x0F, 0x7E, 0xC2); // movq rdx, xmm0
+            Emit(0x8B, 0x02); // mov eax, [rdx]
+            EaxToNumber();
+        }
+
+        private void ArrayAddress(int arraySlot)
+        {
+            // Index in XMM0; unsigned compare rejects negative/out-of-range
+            // and the conversion sentinel for NaN or excessive magnitude.
+            Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax, xmm0
+            Emit(0x48, 0x8B, 0x94, 0x24); Int32(arraySlot); // mov rdx, [rsp+slot]
+            Emit(0x3B, 0x02); // cmp eax, [rdx]
+            RuntimeCheck(0x82, "array index out of range"); // jb
+            Emit(0x48, 0xC1, 0xE0, 0x04); // shl rax, 4
+            Emit(0x48, 0x8D, 0x44, 0x02, 0x08); // lea rax, [rdx+rax+8]
+        }
+
+        public void ArrayGet(int arraySlot, int expectedTag = 1)
+        {
+            ArrayAddress(arraySlot);
+            Emit(0x48, 0x83, 0x78, 0x08, 0x00); // cmp qword [rax+8], 0
+            RuntimeCheck(0x85, "array element is not initialized"); // jne
+            Emit(0x48, 0x83, 0x78, 0x08, (byte)expectedTag);
+            RuntimeCheck(0x84, "array element type mismatch");
+            Emit(0xF2, 0x0F, 0x10, 0x00); // movsd xmm0, [rax]
+        }
+
+        public void ArraySet(int arraySlot, int indexSlot, int valueSlot, int tag = 1)
+        {
+            LoadSlot(indexSlot);
+            ArrayAddress(arraySlot);
+            LoadSlot(valueSlot); // keep address in RAX, result in XMM0
+            Emit(0xF2, 0x0F, 0x11, 0x00); // movsd [rax], xmm0
+            Emit(0x48, 0xC7, 0x40, 0x08); Int32(tag); // mov qword [rax+8], type tag
+        }
+
+        private void JumpCondition(byte condition, Label target)
+        {
+            Emit(0x0F, condition);
+            BranchReference(target);
+        }
+
+        private void LoadPointerRcx(int slot)
+        {
+            Emit(0x48, 0x8B, 0x8C, 0x24); Int32(slot); // mov rcx, [rsp+slot]
+        }
+
+        private void LoadPointerRdx(int slot)
+        {
+            Emit(0x48, 0x8B, 0x94, 0x24); Int32(slot); // mov rdx, [rsp+slot]
+        }
+
+        private void RaxToValue()
+        {
+            Emit(0x66, 0x48, 0x0F, 0x6E, 0xC0); // movq xmm0, rax
+        }
+
+        private void CallImport(int address)
+        {
+            Emit(0xFF, 0x15); DataReference(address);
+        }
+
+        // RCX = byte count. The tracked allocator returns a zeroed buffer.
+        private void AllocateString()
+        {
+            CallRaw(heapAllocate);
+            Emit(0x48, 0x85, 0xC0); // test rax, rax
+            RuntimeCheck(0x85, "string allocation failed");
+        }
+
+        private void CallRaw(Label target)
+        {
+            Emit(0xE8); BranchReference(target);
+        }
+
+        private void RaxToNumber()
+        {
+            Emit(0xF2, 0x48, 0x0F, 0x2A, 0xC0); // cvtsi2sd xmm0, rax
+        }
+
+        public void GcLiveBytes()
+        {
+            Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcLive);
+            RaxToNumber();
+        }
+
+        public void GcCollect()
+        {
+            CallRaw(heapCollect);
+            RaxToNumber();
+        }
+
+        // Header: next (8), total size (uint32), flags (uint32).
+        // Flags: bit 0 = mark, bit 1 = array. Strings have no outgoing
+        // references. Array cells tagged string/array are traced; literal
+        // strings do not appear in the allocation list. Mark to a fixed
+        // point before sweeping, so unreachable cycles are reclaimed.
+        public void EmitHeapRuntime()
+        {
+            EmitAllocator();
+            EmitCollector();
+            EmitUtf8Converter();
+        }
+
+        private void EmitAllocator()
+        {
+            Mark(heapAllocate);
+            BeginFrame(false); // helper locals are not STL roots
+            int size = NewSlot(); int charge = NewSlot();
+            var useSize = new Label(); var allocate = new Label(); var done = new Label();
+            Emit(0x48, 0x89, 0x8C, 0x24); Int32(size); // requested bytes
+            Emit(0x48, 0x89, 0xC8); // mov rax, rcx
+            Emit(0x48, 0x3D); Int32(131072); JumpCondition(0x83, useSize);
+            Emit(0xB8); Int32(131072); // at least one collection per 64 small allocations
+            Mark(useSize);
+            Emit(0x48, 0x89, 0x84, 0x24); Int32(charge);
+            Emit(0x48, 0x03, 0x05); DataReference(PeWriter.GcBudget);
+            Emit(0x48, 0x3D); Int32(8388608); JumpCondition(0x82, allocate);
+            CallRaw(heapCollect);
+            Mark(allocate);
+            LoadPointerRcx(size);
+            Emit(0x48, 0x83, 0xC1, 0x10); // add rcx,16
+            Emit(0xBA); Int32(1);
+            CallImport(PeWriter.CallocIat);
+            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, done);
+            Emit(0x48, 0x8B, 0x0D); DataReference(PeWriter.GcObjects);
+            Emit(0x48, 0x89, 0x08); // [rax] = previous allocation
+            LoadPointerRcx(size);
+            Emit(0x48, 0x83, 0xC1, 0x10);
+            Emit(0x48, 0x89, 0x48, 0x08); // [rax+8] = size + header
+            Emit(0x48, 0x01, 0x0D); DataReference(PeWriter.GcLive);
+            Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcObjects);
+            LoadPointerRcx(charge);
+            Emit(0x48, 0x01, 0x0D); DataReference(PeWriter.GcBudget);
+            Emit(0x48, 0x83, 0xC0, 0x10); // return payload, not allocation header
+            Mark(done);
+            EndFrame(false);
+        }
+
+        private void EmitCollector()
+        {
+            Mark(heapCollect);
+            BeginFrame(false);
+            int link = NewSlot(); int changed = NewSlot();
+            var pass = new Label(); var candidate = new Label(); var frame = new Label(); var scan = new Label();
+            var nextFrame = new Label(); var mark = new Label(); var advance = new Label(); var passEnd = new Label();
+            var heapScan = new Label(); var owner = new Label(); var cell = new Label(); var nextCell = new Label(); var nextOwner = new Label();
+            var sweep = new Label(); var keep = new Label(); var done = new Label();
+            // RCX = candidate header, RDX = candidate payload. No calls in mark phase.
+            Mark(pass);
+            Emit(0x48, 0xC7, 0x84, 0x24); Int32(changed); Int32(0);
+            Emit(0x48, 0x8B, 0x0D); DataReference(PeWriter.GcObjects);
+            Mark(candidate);
+            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, passEnd);
+            Emit(0xF6, 0x41, 0x0C, 0x01); JumpCondition(0x85, advance); // already marked
+            Emit(0x48, 0x8D, 0x51, 0x10);
+            Emit(0x4C, 0x8B, 0x05); DataReference(PeWriter.GcFrames);
+            Mark(frame);
+            Emit(0x4D, 0x85, 0xC0); JumpCondition(0x84, heapScan);
+            Emit(0x4D, 0x8D, 0x48, 0x10);
+            Emit(0x4D, 0x8B, 0x50, 0x08);
+            Mark(scan);
+            Emit(0x4D, 0x39, 0xD1); JumpCondition(0x83, nextFrame);
+            Emit(0x49, 0x39, 0x11); JumpCondition(0x84, mark);
+            Emit(0x49, 0x83, 0xC1, 0x08); Jump(scan);
+            Mark(nextFrame);
+            Emit(0x4D, 0x8B, 0x00); Jump(frame);
+            Mark(heapScan);
+            Emit(0x4C, 0x8B, 0x05); DataReference(PeWriter.GcObjects);
+            Mark(owner);
+            Emit(0x4D, 0x85, 0xC0); JumpCondition(0x84, advance);
+            Emit(0x41, 0x83, 0x78, 0x0C, 0x03); JumpCondition(0x85, nextOwner); // marked array only
+            Emit(0x4D, 0x8B, 0x50, 0x10); // r10 = length
+            Emit(0x4D, 0x8D, 0x48, 0x18); // r9 = first cell
+            Mark(cell);
+            Emit(0x4D, 0x85, 0xD2); JumpCondition(0x84, nextOwner);
+            Emit(0x49, 0x83, 0x79, 0x08, 0x02); JumpCondition(0x82, nextCell); // unset/number
+            Emit(0x49, 0x39, 0x11); JumpCondition(0x84, mark);
+            Mark(nextCell);
+            Emit(0x49, 0x83, 0xC1, 0x10);
+            Emit(0x49, 0xFF, 0xCA); Jump(cell);
+            Mark(nextOwner);
+            Emit(0x4D, 0x8B, 0x00); Jump(owner);
+            Mark(mark);
+            Emit(0x83, 0x49, 0x0C, 0x01); // or flags, 1
+            Emit(0x48, 0xC7, 0x84, 0x24); Int32(changed); Int32(1);
+            Mark(advance);
+            Emit(0x48, 0x8B, 0x09); Jump(candidate);
+            Mark(passEnd);
+            Emit(0x48, 0x83, 0xBC, 0x24); Int32(changed); Emit(0x00);
+            JumpCondition(0x85, pass);
+            // Sweep only after reachability has converged.
+            Emit(0x48, 0x8D, 0x05); DataReference(PeWriter.GcObjects);
+            Emit(0x48, 0x89, 0x84, 0x24); Int32(link);
+            Mark(sweep);
+            Emit(0x48, 0x8B, 0x84, 0x24); Int32(link);
+            Emit(0x48, 0x8B, 0x08);
+            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, done);
+            Emit(0xF6, 0x41, 0x0C, 0x01); JumpCondition(0x85, keep);
+            Emit(0x48, 0x8B, 0x11);
+            Emit(0x48, 0x89, 0x10);
+            Emit(0x8B, 0x51, 0x08); // size only, not flags
+            Emit(0x48, 0x29, 0x15); DataReference(PeWriter.GcLive);
+            CallImport(PeWriter.FreeIat); Jump(sweep);
+            Mark(keep);
+            Emit(0x83, 0x61, 0x0C, 0xFE); // clear mark, preserve array flag
+            Emit(0x48, 0x89, 0x8C, 0x24); Int32(link); Jump(sweep);
+            Mark(done);
+            Emit(0x31, 0xC0);
+            Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcBudget);
+            Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcLive);
+            EndFrame(false);
+        }
+
+        // Private helper: RCX=UTF-8 source, RDX=UTF-16 destination or 0,
+        // R8D=destination capacity. Use a non-root frame for the fifth and
+        // sixth Win64 arguments: [rsp+32] and [rsp+40] are outgoing slots.
+        // No allocation or GC occurs in this helper.
+        private void EmitUtf8Converter()
+        {
+            Mark(utf8Convert);
+            BeginFrame(false);
+            Emit(0x48, 0x89, 0x54, 0x24, 0x20); // dest
+            Emit(0x44, 0x89, 0x44, 0x24, 0x28); // capacity
+            Emit(0x49, 0x89, 0xC8); // mov r8,rcx
+            Emit(0x41, 0xB9); Int32(-1); // NUL-terminated source
+            Emit(0xB9); Int32(65001); // CP_UTF8
+            Emit(0xBA); Int32(8); // MB_ERR_INVALID_CHARS
+            CallImport(PeWriter.MultiByteToWideCharIat);
+            EndFrame(false);
+        }
+
+        private void CheckEaxNonzero(string message)
+        {
+            Emit(0x85, 0xC0); RuntimeCheck(0x85, message);
+        }
+
+        private void CheckRaxNonzero(string message)
+        {
+            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, message);
+        }
+
+        private void CheckEaxZero(string message)
+        {
+            Emit(0x85, 0xC0); RuntimeCheck(0x84, message);
+        }
+
+        private int SaveRax()
+        {
+            RaxToValue(); int slot = NewSlot(); StoreSlot(slot); return slot;
+        }
+
+        private void LoadR8(int slot)
+        {
+            Emit(0x4C, 0x8B, 0x84, 0x24); Int32(slot);
+        }
+
+        private void LoadR9(int slot)
+        {
+            Emit(0x4C, 0x8B, 0x8C, 0x24); Int32(slot);
+        }
+
+        private void CheckRaxEqualsSlot(int slot, string message)
+        {
+            Emit(0x48, 0x3B, 0x84, 0x24); Int32(slot);
+            RuntimeCheck(0x84, message);
+        }
+
+        private int WidePath(int source)
+        {
+            // Query UTF-16 size including terminator; preserve the source
+            // in its root slot across allocation of the destination.
+            LoadPointerRcx(source);
+            Emit(0x31, 0xD2, 0x45, 0x31, 0xC0);
+            CallRaw(utf8Convert);
+            CheckEaxNonzero("invalid UTF-8 file path");
+            Emit(0x3D); Int32(32768); RuntimeCheck(0x86, "file path too long");
+            Emit(0x89, 0xC0); // zero-extend the Win32 int result
+            int count = SaveRax();
+            Emit(0x8D, 0x0C, 0x00); // lea ecx,[rax+rax]
+            AllocateString(); int wide = SaveRax();
+            LoadPointerRcx(source); LoadPointerRdx(wide); LoadR8(count);
+            CallRaw(utf8Convert); CheckEaxNonzero("file path conversion failed");
+            return wide;
+        }
+
+        private void LoadWideMode(string mode)
+        {
+            if ((strings.Count & 1) != 0) strings.Add(0);
+            int offset = checked(PeWriter.DataSize + strings.Count);
+            strings.AddRange(Encoding.Unicode.GetBytes(mode + "\0"));
+            Emit(0x48, 0x8D, 0x15); DataReference(offset); // lea rdx, mode
+        }
+
+        private int OpenFile(int widePath, string mode)
+        {
+            LoadPointerRcx(widePath); LoadWideMode(mode);
+            CallImport(PeWriter.WfopenIat); CheckRaxNonzero("cannot open file");
+            return SaveRax();
+        }
+
+        private void CloseFile(int file)
+        {
+            LoadPointerRcx(file); CallImport(PeWriter.FcloseIat);
+            CheckEaxZero("file close failed");
+        }
+
+        public void FileRead(int path)
+        {
+            int file = OpenFile(WidePath(path), "rb");
+            LoadPointerRcx(file); Emit(0x31, 0xD2, 0x41, 0xB8); Int32(2);
+            CallImport(PeWriter.FseekIat); CheckEaxZero("file seek failed");
+            LoadPointerRcx(file); CallImport(PeWriter.FtellIat);
+            Emit(0x85, 0xC0); RuntimeCheck(0x89, "file size unavailable");
+            Emit(0x3D); Int32(67108864); RuntimeCheck(0x86, "file exceeds 64 MiB");
+            // ftell returns a 32-bit signed long in Windows; zero-extend.
+            Emit(0x89, 0xC0); int size = SaveRax();
+            LoadPointerRcx(file); Emit(0x31, 0xD2, 0x45, 0x31, 0xC0);
+            CallImport(PeWriter.FseekIat); CheckEaxZero("file seek failed");
+            LoadPointerRcx(size); Emit(0x48, 0xFF, 0xC1);
+            AllocateString(); int buffer = SaveRax();
+            LoadPointerRcx(buffer); Emit(0xBA); Int32(1);
+            LoadR8(size); LoadR9(file); CallImport(PeWriter.FreadIat);
+            CheckRaxEqualsSlot(size, "file read failed or file size changed");
+            CloseFile(file);
+            // Reject embedded NUL: native strings are NUL-terminated.
+            LoadPointerRcx(buffer); CallImport(PeWriter.StrlenIat);
+            CheckRaxEqualsSlot(size, "NUL in text file");
+            // Strip an optional UTF-8 BOM without returning an interior
+            // pointer (the GC recognizes only allocation base addresses).
+            var noBom = new Label();
+            LoadPointerRcx(size); Emit(0x48, 0x83, 0xF9, 0x03); JumpCondition(0x82, noBom);
+            LoadPointerRcx(buffer);
+            Emit(0x66, 0x81, 0x39, 0xEF, 0xBB); JumpCondition(0x85, noBom);
+            Emit(0x80, 0x79, 0x02, 0xBF); JumpCondition(0x85, noBom);
+            Emit(0x48, 0x8D, 0x51, 0x03); LoadR8(size);
+            Emit(0x49, 0x83, 0xE8, 0x02); // len - 3 + terminator
+            CallImport(PeWriter.MemmoveIat);
+            Mark(noBom);
+            LoadPointerRcx(buffer); Emit(0x31, 0xD2, 0x45, 0x31, 0xC0);
+            CallRaw(utf8Convert); CheckEaxNonzero("text file is not valid UTF-8");
+            LoadSlot(buffer);
+        }
+
+        public void FileWrite(int path, int text, bool append)
+        {
+            int file = OpenFile(WidePath(path), append ? "ab" : "wb");
+            if (text >= 0)
+            {
+                LoadPointerRcx(text); CallImport(PeWriter.StrlenIat);
+                int count = SaveRax();
+                LoadPointerRcx(text); Emit(0xBA); Int32(1);
+                LoadR8(count); LoadR9(file); CallImport(PeWriter.FwriteIat);
+                CheckRaxEqualsSlot(count, "file write failed");
+            }
+            CloseFile(file); LoadNumber(0);
+        }
+
+        public void FileExists(int path)
+        {
+            LoadPointerRcx(WidePath(path)); CallImport(PeWriter.GetFileAttributesWIat);
+            // INVALID_FILE_ATTRIBUTES and directories are not files.
+            var missing = new Label(); var done = new Label();
+            Emit(0x83, 0xF8, 0xFF); JumpCondition(0x84, missing);
+            Emit(0xA9); Int32(16); JumpCondition(0x85, missing);
+            Emit(0xB8); Int32(1); Jump(done);
+            Mark(missing); Emit(0x31, 0xC0); Mark(done); EaxToNumber();
+        }
+
+        public void FileTransfer(int source, int destination, bool copy)
+        {
+            int from = WidePath(source); int to = WidePath(destination);
+            LoadPointerRcx(from); LoadPointerRdx(to);
+            if (copy)
+            {
+                Emit(0x41, 0xB8); Int32(1); // bFailIfExists
+                CallImport(PeWriter.CopyFileWIat);
+            }
+            else CallImport(PeWriter.MoveFileWIat);
+            CheckEaxNonzero(copy ? "file copy failed" : "file move failed");
+            LoadNumber(0);
+        }
+
+        public void FileDelete(int path)
+        {
+            LoadPointerRcx(WidePath(path)); CallImport(PeWriter.DeleteFileWIat);
+            var done = new Label(); Emit(0x85, 0xC0); JumpCondition(0x85, done);
+            CallImport(PeWriter.GetLastErrorIat);
+            Emit(0x83, 0xF8, 0x02); RuntimeCheck(0x84, "file delete failed");
+            Mark(done); LoadNumber(0);
+        }
+
+        // Exact Windows x64 signatures for the small supported WinAPI surface.
+        // Unsigned DWORD results are zero-extended before conversion to double.
+        public void Kernel32(string name)
+        {
+            switch (name)
+            {
+                case "GetTickCount64":
+                    CallImport(PeWriter.GetTickCount64Iat);
+                    // Practical uptime is far below INT64_MAX milliseconds.
+                    RaxToNumber();
+                    break;
+                case "GetCurrentProcessId":
+                case "GetCurrentThreadId":
+                    CallImport(name == "GetCurrentProcessId" ? PeWriter.GetCurrentProcessIdIat : PeWriter.GetCurrentThreadIdIat);
+                    Emit(0x89, 0xC0); // mov eax,eax: zero-extend DWORD to RAX
+                    RaxToNumber();
+                    break;
+                case "Sleep":
+                    Emit(0xF2, 0x0F, 0x2C, 0xC8); // cvttsd2si ecx,xmm0
+                    Emit(0x81, 0xF9); Int32(60000);
+                    RuntimeCheck(0x86, "Sleep duration out of range (0..60000 ms)");
+                    CallImport(PeWriter.SleepIat);
+                    LoadNumber(0);
+                    break;
+                default: throw new CompilerException("Native: unsupported kernel32 function '" + name + "'.", 0);
+            }
+        }
+
+        public void Bitwise(string operation, int leftSlot)
+        {
+            // C# DoubleValue.ToInt truncates to int32; x86 CVTTSD2SI
+            // yields INT_MIN for NaN and out-of-range input on this target.
+            Emit(0xF2, 0x0F, 0x2C, 0xC8); // cvttsd2si ecx,xmm0
+            LoadSlot(leftSlot);
+            Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax,xmm0
+            switch (operation)
+            {
+                case "&": Emit(0x21, 0xC8); break;
+                case "|": Emit(0x09, 0xC8); break;
+                case "^": Emit(0x31, 0xC8); break;
+                case "<<": Emit(0xD3, 0xE0); break;
+                case ">>": Emit(0xD3, 0xF8); break;
+                default: throw new ArgumentException("Unknown bitwise operation.");
+            }
+            EaxToNumber();
+        }
+
+        public void BitwiseNot()
+        {
+            Emit(0xF2, 0x0F, 0x2C, 0xC0, 0xF7, 0xD0);
+            EaxToNumber();
+        }
+
+        public void MathUnary(string name)
+        {
+            // Win64 scalar-double argument and result are both XMM0.
+            switch (name)
+            {
+                case "sin": CallImport(PeWriter.SinIat); break;
+                case "cos": CallImport(PeWriter.CosIat); break;
+                case "tan": CallImport(PeWriter.TanIat); break;
+                default: throw new ArgumentException("Unknown math function.");
+            }
+        }
+
+        public void StringToNumber()
+        {
+            int text = NewSlot(); StoreSlot(text);
+            int endPointer = NewSlot();
+            // Restrict strtod to ASCII decimal syntax (no hex, NaN or inf).
+            // Its own parser validates signs, exponent and decimal point.
+            var scan = new Label(); var next = new Label(); var parse = new Label();
+            LoadPointerRcx(text);
+            Mark(scan);
+            Emit(0x0F, 0xB6, 0x01); // movzx eax, byte [rcx]
+            Emit(0x85, 0xC0); JumpCondition(0x84, parse);
+            Emit(0x83, 0xF8, 0x30); var notDigit = new Label(); JumpCondition(0x82, notDigit);
+            Emit(0x83, 0xF8, 0x39); JumpCondition(0x86, next);
+            Mark(notDigit);
+            foreach (byte allowed in new byte[] { 43, 45, 46, 69, 101, 32, 9, 10, 11, 12, 13 })
+            {
+                Emit(0x83, 0xF8, allowed); JumpCondition(0x84, next);
+            }
+            // No allowed character matched; force the error path (ZF=1).
+            Emit(0x31, 0xC0); RuntimeCheck(0x85, "invalid numeric string");
+            Mark(next);
+            Emit(0x48, 0xFF, 0xC1); Jump(scan);
+            Mark(parse);
+            LoadPointerRcx(text);
+            Emit(0x48, 0x8D, 0x94, 0x24); Int32(endPointer); // lea rdx,[rsp+end]
+            CallImport(PeWriter.StrtodIat);
+            LoadPointerRcx(endPointer);
+            Emit(0x48, 0x3B, 0x8C, 0x24); Int32(text);
+            RuntimeCheck(0x85, "invalid numeric string");
+            // Only trailing ASCII whitespace is permitted. Keep XMM0 intact.
+            var tail = new Label(); var skip = new Label(); var done = new Label();
+            Mark(tail);
+            Emit(0x0F, 0xB6, 0x01); Emit(0x85, 0xC0); JumpCondition(0x84, done);
+            foreach (byte space in new byte[] { 32, 9, 10, 11, 12, 13 })
+            {
+                Emit(0x83, 0xF8, space); JumpCondition(0x84, skip);
+            }
+            Emit(0x31, 0xC0); RuntimeCheck(0x85, "invalid numeric string");
+            Mark(skip); Emit(0x48, 0xFF, 0xC1); Jump(tail);
+            Mark(done);
+            // .NET Framework rejects decimal overflow. Underflow to zero is OK.
+            Emit(0x66, 0x48, 0x0F, 0x7E, 0xC0); // movq rax,xmm0
+            Emit(0x48, 0xC1, 0xE8, 0x34); // shr rax,52
+            Emit(0x25); Int32(0x7FF);
+            Emit(0x3D); Int32(0x7FF); RuntimeCheck(0x85, "numeric string overflow");
+        }
+
+        public void ReadLine()
+        {
+            // getchar is a CRT text-mode byte reader. Flush pending prompts.
+            Emit(0x31, 0xC9); CallImport(PeWriter.FflushIat);
+            Emit(0xB9); Int32(65536); AllocateString();
+            RaxToValue(); int buffer = NewSlot(); StoreSlot(buffer);
+            int count = NewSlot();
+            Emit(0x48, 0xC7, 0x84, 0x24); Int32(count); Int32(0);
+            var loop = new Label(); var eof = new Label(); var done = new Label();
+            Mark(loop);
+            CallImport(PeWriter.GetcharIat);
+            Emit(0x83, 0xF8, 0xFF); JumpCondition(0x84, eof);
+            Emit(0x83, 0xF8, 0x0A); JumpCondition(0x84, done);
+            Emit(0x85, 0xC0); RuntimeCheck(0x85, "NUL in console input");
+            Emit(0x48, 0x8B, 0x94, 0x24); Int32(count);
+            Emit(0x48, 0x81, 0xFA); Int32(65535); RuntimeCheck(0x82, "input line exceeds 65535 bytes");
+            LoadPointerRcx(buffer);
+            Emit(0x88, 0x04, 0x11); // mov [rcx+rdx],al
+            Emit(0x48, 0xFF, 0x84, 0x24); Int32(count); Jump(loop);
+            Mark(eof);
+            Emit(0x48, 0x83, 0xBC, 0x24); Int32(count); Emit(0);
+            RuntimeCheck(0x85, "end of console input");
+            Mark(done);
+            // Buffer was zeroed, so a terminator is always available.
+            LoadSlot(buffer);
+        }
+
+        public void NumberToString()
+        {
+            int number = NewSlot();
+            StoreSlot(number);
+            Emit(0xB9); Int32(64); // mov ecx, 64
+            AllocateString();
+            RaxToValue();
+            int buffer = NewSlot();
+            StoreSlot(buffer);
+            LoadPointerRcx(buffer);
+            Emit(0x48, 0x8D, 0x15); DataReference(PeWriter.Format); // lea rdx, format
+            LoadSlot(number);
+            Emit(0x66, 0x0F, 0x28, 0xD0); // movapd xmm2, xmm0
+            Emit(0x66, 0x49, 0x0F, 0x7E, 0xC0); // movq r8, xmm0 (Win64 varargs)
+            CallImport(PeWriter.SprintfIat);
+            LoadSlot(buffer);
+        }
+
+        public void StringConcat(int left, int right)
+        {
+            int leftLength = NewSlot();
+            int rightLength = NewSlot();
+            int destination = NewSlot();
+            LoadPointerRcx(left);
+            CallImport(PeWriter.StrlenIat);
+            RaxToValue(); StoreSlot(leftLength);
+            LoadPointerRcx(right);
+            CallImport(PeWriter.StrlenIat);
+            RaxToValue(); StoreSlot(rightLength);
+            Emit(0x48, 0x03, 0x84, 0x24); Int32(leftLength); // add rax, [rsp+leftLength]
+            RuntimeCheck(0x83, "string size overflow"); // jnc
+            Emit(0x48, 0x3D); Int32(67108864); // cmp rax, 64 MiB
+            RuntimeCheck(0x86, "string exceeds 64 MiB");
+            Emit(0x48, 0x8D, 0x48, 0x01); // lea rcx, [rax+1]
+            AllocateString();
+            RaxToValue(); StoreSlot(destination);
+            LoadPointerRcx(destination); LoadPointerRdx(left);
+            Emit(0x4C, 0x8B, 0x84, 0x24); Int32(leftLength); // mov r8, [rsp+leftLength]
+            CallImport(PeWriter.MemcpyIat);
+            LoadPointerRcx(destination);
+            Emit(0x48, 0x03, 0x8C, 0x24); Int32(leftLength); // add rcx, [rsp+leftLength]
+            LoadPointerRdx(right);
+            Emit(0x4C, 0x8B, 0x84, 0x24); Int32(rightLength);
+            CallImport(PeWriter.MemcpyIat);
+            LoadSlot(destination);
+        }
+
+        public void StringCompare(ConditionalExpression.Operator operation, int left, int right)
+        {
+            LoadPointerRcx(left); LoadPointerRdx(right);
+            CallImport(PeWriter.StrcmpIat);
+            Emit(0x85, 0xC0); // test eax, eax
+            switch (operation)
+            {
+                case ConditionalExpression.Operator.Equals: Emit(0x0F, 0x94, 0xC0); break;
+                case ConditionalExpression.Operator.NotEquals: Emit(0x0F, 0x95, 0xC0); break;
+                case ConditionalExpression.Operator.LT: Emit(0x0F, 0x9C, 0xC0); break;
+                case ConditionalExpression.Operator.LTEQ: Emit(0x0F, 0x9E, 0xC0); break;
+                case ConditionalExpression.Operator.GT: Emit(0x0F, 0x9F, 0xC0); break;
+                case ConditionalExpression.Operator.GTEQ: Emit(0x0F, 0x9D, 0xC0); break;
+                default: throw new CompilerException("Native: unsupported string comparison.", 0);
+            }
+            Emit(0x0F, 0xB6, 0xC0);
+            EaxToNumber();
+        }
+
+        // Count UTF-16 code units, as StringValue.Length does. All strings
+        // originate from validated UTF-8 literals, formatting or concatenation.
+        public void StringLength()
+        {
+            var loop = new Label(); var next = new Label(); var done = new Label();
+            Emit(0x66, 0x48, 0x0F, 0x7E, 0xC2); // movq rdx, xmm0
+            Emit(0x31, 0xC0); // xor eax, eax
+            Mark(loop);
+            Emit(0x0F, 0xB6, 0x0A); // movzx ecx, byte [rdx]
+            Emit(0x85, 0xC9); JumpCondition(0x84, done);
+            Emit(0x48, 0xFF, 0xC2); // inc rdx
+            Emit(0x80, 0xF9, 0x80); JumpCondition(0x82, next); // ascii
+            Emit(0x80, 0xF9, 0xC0); JumpCondition(0x82, loop); // continuation
+            Emit(0x80, 0xF9, 0xF0); JumpCondition(0x82, next); // BMP lead
+            Emit(0xFF, 0xC0); // supplementary: extra UTF-16 unit
+            Mark(next); Emit(0xFF, 0xC0); Jump(loop);
+            Mark(done); EaxToNumber();
+        }
+
+        // UTF-16 index semantics for BMP characters. A surrogate half has
+        // no valid UTF-8 representation; reject selecting one explicitly.
+        public void StringIndex(int textSlot)
+        {
+            int pointer = NewSlot(); int count = NewSlot(); int buffer = NewSlot();
+            var loop = new Label(); var one = new Label(); var two = new Label();
+            var three = new Label(); var width = new Label(); var found = new Label();
+            var supplementary = new Label();
+            Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax, xmm0
+            Emit(0x85, 0xC0); RuntimeCheck(0x89, "string index out of range"); // jns
+            LoadPointerRdx(textSlot);
+            Mark(loop);
+            Emit(0x0F, 0xB6, 0x0A); // movzx ecx, byte [rdx]
+            Emit(0x85, 0xC9); RuntimeCheck(0x85, "string index out of range");
+            Emit(0x80, 0xF9, 0x80); JumpCondition(0x82, one);
+            Emit(0x80, 0xF9, 0xE0); JumpCondition(0x82, two);
+            Emit(0x80, 0xF9, 0xF0); JumpCondition(0x82, three);
+            // A supplementary character occupies four bytes and two units.
+            Emit(0x83, 0xF8, 0x02); JumpCondition(0x82, supplementary);
+            Emit(0x83, 0xE8, 0x02); Emit(0x48, 0x83, 0xC2, 0x04); Jump(loop);
+            Mark(supplementary);
+            Emit(0x85, 0xC0); RuntimeCheck(0x88, "string index selects a UTF-16 surrogate"); // always fails for 0 or 1
+            Mark(one); Emit(0xB9); Int32(1); Jump(width);
+            Mark(two); Emit(0xB9); Int32(2); Jump(width);
+            Mark(three); Emit(0xB9); Int32(3);
+            Mark(width);
+            Emit(0x85, 0xC0); JumpCondition(0x84, found);
+            Emit(0xFF, 0xC8); Emit(0x48, 0x01, 0xCA); Jump(loop); // dec eax; add rdx, rcx
+            Mark(found);
+            Emit(0x48, 0x89, 0x94, 0x24); Int32(pointer);
+            Emit(0x48, 0x89, 0x8C, 0x24); Int32(count);
+            Emit(0xB9); Int32(4); AllocateString();
+            RaxToValue(); StoreSlot(buffer);
+            LoadPointerRcx(buffer); LoadPointerRdx(pointer);
+            Emit(0x4C, 0x8B, 0x84, 0x24); Int32(count);
+            CallImport(PeWriter.MemcpyIat);
+            LoadSlot(buffer);
+        }
+
+        // Convert a UTF-8 STL string into a GC-managed array of BMP character strings.
+        // Reuse StringIndex so UTF-16 surrogate handling matches direct indexing.
+        public void StringToArray()
+        {
+            int text = NewSlot(); StoreSlot(text);
+            StringLength();
+            int length = NewSlot(); StoreSlot(length);
+            NewArray();
+            int array = NewSlot(); StoreSlot(array);
+            int index = NewSlot(); LoadNumber(0); StoreSlot(index);
+            int character = NewSlot();
+            var loop = new Label(); var done = new Label();
+            Mark(loop);
+            LoadSlot(length);
+            Compare(ConditionalExpression.Operator.LT, index);
+            JumpIfFalse(done);
+            LoadSlot(index); StringIndex(text); StoreSlot(character);
+            ArraySet(array, index, character, 2);
+            LoadSlot(index); BinaryConstant("+", 1); StoreSlot(index);
+            Jump(loop);
+            Mark(done); LoadSlot(array);
+        }
+
+        public void Write(bool newLine, bool isString)
+        {
+            // printf(format, double): Win64 varargs duplicates the second
+            // argument in XMM1 and RDX. RCX holds the format pointer.
+            Emit(0x66, 0x0F, 0x28, 0xC8); // movapd xmm1, xmm0
+            Emit(0x66, 0x48, 0x0F, 0x7E, 0xC2); // movq rdx, xmm0
+            Emit(0x48, 0x8D, 0x0D); // lea rcx, [rip+disp32]
+            DataReference(isString
+                ? (newLine ? PeWriter.StringNewLineFormat : PeWriter.StringFormat)
+                : (newLine ? PeWriter.NewLineFormat : PeWriter.Format));
+            Emit(0xFF, 0x15); // call qword ptr [rip+disp32]
+            DataReference(PeWriter.PrintfIat);
+        }
+
+        public byte[] Finish()
+        {
+            if (frameStart >= 0) throw new InvalidOperationException("Unclosed frame.");
+            foreach (BranchFixup branch in branches)
+            {
+                if (branch.Target.Position < 0) throw new InvalidOperationException("Unbound branch label.");
+                Patch32(branch.Position, checked(branch.Target.Position - (branch.Position + 4)));
+            }
+            int dataRva = PeWriter.DataRva(code.Count);
+            foreach (Fixup fixup in fixups)
+            {
+                int offset = fixup.DataOffset;
+                if (ForeignIatStart != 0 && offset >= PeWriter.PrintfIat && offset < PeWriter.PrintfIat + PeWriter.IatSize)
+                    offset = checked(ForeignIatStart + offset - PeWriter.PrintfIat);
+                Patch32(fixup.Position, checked(dataRva + offset -
+                    (PeWriter.TextRva + fixup.Position + 4)));
+            }
+            return code.ToArray();
+        }
+
+        private void DataReference(int dataOffset)
+        {
+            fixups.Add(new Fixup { Position = code.Count, DataOffset = dataOffset });
+            Int32(0);
+        }
+
+        private void Emit(params byte[] bytes) { code.AddRange(bytes); }
+        private void Int32(int value)
+        {
+            for (int i = 0; i < 4; i++) code.Add((byte)(value >> (i * 8)));
+        }
+        private void Int64(long value)
+        {
+            for (int i = 0; i < 8; i++) code.Add((byte)(value >> (i * 8)));
+        }
+        private void Patch32(int position, int value)
+        {
+            for (int i = 0; i < 4; i++) code[position + i] = (byte)(value >> (i * 8));
+        }
+    }
+}

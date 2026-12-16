@@ -1,0 +1,6 @@
+float8 subnormal
+float8 negative
+float8 normal
+float16 subnormal
+float16 negative
+float16 normal

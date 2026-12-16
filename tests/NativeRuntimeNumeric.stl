@@ -1,0 +1,54 @@
+// Different numeric encodings at the same join, in a function frame.
+function choose(flag) {
+    a = int8 -10
+    if flag {
+        a = uint64 18446744073709551615
+    }
+    writeln a
+    a = 100
+    writeln a
+    return int64 a
+}
+writeln choose(0)
+writeln choose(1)
+
+// An exact unsigned payload is retained on the path that produced it.
+a = int8 1
+flag = 1
+if flag {
+    a = uint64 18446744073709551615
+}
+writeln a
+writeln uint64 a
+
+// Another numeric join can read an already-tagged predecessor.
+if flag == 0 {
+    a = float32 1.5
+}
+writeln a
+
+// The actual source tag controls checked conversion to a sized target.
+a = 120
+b = int8 0
+b = a
+writeln b
+
+// Typed truth uses the actual tag, not the compiler's last emitted branch.
+x = uint1 0
+if flag {
+    x = int64 1
+}
+if x writeln "true"
+
+// Fields use the same tagged cell machinery.
+struct Point {
+    x = int8 5
+}
+if flag {
+    Point.x = float32 2.5
+}
+writeln Point.x
+Point.x = 3.5
+writeln Point.x
+Point.x = int16 300
+writeln Point.x

@@ -1,0 +1,23 @@
+// Hidden desktop test: the test runner supplies a 2x2 BMP named resource_test.bmp.
+import stlgui stl
+function resourcesAutoProc(hwnd message wParam lParam) { return 0 }
+atom = guiRegister("resourcesAutoProc")
+writeln atom != 0
+if atom != 0 {
+    win = guiWindow("resourcesAutoProc", "Resource test", 0, 0, 100, 100)
+    writeln win != 0
+    if win != 0 {
+        edit = guiEdit(win, 101, "STL", 0, 0, 80, 25)
+        writeln edit != 0
+        writeln guiDefaultFont() != 0
+        font = guiCreateFont(18, 700, 0)
+        writeln font != 0
+        if font != 0 { guiSetFont(edit, font) }
+        bitmap = guiLoadBitmap("resource_test.bmp", 2, 2)
+        writeln bitmap != 0
+        if bitmap != 0 { writeln guiDeleteGdiObject(bitmap) != 0 }
+        writeln guiClose(win) != 0
+        if font != 0 { writeln guiDeleteGdiObject(font) != 0 }
+    }
+    writeln guiUnregister("resourcesAutoProc") != 0
+}

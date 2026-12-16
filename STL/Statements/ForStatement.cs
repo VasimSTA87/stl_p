@@ -9,6 +9,11 @@ namespace STL.Statements
         private readonly Statement increment;
         private readonly Statement statement;
 
+        internal Statement NativeInitialization { get { return initialization; } }
+        internal Expression NativeCondition { get { return termination; } }
+        internal Statement NativeIncrement { get { return increment; } }
+        internal Statement NativeBody { get { return statement; } }
+
         public ForStatement(Statement initialization, Expression termination, Statement increment, Statement statement)
         {
             this.initialization = initialization;

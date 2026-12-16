@@ -1,0 +1,2 @@
+extern("echo" "stltypedffi.dll" "echo_i16" "int16" "int16")
+writeln echo(1.5)

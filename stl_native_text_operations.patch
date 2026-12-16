@@ -1,0 +1,464 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 1cb7a72..6777b52 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -189,8 +189,13 @@ namespace STL.Compiler.Native
+                     return ValueKind.Array;
+                 case "len":
+                     if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
+-                    RequireArray(args[0]);
+-                    emitter.ArrayLength();
++                    ValueKind lengthKind = EmitExpression(args[0]);
++                    if (lengthKind == ValueKind.Array) emitter.ArrayLength();
++                    else
++                    {
++                        if (lengthKind == ValueKind.Number) emitter.NumberToString();
++                        emitter.StringLength();
++                    }
+                     return ValueKind.Number;
+                 case "arrGet":
+                     if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
+@@ -424,10 +429,23 @@ namespace STL.Compiler.Native
+             var arrayAccess = expression as ArrayAccesExpression;
+             if (arrayAccess != null)
+             {
+-                LoadArrayVariable(arrayAccess.NativeVariable);
++                string name = arrayAccess.NativeVariable;
++                RejectRegister(name);
++                int offset;
++                if (!assigned.Contains(name) || !variables.TryGetValue(name, out offset))
++                    throw new CompilerException("Native: variable '" + name + "' is not definitely assigned.", 0);
++                ValueKind kind = kinds[name];
++                if (kind == ValueKind.Number)
++                    throw new CompilerException("Native: numeric indexing is not supported.", 0);
++                emitter.LoadSlot(offset);
+                 int arraySlot = emitter.NewSlot();
+                 emitter.StoreSlot(arraySlot);
+                 RequireNumber(arrayAccess.NativeIndex);
++                if (kind == ValueKind.String)
++                {
++                    emitter.StringIndex(arraySlot);
++                    return ValueKind.String;
++                }
+                 emitter.ArrayGet(arraySlot);
+                 return ValueKind.Number;
+             }
+@@ -466,21 +484,48 @@ namespace STL.Compiler.Native
+                 string operation = binary.NativeOperator;
+                 if (operation != "+" && operation != "-" && operation != "*" && operation != "/")
+                     throw new CompilerException("Native MVP: unsupported binary operator '" + operation + "'.", 0);
+-                RequireNumber(binary.NativeLeft);
++                ValueKind left = EmitExpression(binary.NativeLeft);
+                 int temporary = emitter.NewSlot();
+                 emitter.StoreSlot(temporary);
+-                RequireNumber(binary.NativeRight);
+-                emitter.Binary(operation, temporary);
+-                return ValueKind.Number;
++                ValueKind right = EmitExpression(binary.NativeRight);
++                if (left == ValueKind.Number && right == ValueKind.Number)
++                {
++                    emitter.Binary(operation, temporary);
++                    return ValueKind.Number;
++                }
++                if (operation != "+" || left == ValueKind.Array || right == ValueKind.Array)
++                    throw new CompilerException("Native: only concatenation (+) is supported for string arithmetic.", 0);
++                int rightSlot = emitter.NewSlot();
++                if (right == ValueKind.Number) emitter.NumberToString();
++                emitter.StoreSlot(rightSlot);
++                if (left == ValueKind.Number)
++                {
++                    emitter.LoadSlot(temporary);
++                    emitter.NumberToString();
++                    emitter.StoreSlot(temporary);
++                }
++                emitter.StringConcat(temporary, rightSlot);
++                return ValueKind.String;
+             }
+             var comparison = expression as ConditionalExpression;
+             if (comparison != null)
+             {
+-                RequireNumber(comparison.NativeLeft);
++                ValueKind left = EmitExpression(comparison.NativeLeft);
+                 int temporary = emitter.NewSlot();
+                 emitter.StoreSlot(temporary);
+-                RequireNumber(comparison.NativeRight);
+-                emitter.Compare(comparison.NativeOperator, temporary);
++                ValueKind right = EmitExpression(comparison.NativeRight);
++                if (left == ValueKind.Number && right == ValueKind.Number)
++                    emitter.Compare(comparison.NativeOperator, temporary);
++                else if (left == ValueKind.String && right != ValueKind.Array &&
++                    comparison.NativeOperator != ConditionalExpression.Operator.And &&
++                    comparison.NativeOperator != ConditionalExpression.Operator.Or)
++                {
++                    if (right == ValueKind.Number) emitter.NumberToString();
++                    int rightSlot = emitter.NewSlot();
++                    emitter.StoreSlot(rightSlot);
++                    emitter.StringCompare(comparison.NativeOperator, temporary, rightSlot);
++                }
++                else throw new CompilerException("Native: unsupported operand types for comparison.", 0);
+                 return ValueKind.Number;
+             }
+             var unary = expression as UnaryExpression;
+diff --git a/STL/Compiler/Native/PeWriter.cs b/STL/Compiler/Native/PeWriter.cs
+index 0d984e5..75816c9 100644
+--- a/STL/Compiler/Native/PeWriter.cs
++++ b/STL/Compiler/Native/PeWriter.cs
+@@ -10,22 +10,31 @@ namespace STL.Compiler.Native
+     internal static class PeWriter
+     {
+         internal const int TextRva = 0x1000;
+-        internal const int PrintfIat = 72;
+-        internal const int ExitIat = 80;
+-        internal const int CallocIat = 88;
+-        internal const int Format = 144;
+-        internal const int NewLineFormat = 152;
++        private const int ImportLookup = 40;
++        internal const int PrintfIat = 104;
++        internal const int ExitIat = 112;
++        internal const int CallocIat = 120;
++        internal const int StrlenIat = 128;
++        internal const int MemcpyIat = 136;
++        internal const int StrcmpIat = 144;
++        internal const int SprintfIat = 152;
++        private const int IatSize = 64;
++        private const int PrintfName = 168;
++        private const int ExitName = 178;
++        private const int CallocName = 186;
++        private const int StrlenName = 196;
++        private const int MemcpyName = 206;
++        private const int StrcmpName = 216;
++        private const int SprintfName = 226;
++        private const int DllName = 236;
++        internal const int Format = 248;
++        internal const int NewLineFormat = 256;
++        internal const int StringFormat = 264;
++        internal const int StringNewLineFormat = 268;
++        internal const int DataSize = 288;
+         private const int FileAlignment = 0x200;
+         private const int SectionAlignment = 0x1000;
+         private const int HeadersSize = 0x200;
+-        internal const int DataSize = 192;
+-        internal const int StringFormat = 160;
+-        internal const int StringNewLineFormat = 164;
+-        private const int ImportLookup = 40;
+-        private const int PrintfName = 104;
+-        private const int ExitName = 114;
+-        private const int DllName = 132;
+-        private const int CallocName = 122;
+ 
+         private static int Align(int value, int alignment)
+         {
+@@ -90,7 +99,7 @@ namespace STL.Compiler.Native
+                 {
+                     if (i == 1) { w.Write(dataRva); w.Write(40); } // import directory
+                     else if (i == 3) { w.Write(dataRva + pdata); w.Write(checked(frames.Count * 12)); } // exception table
+-                    else if (i == 12) { w.Write(dataRva + PrintfIat); w.Write(32); } // IAT
++                    else if (i == 12) { w.Write(dataRva + PrintfIat); w.Write(IatSize); } // IAT
+                     else { w.Write(0u); w.Write(0u); }
+                 }
+                 if (stream.Position != opt + 0xF0) throw new InvalidOperationException("Invalid PE header size.");
+@@ -115,12 +124,20 @@ namespace STL.Compiler.Native
+                 w.Write(rva + DllName); w.Write(rva + PrintfIat);
+                 // The second import descriptor is all zeros.
+                 stream.Position = ImportLookup;
+-                w.Write((ulong)(rva + PrintfName)); w.Write((ulong)(rva + ExitName)); w.Write((ulong)(rva + CallocName)); w.Write(0UL);
++                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName })
++                    w.Write((ulong)(rva + name));
++                w.Write(0UL);
+                 stream.Position = PrintfIat;
+-                w.Write((ulong)(rva + PrintfName)); w.Write((ulong)(rva + ExitName)); w.Write((ulong)(rva + CallocName)); w.Write(0UL);
++                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName })
++                    w.Write((ulong)(rva + name));
++                w.Write(0UL);
+                 stream.Position = PrintfName; w.Write((ushort)0); AsciiZ(w, "printf");
+                 stream.Position = ExitName; w.Write((ushort)0); AsciiZ(w, "exit");
+                 stream.Position = CallocName; w.Write((ushort)0); AsciiZ(w, "calloc");
++                stream.Position = StrlenName; w.Write((ushort)0); AsciiZ(w, "strlen");
++                stream.Position = MemcpyName; w.Write((ushort)0); AsciiZ(w, "memcpy");
++                stream.Position = StrcmpName; w.Write((ushort)0); AsciiZ(w, "strcmp");
++                stream.Position = SprintfName; w.Write((ushort)0); AsciiZ(w, "sprintf");
+                 stream.Position = DllName; AsciiZ(w, "msvcrt.dll");
+                 stream.Position = Format; AsciiZ(w, "%.15g");
+                 stream.Position = NewLineFormat; AsciiZ(w, "%.15g\n");
+diff --git a/STL/Compiler/Native/README.md b/STL/Compiler/Native/README.md
+index 321fb1c..609a928 100644
+--- a/STL/Compiler/Native/README.md
++++ b/STL/Compiler/Native/README.md
+@@ -20,7 +20,7 @@ writeln b
+ ```
+ 
+ Expected output: `3`. No assembler, linker, Clang, LLVM, STL interpreter or .NET
+-runtime is required by the generated executable itself. It imports `printf`, `calloc` and
++runtime is required by the generated executable itself. It imports `printf`, `calloc`, `strlen`, `memcpy`, `strcmp`, `sprintf` and
+ `exit` from the Windows system library `msvcrt.dll`.
+ 
+ ## Tests
+@@ -44,8 +44,17 @@ been executed on Windows during preparation of this patch.
+ - Numeric output uses CRT `%.15g`; exact .NET formatting and locale parity
+   (particularly nonfinite values and exponent formatting) are not implemented.
+ - String literals, assignment, copying and output are supported. Strings are
+-  stored as UTF-8; use `chcp 65001` in CMD for non-ASCII output. Embedded NUL,
+-  concatenation and other string operations are not supported.
++  stored as UTF-8; use `chcp 65001` in CMD for non-ASCII output. `+` concatenates
++  strings and numbers (numbers use CRT `%.15g` formatting). Comparisons of two
++  strings, or a string on the left and number on the right, use ordinal UTF-8
++  byte ordering rather than the interpreter's culture-sensitive comparison.
++  `len(s)` counts UTF-16 code units, and `s[i]` returns a single BMP character
++  as a string; indices truncate toward zero. Selecting either surrogate of a
++  supplementary character or an invalid index exits with code 2. A string may
++  contain up to 64 MiB of UTF-8 bytes; dynamic strings remain allocated until
++  process exit. `len(number)` uses the CRT-formatted number. Embedded NUL,
++  repetition, indexed string assignment, numeric-left/string-right comparison,
++  string arguments and return values are not supported.
+ - Numeric comparisons (`== != < <= > >=`), eager logical `&& ||`, unary `!`,
+   `if/else`, `while`, `do/while`, `for`, nested loops, `break`, `continue`.
+   Use the existing STL grammar (e.g. `for i = 0 i < 3 i++ { ... }`).
+@@ -54,7 +63,7 @@ been executed on Windows during preparation of this patch.
+   is not considered definitely assigned after the loop or in its increment
+   or post-test condition, even if the loop is guaranteed to execute.
+   Changes between numeric, string and array types inside control flow are rejected;
+-  straight-line reassignments remain supported. Comparisons are numeric only.
++  straight-line reassignments remain supported.
+ - Top-level user functions, numeric arguments and numeric return values,
+   standalone calls, recursion, mutual recursion and forward calls. For example:
+ 
+@@ -92,8 +101,8 @@ been executed on Windows during preparation of this patch.
+   garbage collection or memory reuse yet; repeated allocations can exhaust
+   memory. Elements use 16 bytes each plus an 8-byte header per array.
+   Array arguments/returns, mixed or string elements, direct array output,
+-  multidimensional arrays, append, foreach and non-array `len` are not supported.
+-- Modules, graphics, simulated registers, bitwise and string operations remain unsupported. Unsupported nodes produce an error,
++  multidimensional arrays, append and foreach are not supported.
++- Modules, graphics, simulated registers and bitwise operations remain unsupported. Unsupported nodes produce an error,
+   rather than fallback execution.
+ - Each variable and binary expression uses a stack slot. The stack frame is
+   limited to 4088 bytes to avoid the need for stack probing.
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index bbd9017..9b2b233 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -222,7 +222,10 @@ namespace STL.Compiler.Native
+             if (value.IndexOf('\0') >= 0)
+                 throw new CompilerException("Native MVP: embedded NUL in string is not supported.", 0);
+             int offset = checked(PeWriter.DataSize + strings.Count);
+-            strings.AddRange(new UTF8Encoding(false, true).GetBytes(value));
++            byte[] bytes = new UTF8Encoding(false, true).GetBytes(value);
++            if (bytes.Length > 67108864)
++                throw new CompilerException("Native: string literal exceeds 64 MiB.", 0);
++            strings.AddRange(bytes);
+             strings.Add(0);
+             Emit(0x48, 0x8D, 0x05); // lea rax, [rip+disp32]
+             DataReference(offset);
+@@ -337,6 +340,165 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0xC7, 0x40, 0x08); Int32(1); // mov qword [rax+8], 1
+         }
+ 
++        private void JumpCondition(byte condition, Label target)
++        {
++            Emit(0x0F, condition);
++            BranchReference(target);
++        }
++
++        private void LoadPointerRcx(int slot)
++        {
++            Emit(0x48, 0x8B, 0x8C, 0x24); Int32(slot); // mov rcx, [rsp+slot]
++        }
++
++        private void LoadPointerRdx(int slot)
++        {
++            Emit(0x48, 0x8B, 0x94, 0x24); Int32(slot); // mov rdx, [rsp+slot]
++        }
++
++        private void RaxToValue()
++        {
++            Emit(0x66, 0x48, 0x0F, 0x6E, 0xC0); // movq xmm0, rax
++        }
++
++        private void CallImport(int address)
++        {
++            Emit(0xFF, 0x15); DataReference(address);
++        }
++
++        // RCX = byte count. calloc(count,1) returns an owned, zeroed buffer.
++        private void AllocateString()
++        {
++            Emit(0xBA); Int32(1); // mov edx, 1
++            CallImport(PeWriter.CallocIat);
++            Emit(0x48, 0x85, 0xC0); // test rax, rax
++            RuntimeCheck(0x85, "string allocation failed");
++        }
++
++        public void NumberToString()
++        {
++            int number = NewSlot();
++            StoreSlot(number);
++            Emit(0xB9); Int32(64); // mov ecx, 64
++            AllocateString();
++            RaxToValue();
++            int buffer = NewSlot();
++            StoreSlot(buffer);
++            LoadPointerRcx(buffer);
++            Emit(0x48, 0x8D, 0x15); DataReference(PeWriter.Format); // lea rdx, format
++            LoadSlot(number);
++            Emit(0x66, 0x0F, 0x28, 0xD0); // movapd xmm2, xmm0
++            Emit(0x66, 0x49, 0x0F, 0x7E, 0xC0); // movq r8, xmm0 (Win64 varargs)
++            CallImport(PeWriter.SprintfIat);
++            LoadSlot(buffer);
++        }
++
++        public void StringConcat(int left, int right)
++        {
++            int leftLength = NewSlot();
++            int rightLength = NewSlot();
++            int destination = NewSlot();
++            LoadPointerRcx(left);
++            CallImport(PeWriter.StrlenIat);
++            RaxToValue(); StoreSlot(leftLength);
++            LoadPointerRcx(right);
++            CallImport(PeWriter.StrlenIat);
++            RaxToValue(); StoreSlot(rightLength);
++            Emit(0x48, 0x03, 0x84, 0x24); Int32(leftLength); // add rax, [rsp+leftLength]
++            RuntimeCheck(0x83, "string size overflow"); // jnc
++            Emit(0x48, 0x3D); Int32(67108864); // cmp rax, 64 MiB
++            RuntimeCheck(0x86, "string exceeds 64 MiB");
++            Emit(0x48, 0x8D, 0x48, 0x01); // lea rcx, [rax+1]
++            AllocateString();
++            RaxToValue(); StoreSlot(destination);
++            LoadPointerRcx(destination); LoadPointerRdx(left);
++            Emit(0x4C, 0x8B, 0x84, 0x24); Int32(leftLength); // mov r8, [rsp+leftLength]
++            CallImport(PeWriter.MemcpyIat);
++            LoadPointerRcx(destination);
++            Emit(0x48, 0x03, 0x8C, 0x24); Int32(leftLength); // add rcx, [rsp+leftLength]
++            LoadPointerRdx(right);
++            Emit(0x4C, 0x8B, 0x84, 0x24); Int32(rightLength);
++            CallImport(PeWriter.MemcpyIat);
++            LoadSlot(destination);
++        }
++
++        public void StringCompare(ConditionalExpression.Operator operation, int left, int right)
++        {
++            LoadPointerRcx(left); LoadPointerRdx(right);
++            CallImport(PeWriter.StrcmpIat);
++            Emit(0x85, 0xC0); // test eax, eax
++            switch (operation)
++            {
++                case ConditionalExpression.Operator.Equals: Emit(0x0F, 0x94, 0xC0); break;
++                case ConditionalExpression.Operator.NotEquals: Emit(0x0F, 0x95, 0xC0); break;
++                case ConditionalExpression.Operator.LT: Emit(0x0F, 0x9C, 0xC0); break;
++                case ConditionalExpression.Operator.LTEQ: Emit(0x0F, 0x9E, 0xC0); break;
++                case ConditionalExpression.Operator.GT: Emit(0x0F, 0x9F, 0xC0); break;
++                case ConditionalExpression.Operator.GTEQ: Emit(0x0F, 0x9D, 0xC0); break;
++                default: throw new CompilerException("Native: unsupported string comparison.", 0);
++            }
++            Emit(0x0F, 0xB6, 0xC0);
++            EaxToNumber();
++        }
++
++        // Count UTF-16 code units, as StringValue.Length does. All strings
++        // originate from validated UTF-8 literals, formatting or concatenation.
++        public void StringLength()
++        {
++            var loop = new Label(); var next = new Label(); var done = new Label();
++            Emit(0x66, 0x48, 0x0F, 0x7E, 0xC2); // movq rdx, xmm0
++            Emit(0x31, 0xC0); // xor eax, eax
++            Mark(loop);
++            Emit(0x0F, 0xB6, 0x0A); // movzx ecx, byte [rdx]
++            Emit(0x85, 0xC9); JumpCondition(0x84, done);
++            Emit(0x48, 0xFF, 0xC2); // inc rdx
++            Emit(0x80, 0xF9, 0x80); JumpCondition(0x82, next); // ascii
++            Emit(0x80, 0xF9, 0xC0); JumpCondition(0x82, loop); // continuation
++            Emit(0x80, 0xF9, 0xF0); JumpCondition(0x82, next); // BMP lead
++            Emit(0xFF, 0xC0); // supplementary: extra UTF-16 unit
++            Mark(next); Emit(0xFF, 0xC0); Jump(loop);
++            Mark(done); EaxToNumber();
++        }
++
++        // UTF-16 index semantics for BMP characters. A surrogate half has
++        // no valid UTF-8 representation; reject selecting one explicitly.
++        public void StringIndex(int textSlot)
++        {
++            int pointer = NewSlot(); int count = NewSlot(); int buffer = NewSlot();
++            var loop = new Label(); var one = new Label(); var two = new Label();
++            var three = new Label(); var width = new Label(); var found = new Label();
++            var supplementary = new Label();
++            Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax, xmm0
++            Emit(0x85, 0xC0); RuntimeCheck(0x89, "string index out of range"); // jns
++            LoadPointerRdx(textSlot);
++            Mark(loop);
++            Emit(0x0F, 0xB6, 0x0A); // movzx ecx, byte [rdx]
++            Emit(0x85, 0xC9); RuntimeCheck(0x85, "string index out of range");
++            Emit(0x80, 0xF9, 0x80); JumpCondition(0x82, one);
++            Emit(0x80, 0xF9, 0xE0); JumpCondition(0x82, two);
++            Emit(0x80, 0xF9, 0xF0); JumpCondition(0x82, three);
++            // A supplementary character occupies four bytes and two units.
++            Emit(0x83, 0xF8, 0x02); JumpCondition(0x82, supplementary);
++            Emit(0x83, 0xE8, 0x02); Emit(0x48, 0x83, 0xC2, 0x04); Jump(loop);
++            Mark(supplementary);
++            Emit(0x85, 0xC0); RuntimeCheck(0x88, "string index selects a UTF-16 surrogate"); // always fails for 0 or 1
++            Mark(one); Emit(0xB9); Int32(1); Jump(width);
++            Mark(two); Emit(0xB9); Int32(2); Jump(width);
++            Mark(three); Emit(0xB9); Int32(3);
++            Mark(width);
++            Emit(0x85, 0xC0); JumpCondition(0x84, found);
++            Emit(0xFF, 0xC8); Emit(0x48, 0x01, 0xCA); Jump(loop); // dec eax; add rdx, rcx
++            Mark(found);
++            Emit(0x48, 0x89, 0x94, 0x24); Int32(pointer);
++            Emit(0x48, 0x89, 0x8C, 0x24); Int32(count);
++            Emit(0xB9); Int32(4); AllocateString();
++            RaxToValue(); StoreSlot(buffer);
++            LoadPointerRcx(buffer); LoadPointerRdx(pointer);
++            Emit(0x4C, 0x8B, 0x84, 0x24); Int32(count);
++            CallImport(PeWriter.MemcpyIat);
++            LoadSlot(buffer);
++        }
++
+         public void Write(bool newLine, bool isString)
+         {
+             // printf(format, double): Win64 varargs duplicates the second
+diff --git a/tests/NativeCompilerSmoke.ps1 b/tests/NativeCompilerSmoke.ps1
+index c34b9f8..c91e054 100644
+--- a/tests/NativeCompilerSmoke.ps1
++++ b/tests/NativeCompilerSmoke.ps1
+@@ -24,6 +24,7 @@ function Test-Program([string] $name, [string] $source, [string] $expected, [int
+     $process.StartInfo.FileName = $exe
+     $process.StartInfo.UseShellExecute = $false
+     $process.StartInfo.RedirectStandardOutput = $true
++    $process.StartInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
+     $process.StartInfo.RedirectStandardError = $true
+     $process.StartInfo.CreateNoWindow = $true
+     try {
+@@ -69,7 +70,7 @@ try {
+     Test-Program 'string' 'writeln "hello"' 'hello'
+     Test-Program 'format' 'writeln "100% %s %n"' '100% %s %n'
+     Test-Program 'string-var' ('a = "hello"' + "`n" + 'b = a' + "`n" + 'a = 5' + "`n" + 'write b' + "`n" + 'writeln a') 'hello5'
+-    Test-Rejected 'string-operations' 'writeln "a" + "b"'
++    Test-Program 'string-operations' 'writeln "a" + "b"' 'ab'
+     Test-Rejected 'register' 'AX = 1'
+     Test-Program 'if-else' 'a = 2 if a > 1 { writeln 10 } else { writeln 20 } if a < 1 { writeln 30 } else { writeln 40 }' "10`n40"
+     Test-Program 'comparison' 'writeln 2 == 2 writeln 2 != 2 writeln 2 < 3 writeln 3 <= 2 writeln 3 > 2 writeln 2 >= 2' "1`n0`n1`n0`n1`n1"
+@@ -133,6 +134,25 @@ try {
+     Test-Rejected 'array-invalid-type' 'a = 2 writeln a[0]'
+     Test-Rejected 'array-function-arg' 'function f(a) { return a } a = newArray(2) writeln f(a)'
+     Test-Rejected 'array-type-change' 'a = newArray(2) if 1 { a = 2 }'
++    Test-Program 'concat-vars' 'a = "hello" b = " world" c = a + b writeln c writeln a' "hello world`nhello"
++    Test-Program 'concat-empty' 'writeln "" + "x" writeln "x" + "" writeln len("" + "")' "x`nx`n0"
++    Test-Program 'concat-number' 'writeln "n=" + 2.5 writeln 4 + " apples" writeln "x" + (1 + 2)' "n=2.5`n4 apples`nx3"
++    Test-Program 'concat-loop' 's = "" for i = 0 i < 3 i++ { s += "x" } writeln s' 'xxx'
++    Test-Program 'string-len' 'a = "abc" writeln len(a) writeln len(123)' "3`n3"
++    Test-Program 'string-index' 'a = "abc" writeln a[0] writeln a[2.9] writeln a[-0.5]' "a`nc`na"
++    Test-Program 'string-compare' 'writeln "a" == "a" writeln "a" != "b" writeln "a" < "b" writeln "b" <= "a" writeln "b" > "a" writeln "a" >= "a" writeln "4" == 4' "1`n1`n1`n0`n1`n1`n1"
++    Test-Program 'string-compare-branches' 's = "ok" if s == "ok" { writeln "yes" } else { writeln "no" }' 'yes'
++    $ua = [string][char]0x0407 + [char]0x0436 + [char]0x0430
++    Test-Program 'unicode-bmp' ('s = "' + $ua + '" writeln len(s) writeln s[0] writeln s + s') ("3`n" + $ua[0] + "`n" + $ua + $ua)
++    $emoji = [char]::ConvertFromUtf32(0x1F600)
++    Test-Program 'unicode-supplementary' ('s = "a' + $emoji + 'z" writeln len(s) writeln s[3]') "4`nz"
++    Test-Program 'unicode-surrogate' ('s = "' + $emoji + '" writeln s[1]') 'STL runtime error: string index selects a UTF-16 surrogate' 2
++    Test-Program 'string-negative-index' 's = "x" writeln s[-1]' 'STL runtime error: string index out of range' 2
++    Test-Program 'string-upper-index' 's = "x" writeln s[1]' 'STL runtime error: string index out of range' 2
++    Test-Program 'string-nan-index' 's = "x" writeln s[0 / 0]' 'STL runtime error: string index out of range' 2
++    Test-Rejected 'string-repeat' 'writeln "x" * 3'
++    Test-Rejected 'string-index-assignment' 's = "x" s[0] = 2'
++    Test-Rejected 'string-mixed-compare' 'writeln 1 == "1"'
+     Write-Host 'Native compiler smoke tests passed.'
+ }
+ finally { Remove-Item $temp -Recurse -Force }

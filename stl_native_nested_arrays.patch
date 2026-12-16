@@ -1,0 +1,531 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index d947f51..f6796de 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -382,9 +382,12 @@ namespace STL.Compiler.Native
+                 }
+                 switch (call.NativeName)
+                 {
+-                    case "newArray": return ValueKind.Array;
+-                    case "len": case "arrGet": case "arrSet":
++                    case "newArray": case "newNDArray": case "newMatrix": case "arrGetArray": return ValueKind.Array;
++                    case "arrGetString": return ValueKind.String;
++                    case "arrSet": return args.Count >= 3 && known ? (ValueKind?)types[args.Count - 1] : null;
++                    case "len": case "arrGet": case "matrixGet": case "matrixRows": case "matrixCols":
+                     case "gcCollect": case "gcLiveBytes": return ValueKind.Number;
++                    case "matrixSet": return args.Count == 4 && known ? (ValueKind?)types[3] : null;
+                     default: throw new CompilerException("Native: unknown or unsupported function '" + call.NativeName + "'.", 0);
+                 }
+             }
+@@ -442,9 +445,10 @@ namespace STL.Compiler.Native
+                     // STL newArray(a,b,...) creates an array of initial values.
+                     // Evaluate arguments before allocating, as the interpreter does.
+                     var slots = new List<int>();
++                    var tags = new List<int>();
+                     foreach (Expression arg in args)
+                     {
+-                        RequireNumber(arg);
++                        tags.Add(ArrayTag(EmitExpression(arg)));
+                         int slot = emitter.NewSlot();
+                         emitter.StoreSlot(slot);
+                         slots.Add(slot);
+@@ -460,7 +464,7 @@ namespace STL.Compiler.Native
+                         {
+                             emitter.LoadNumber(i);
+                             emitter.StoreSlot(index);
+-                            emitter.ArraySet(array, index, slots[i]);
++                            emitter.ArraySet(array, index, slots[i], tags[i]);
+                         }
+                     }
+                     emitter.LoadSlot(array);
+@@ -475,24 +479,125 @@ namespace STL.Compiler.Native
+                         emitter.StringLength();
+                     }
+                     return ValueKind.Number;
+-                case "arrGet":
+-                    if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
+-                    RequireArray(args[0]);
+-                    int getArray = emitter.NewSlot();
+-                    emitter.StoreSlot(getArray);
+-                    RequireNumber(args[1]);
+-                    emitter.ArrayGet(getArray);
+-                    return ValueKind.Number;
+-                case "arrSet":
+-                    if (args.Count != 3) throw BuiltinArity(call.NativeName, 3);
++                case "newNDArray":
++                    if (args.Count < 1 || args.Count > 8)
++                        throw new CompilerException("Native: newNDArray expects 1..8 dimensions.", 0);
++                    return EmitDimensions(args, false);
++                case "newMatrix":
++                    if (args.Count != 2 && args.Count != 3)
++                        throw new CompilerException("Native: newMatrix expects 2 or 3 arguments.", 0);
++                    return EmitDimensions(args, true);
++                case "arrGet": case "arrGetString": case "arrGetArray": case "matrixGet":
++                    if (args.Count < 2 || (call.NativeName == "matrixGet" && args.Count != 3))
++                        throw new CompilerException("Native: array getter expects array and index(es).", 0);
++                    ValueKind result = call.NativeName == "arrGetString" ? ValueKind.String :
++                        call.NativeName == "arrGetArray" ? ValueKind.Array : ValueKind.Number;
++                    EmitIndexedCall(args, false, result);
++                    return result;
++                case "arrSet": case "matrixSet":
++                    if (args.Count < 3 || (call.NativeName == "matrixSet" && args.Count != 4))
++                        throw new CompilerException("Native: array setter expects array, index(es), value.", 0);
++                    return EmitIndexedCall(args, true, ValueKind.Number);
++                case "matrixRows": case "matrixCols":
++                    if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
+                     RequireArray(args[0]);
+-                    EmitArraySet(args[1], args[2]);
++                    if (call.NativeName == "matrixCols")
++                    {
++                        int matrix = emitter.NewSlot(); emitter.StoreSlot(matrix);
++                        emitter.ArrayLength();
++                        var empty = new X64Emitter.Label(); var end = new X64Emitter.Label();
++                        emitter.JumpIfFalse(empty);
++                        emitter.LoadNumber(0); emitter.ArrayGet(matrix, 3); emitter.ArrayLength();
++                        emitter.Jump(end); emitter.Mark(empty); emitter.LoadNumber(0); emitter.Mark(end);
++                    }
++                    else emitter.ArrayLength();
+                     return ValueKind.Number;
+                 default:
+                     throw new CompilerException("Native: unknown or unsupported function '" + call.NativeName + "'.", 0);
+             }
+         }
+ 
++        private static int ArrayTag(ValueKind kind)
++        {
++            return kind == ValueKind.Number ? 1 : kind == ValueKind.String ? 2 : 3;
++        }
++
++        // Evaluate all call arguments before walking the array, matching the
++        // interpreter's function-call evaluation order.
++        private ValueKind EmitIndexedCall(IList<Expression> args, bool set, ValueKind result)
++        {
++            RequireArray(args[0]);
++            int current = emitter.NewSlot(); emitter.StoreSlot(current);
++            var indices = new List<int>();
++            for (int i = 1; i < args.Count - (set ? 1 : 0); i++)
++            {
++                RequireNumber(args[i]);
++                int index = emitter.NewSlot(); emitter.StoreSlot(index); indices.Add(index);
++            }
++            int value = -1;
++            if (set)
++            {
++                result = EmitExpression(args[args.Count - 1]);
++                value = emitter.NewSlot(); emitter.StoreSlot(value);
++            }
++            for (int i = 0; i < indices.Count - 1; i++)
++            {
++                emitter.LoadSlot(indices[i]); emitter.ArrayGet(current, 3); emitter.StoreSlot(current);
++            }
++            int last = indices[indices.Count - 1];
++            if (set) emitter.ArraySet(current, last, value, ArrayTag(result));
++            else { emitter.LoadSlot(last); emitter.ArrayGet(current, ArrayTag(result)); }
++            return result;
++        }
++
++        private ValueKind EmitDimensions(IList<Expression> args, bool matrix)
++        {
++            int count = matrix ? 2 : args.Count;
++            var sizes = new List<int>();
++            for (int i = 0; i < count; i++)
++            {
++                RequireNumber(args[i]);
++                int slot = emitter.NewSlot(); emitter.StoreSlot(slot); sizes.Add(slot);
++            }
++            int fill = -1, tag = 1;
++            if (matrix)
++            {
++                if (args.Count == 3) tag = ArrayTag(EmitExpression(args[2]));
++                else emitter.LoadNumber(0);
++                fill = emitter.NewSlot(); emitter.StoreSlot(fill);
++            }
++            foreach (int slot in sizes) { emitter.LoadSlot(slot); emitter.CheckArraySize(); }
++            EmitDimension(sizes, 0, fill, tag);
++            return ValueKind.Array;
++        }
++
++        // Emits one runtime loop per dimension. Each level roots its parent
++        // before allocating children, including across automatic collection.
++        private void EmitDimension(IList<int> sizes, int depth, int fill, int fillTag)
++        {
++            emitter.LoadSlot(sizes[depth]); emitter.NewArray();
++            bool leaf = depth == sizes.Count - 1;
++            if (leaf && fill < 0) return;
++            int parent = emitter.NewSlot(); emitter.StoreSlot(parent);
++            int index = emitter.NewSlot(); emitter.LoadNumber(0); emitter.StoreSlot(index);
++            var loop = new X64Emitter.Label(); var end = new X64Emitter.Label();
++            emitter.Mark(loop);
++            emitter.LoadSlot(parent); emitter.ArrayLength();
++            emitter.Compare(ConditionalExpression.Operator.LT, index);
++            emitter.JumpIfFalse(end);
++            int first = emitter.SlotCount;
++            int value = fill;
++            if (!leaf)
++            {
++                EmitDimension(sizes, depth + 1, fill, fillTag);
++                value = emitter.NewSlot(); emitter.StoreSlot(value);
++            }
++            emitter.ArraySet(parent, index, value, leaf ? fillTag : 3);
++            emitter.ClearTemporariesSince(first);
++            emitter.LoadNumber(1); emitter.Binary("+", index); emitter.StoreSlot(index);
++            emitter.Jump(loop); emitter.Mark(end); emitter.LoadSlot(parent);
++        }
++
+         private static CompilerException BuiltinArity(string name, int count)
+         {
+             return new CompilerException("Native: '" + name + "' expects " + count + " argument(s).", 0);
+@@ -505,7 +610,7 @@ namespace STL.Compiler.Native
+             if (!assigned.Contains(name) || !variables.TryGetValue(name, out offset))
+                 throw new CompilerException("Native: variable '" + name + "' is not definitely assigned.", 0);
+             if (kinds[name] != ValueKind.Array)
+-                throw new CompilerException("Native: '" + name + "' is not a numeric array.", 0);
++                throw new CompilerException("Native: '" + name + "' is not an array.", 0);
+             emitter.LoadSlot(offset);
+         }
+ 
+@@ -517,10 +622,10 @@ namespace STL.Compiler.Native
+             RequireNumber(index);
+             int indexSlot = emitter.NewSlot();
+             emitter.StoreSlot(indexSlot);
+-            RequireNumber(value);
++            ValueKind kind = EmitExpression(value);
+             int valueSlot = emitter.NewSlot();
+             emitter.StoreSlot(valueSlot);
+-            emitter.ArraySet(arraySlot, indexSlot, valueSlot);
++            emitter.ArraySet(arraySlot, indexSlot, valueSlot, ArrayTag(kind));
+         }
+ 
+         private void EmitWrite(Expression expression, bool newline)
+@@ -844,7 +949,7 @@ namespace STL.Compiler.Native
+         private void RequireArray(Expression expression)
+         {
+             if (EmitExpression(expression) != ValueKind.Array)
+-                throw new CompilerException("Native: a numeric array is required.", 0);
++                throw new CompilerException("Native: an array is required.", 0);
+         }
+ 
+         private static void RejectRegister(string name)
+diff --git a/STL/Compiler/Native/README.md b/STL/Compiler/Native/README.md
+index 6311652..231675d 100644
+--- a/STL/Compiler/Native/README.md
++++ b/STL/Compiler/Native/README.md
+@@ -64,7 +64,7 @@ been executed on Windows during preparation of this patch.
+   or post-test condition, even if the loop is guaranteed to execute.
+   Changes between numeric, string and array types inside control flow are rejected;
+   straight-line reassignments remain supported.
+-- Top-level user functions with numeric, string and numeric-array arguments
++- Top-level user functions with numeric, string and array arguments
+   and return values, standalone calls, recursion, mutual recursion and
+   forward calls. For example:
+ 
+@@ -91,7 +91,7 @@ been executed on Windows during preparation of this patch.
+   Types are inferred at compile time from call sites. Each argument-type
+   combination gets a separate machine-code specialization (up to 256 per
+   program). For example, `function id(x) { return x }` accepts numbers,
+-  strings and numeric arrays at different call sites. Arrays are passed by
++  strings and arrays at different call sites. Arrays are passed by
+   reference; strings are immutable pointers. Returning a local heap array or
+   string is safe while it is reachable from an active root slot. Every return in a specialization must
+   have the same type, including implicit numeric zero if the function may
+@@ -100,39 +100,45 @@ been executed on Windows during preparation of this patch.
+   emitted or fully checked; duplicate declarations and invalid parameter
+   names are still rejected. Dynamic runtime type changes, mixed return types
+   and user-defined overload declarations are not supported.
+-- One-dimensional numeric arrays: `newArray(n)` allocates n uninitialized
+-  elements, `newArray()` creates an empty array, and `newArray(a,b,...)`
+-  initializes two or more numeric elements. `len(a)`, `a[i]`, `a[i] = x`,
+-  compound assignment, `arrGet(a,i)` and `arrSet(a,i,x)` are supported.
+-  `arrSet` returns the stored number. Copying an array variable copies its
+-  reference (aliases share element updates), not its contents.
+-  Array lengths and indices are truncated toward zero, consistent with the
+-  interpreter's numeric conversion. Invalid size/index, reading an unset
+-  element or allocation failure prints a runtime error and exits with code 2.
+-  Length is limited to 10,000,000 elements per array for this MVP.
+-  Arrays are allocated using the tracked native allocator (`calloc`/`free`).
+-  Elements use 16 bytes each plus an 8-byte array header and 16-byte GC header.
+-  Mixed or string elements, direct array output, multidimensional arrays,
+-  append and foreach are not supported.
+-- **Native heap collector (experimental).** All dynamic strings and numeric
+-  arrays are tracked by a linked list with a 16-byte allocation header. Each
+-  active STL function links its zero-initialized stack slots into a root-frame
+-  chain; caller arguments, local variables and intermediate results survive
+-  collection. At allocation safe points, the collector compares payload
+-  pointers against those slots and frees unreachable blocks using CRT `free`.
+-  Allocation pressure triggers a collection before the cumulative budget
++- Tagged mixed arrays: `newArray(n)` allocates n uninitialized elements,
++  `newArray()` creates an empty array, and `newArray(a,b,...)` initializes two
++  or more elements of any supported type (number, string, array). Element
++  assignment `a[i] = x` supports all three types; copying an array variable
++  shares its reference. `len(a)` returns its length. `a[i]` and `arrGet(a,i)`
++  read numeric elements, as before. Use native-only `arrGetString(a,i)` and
++  `arrGetArray(a,i)` to read other types explicitly; a type mismatch is a
++  runtime error rather than interpreting pointer bits as a number. All three
++  getters accept multiple indices, following nested arrays at each step.
++  `arrSet(a,i,...,x)` stores and returns x with its original type. The two
++  typed getters do not exist in the interpreter yet. `newNDArray(d1,...,dn)`
++  creates nested arrays with unset leaf elements, for 1..8 dimensions.
++  `newMatrix(rows,cols[,fill])` creates nested arrays with numeric zero or
++  the given fill value; `matrixGet`, `matrixSet`, `matrixRows`, `matrixCols`
++  are supported (matrixGet is numeric; use arrGetString for text).
++  Dimensions and indices truncate toward zero. Invalid sizes, indices,
++  uninitialized reads, wrong element types or failed allocation terminate
++  with runtime error and exit code 2. Each array is limited to 10,000,000
++  elements; the total tree size is limited by available memory. Array cells
++  are 16 bytes (64-bit value plus 64-bit type tag), plus an 8-byte array
++  header and a 16-byte GC allocation header. Direct array output, append,
++  foreach, automatic dynamic-type dispatch and matrix arithmetic remain unsupported.
++- **Native heap collector (experimental).** All dynamic strings and arrays
++  are tracked by a linked list with a 16-byte allocation header. Each active
++  STL function links its zero-initialized stack slots into a root-frame chain.
++  The collector conservatively matches root words to allocation pointers,
++  then traces string/array tagged cells in marked arrays to a fixed point.
++  Only unmarked blocks are freed, including unreachable reference cycles.
++  Allocation pressure triggers collection before the cumulative budget
+   reaches 8 MiB (each allocation is charged at least 128 KiB, so small-object
+   workloads collect about every 64 allocations). Statement temporaries are
+-  cleared after use. This is a conservative, nonmoving, single-threaded
+-  collector: numeric bit patterns matching pointers or still-present local
+-  slots can retain otherwise unused objects. The collector does not yet scan
+-  references embedded in heap objects; adding arrays of references or structs
+-  requires extending it first. No manual free, finalizers or compacting GC.
++  cleared after use. Numeric bit patterns in stack slots may conservatively
++  retain otherwise unused objects; numeric array cells are not traced.
++  This is a nonmoving, single-threaded collector; the fixed-point scan can
++  be expensive for large object graphs. No manual free or finalizers.
+   `gcLiveBytes()` reports tracked allocated bytes (including headers, excluding
+   static literals and CRT overhead). `gcCollect()` forces collection and
+-  returns the same statistic afterward. These two zero-argument diagnostics
+-  are native-only and do not change the interpreter. The statistic is not the
+-  Windows working-set size. The CRT may retain freed pages for reuse.
++  returns the same statistic afterward. Both diagnostics are native-only.
++  This statistic is not the Windows working-set size; the CRT may retain pages.
+ - Modules, graphics, simulated registers and bitwise operations remain unsupported. Unsupported nodes produce an error,
+   rather than fallback execution.
+ - Each variable and binary expression uses a stack slot. The stack frame is
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index f241655..0c2b393 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -325,8 +325,8 @@ namespace STL.Compiler.Native
+         }
+ 
+         // Array layout: uint64 length, then 16-byte cells (binary64 value,
+-        // uint64 initialized flag). A reference is carried bitwise in XMM0.
+-        // The CLR's null entries are represented by a clear initialized flag.
++        // uint64 type tag (0=unset, 1=number, 2=string, 3=array)). A reference is carried bitwise in XMM0.
++        // The CLR's null entries are represented by a zero type tag.
+         private void RuntimeCheck(byte condition, string message)
+         {
+             var ok = new Label();
+@@ -340,18 +340,24 @@ namespace STL.Compiler.Native
+             Mark(ok);
+         }
+ 
++        public void CheckArraySize()
++        {
++            Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax, xmm0
++            Emit(0x3D); Int32(10000000);
++            RuntimeCheck(0x86, "array size out of range (0..10000000)");
++        }
++
+         public void NewArray()
+         {
+             int sizeSlot = NewSlot();
+             StoreSlot(sizeSlot);
+-            Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax, xmm0
+-            Emit(0x3D); Int32(10000000); // cmp eax, max; unsigned rejects negatives/NaN
+-            RuntimeCheck(0x86, "array size out of range (0..10000000)"); // jbe
++            CheckArraySize();
+             Emit(0x48, 0xC1, 0xE0, 0x04); // shl rax, 4
+             Emit(0x48, 0x8D, 0x48, 0x08); // lea rcx, [rax+8]
+             CallRaw(heapAllocate);
+             Emit(0x48, 0x85, 0xC0); // test rax, rax
+             RuntimeCheck(0x85, "array allocation failed"); // jnz
++            Emit(0xC7, 0x40, 0xFC); Int32(2); // header flags: array
+             Emit(0x48, 0x89, 0xC2); // mov rdx, rax
+             LoadSlot(sizeSlot);
+             Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax, xmm0
+@@ -378,21 +384,23 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0x8D, 0x44, 0x02, 0x08); // lea rax, [rdx+rax+8]
+         }
+ 
+-        public void ArrayGet(int arraySlot)
++        public void ArrayGet(int arraySlot, int expectedTag = 1)
+         {
+             ArrayAddress(arraySlot);
+             Emit(0x48, 0x83, 0x78, 0x08, 0x00); // cmp qword [rax+8], 0
+             RuntimeCheck(0x85, "array element is not initialized"); // jne
++            Emit(0x48, 0x83, 0x78, 0x08, (byte)expectedTag);
++            RuntimeCheck(0x84, "array element type mismatch");
+             Emit(0xF2, 0x0F, 0x10, 0x00); // movsd xmm0, [rax]
+         }
+ 
+-        public void ArraySet(int arraySlot, int indexSlot, int valueSlot)
++        public void ArraySet(int arraySlot, int indexSlot, int valueSlot, int tag = 1)
+         {
+             LoadSlot(indexSlot);
+             ArrayAddress(arraySlot);
+             LoadSlot(valueSlot); // keep address in RAX, result in XMM0
+             Emit(0xF2, 0x0F, 0x11, 0x00); // movsd [rax], xmm0
+-            Emit(0x48, 0xC7, 0x40, 0x08); Int32(1); // mov qword [rax+8], 1
++            Emit(0x48, 0xC7, 0x40, 0x08); Int32(tag); // mov qword [rax+8], type tag
+         }
+ 
+         private void JumpCondition(byte condition, Label target)
+@@ -451,12 +459,11 @@ namespace STL.Compiler.Native
+             RaxToNumber();
+         }
+ 
+-        // Managed allocation header: next (8 bytes), total allocated size (8).
+-        // Payload begins at +16. Literal strings are static and never tracked.
+-        // Current heap objects contain no managed references: numeric arrays and
+-        // immutable UTF-8 strings. Thus exact payload matches in root slots are
+-        // sufficient for reachability. Numeric bits may conservatively keep an
+-        // object alive; they are never dereferenced as a pointer.
++        // Header: next (8), total size (uint32), flags (uint32).
++        // Flags: bit 0 = mark, bit 1 = array. Strings have no outgoing
++        // references. Array cells tagged string/array are traced; literal
++        // strings do not appear in the allocation list. Mark to a fixed
++        // point before sweeping, so unreachable cycles are reclaimed.
+         public void EmitHeapRuntime()
+         {
+             EmitAllocator();
+@@ -502,37 +509,70 @@ namespace STL.Compiler.Native
+         {
+             Mark(heapCollect);
+             BeginFrame(false);
+-            int link = NewSlot();
+-            var next = new Label(); var frame = new Label(); var scan = new Label();
+-            var nextFrame = new Label(); var live = new Label(); var dead = new Label(); var done = new Label();
+-            Emit(0x48, 0x8D, 0x05); DataReference(PeWriter.GcObjects);
+-            Emit(0x48, 0x89, 0x84, 0x24); Int32(link); // pointer to link being examined
+-            Mark(next);
+-            Emit(0x48, 0x8B, 0x84, 0x24); Int32(link);
+-            Emit(0x48, 0x8B, 0x08); // rcx = allocation header
+-            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, done);
+-            Emit(0x48, 0x8D, 0x51, 0x10); // rdx = payload
++            int link = NewSlot(); int changed = NewSlot();
++            var pass = new Label(); var candidate = new Label(); var frame = new Label(); var scan = new Label();
++            var nextFrame = new Label(); var mark = new Label(); var advance = new Label(); var passEnd = new Label();
++            var heapScan = new Label(); var owner = new Label(); var cell = new Label(); var nextCell = new Label(); var nextOwner = new Label();
++            var sweep = new Label(); var keep = new Label(); var done = new Label();
++            // RCX = candidate header, RDX = candidate payload. No calls in mark phase.
++            Mark(pass);
++            Emit(0x48, 0xC7, 0x84, 0x24); Int32(changed); Int32(0);
++            Emit(0x48, 0x8B, 0x0D); DataReference(PeWriter.GcObjects);
++            Mark(candidate);
++            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, passEnd);
++            Emit(0xF6, 0x41, 0x0C, 0x01); JumpCondition(0x85, advance); // already marked
++            Emit(0x48, 0x8D, 0x51, 0x10);
+             Emit(0x4C, 0x8B, 0x05); DataReference(PeWriter.GcFrames);
+             Mark(frame);
+-            Emit(0x4D, 0x85, 0xC0); JumpCondition(0x84, dead);
+-            Emit(0x4D, 0x8D, 0x48, 0x10); // r9 = first root slot
+-            Emit(0x4D, 0x8B, 0x50, 0x08); // r10 = exclusive end
++            Emit(0x4D, 0x85, 0xC0); JumpCondition(0x84, heapScan);
++            Emit(0x4D, 0x8D, 0x48, 0x10);
++            Emit(0x4D, 0x8B, 0x50, 0x08);
+             Mark(scan);
+             Emit(0x4D, 0x39, 0xD1); JumpCondition(0x83, nextFrame);
+-            Emit(0x49, 0x39, 0x11); JumpCondition(0x84, live); // cmp [r9],rdx
++            Emit(0x49, 0x39, 0x11); JumpCondition(0x84, mark);
+             Emit(0x49, 0x83, 0xC1, 0x08); Jump(scan);
+             Mark(nextFrame);
+-            Emit(0x4D, 0x8B, 0x00); Jump(frame); // previous frame
+-            Mark(live);
+-            Emit(0x48, 0x89, 0x8C, 0x24); Int32(link); // next link is header->next
+-            Jump(next);
+-            Mark(dead);
+-            Emit(0x48, 0x8B, 0x11); // rdx = header->next
+-            Emit(0x48, 0x89, 0x10); // unlink before free
+-            Emit(0x48, 0x8B, 0x51, 0x08);
++            Emit(0x4D, 0x8B, 0x00); Jump(frame);
++            Mark(heapScan);
++            Emit(0x4C, 0x8B, 0x05); DataReference(PeWriter.GcObjects);
++            Mark(owner);
++            Emit(0x4D, 0x85, 0xC0); JumpCondition(0x84, advance);
++            Emit(0x41, 0x83, 0x78, 0x0C, 0x03); JumpCondition(0x85, nextOwner); // marked array only
++            Emit(0x4D, 0x8B, 0x50, 0x10); // r10 = length
++            Emit(0x4D, 0x8D, 0x48, 0x18); // r9 = first cell
++            Mark(cell);
++            Emit(0x4D, 0x85, 0xD2); JumpCondition(0x84, nextOwner);
++            Emit(0x49, 0x83, 0x79, 0x08, 0x02); JumpCondition(0x82, nextCell); // unset/number
++            Emit(0x49, 0x39, 0x11); JumpCondition(0x84, mark);
++            Mark(nextCell);
++            Emit(0x49, 0x83, 0xC1, 0x10);
++            Emit(0x49, 0xFF, 0xCA); Jump(cell);
++            Mark(nextOwner);
++            Emit(0x4D, 0x8B, 0x00); Jump(owner);
++            Mark(mark);
++            Emit(0x83, 0x49, 0x0C, 0x01); // or flags, 1
++            Emit(0x48, 0xC7, 0x84, 0x24); Int32(changed); Int32(1);
++            Mark(advance);
++            Emit(0x48, 0x8B, 0x09); Jump(candidate);
++            Mark(passEnd);
++            Emit(0x48, 0x83, 0xBC, 0x24); Int32(changed); Emit(0x00);
++            JumpCondition(0x85, pass);
++            // Sweep only after reachability has converged.
++            Emit(0x48, 0x8D, 0x05); DataReference(PeWriter.GcObjects);
++            Emit(0x48, 0x89, 0x84, 0x24); Int32(link);
++            Mark(sweep);
++            Emit(0x48, 0x8B, 0x84, 0x24); Int32(link);
++            Emit(0x48, 0x8B, 0x08);
++            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, done);
++            Emit(0xF6, 0x41, 0x0C, 0x01); JumpCondition(0x85, keep);
++            Emit(0x48, 0x8B, 0x11);
++            Emit(0x48, 0x89, 0x10);
++            Emit(0x8B, 0x51, 0x08); // size only, not flags
+             Emit(0x48, 0x29, 0x15); DataReference(PeWriter.GcLive);
+-            CallImport(PeWriter.FreeIat); // RCX = header; never free a literal
+-            Jump(next);
++            CallImport(PeWriter.FreeIat); Jump(sweep);
++            Mark(keep);
++            Emit(0x83, 0x61, 0x0C, 0xFE); // clear mark, preserve array flag
++            Emit(0x48, 0x89, 0x8C, 0x24); Int32(link); Jump(sweep);
+             Mark(done);
+             Emit(0x31, 0xC0);
+             Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcBudget);
+diff --git a/tests/NativeCompilerSmoke.ps1 b/tests/NativeCompilerSmoke.ps1
+index e2b7326..13d197d 100644
+--- a/tests/NativeCompilerSmoke.ps1
++++ b/tests/NativeCompilerSmoke.ps1
+@@ -128,7 +128,7 @@ try {
+     Test-Program 'array-uninitialized' 'a = newArray(2) writeln a[0]' 'STL runtime error: array element is not initialized' 2
+     Test-Program 'array-negative-size' 'a = newArray(-1)' 'STL runtime error: array size out of range (0..10000000)' 2
+     Test-Program 'array-large-size' 'a = newArray(10000001)' 'STL runtime error: array size out of range (0..10000000)' 2
+-    Test-Rejected 'array-string-element' 'a = newArray(2) a[0] = "text"'
++    Test-Program 'array-string-element' 'a = newArray(2) a[0] = "text" writeln arrGetString(a,0)' 'text'
+     Test-Rejected 'array-not-number' 'a = newArray(2) writeln a + 1'
+     Test-Rejected 'array-print' 'a = newArray(2) writeln a'
+     Test-Rejected 'array-invalid-type' 'a = 2 writeln a[0]'
+@@ -192,6 +192,29 @@ try {
+     Test-Program 'gc-condition-temporary' 'if ("a" + "b") == "ab" { writeln gcCollect() }' '0'
+     Test-Rejected 'gc-invalid-arity' 'writeln gcCollect(1)'
+     Test-Rejected 'gc-live-invalid-arity' 'writeln gcLiveBytes(1)'
++    Test-Program 'mixed-values' 'a = newArray(7, "STL", newArray(4,5)) writeln a[0] writeln arrGetString(a,1) writeln arrGet(a,2,1)' "7`nSTL`n5"
++    Test-Program 'mixed-store-return' 'a = newArray(2) writeln arrSet(a,0,"abc") writeln arrGetString(a,0) a[0] = 12 writeln a[0]' "abc`nabc`n12"
++    Test-Program 'mixed-nested-alias' 'a = newArray(2,3) b = newArray(1) b[0] = a c = arrGetArray(b,0) c[1] = 8 writeln arrGet(b,0,1)' '8'
++    Test-Program 'mixed-string-index' 'a = newArray(1,"abc") s = arrGetString(a,1) writeln s[1]' 'b'
++    Test-Program 'mixed-typed-function' 'function get(a) { return arrGetString(a,0) } a = newArray("ok",2) writeln get(a)' 'ok'
++    Test-Program 'mixed-array-function' 'function get(a) { return arrGetArray(a,0) } a = newArray(newArray(8,9),0) b = get(a) writeln b[1]' '9'
++    Test-Program 'matrix-zero' 'm = newMatrix(2,3) writeln matrixRows(m) writeln matrixCols(m) writeln matrixGet(m,1,2)' "2`n3`n0"
++    Test-Program 'matrix-fill' 'm = newMatrix(2,3,9) matrixSet(m,1,2,7) writeln matrixGet(m,0,2) writeln arrGet(m,1,2)' "9`n7"
++    Test-Program 'matrix-string-fill' 'm = newMatrix(2,2,"x") arrSet(m,1,0,"y") writeln arrGetString(m,0,0) writeln arrGetString(m,1,0)' "x`ny"
++    Test-Program 'matrix-empty' 'm = newMatrix(0,3) writeln matrixRows(m) writeln matrixCols(m)' "0`n0"
++    Test-Program 'ndarray-three' 'a = newNDArray(2,3,4) arrSet(a,1,2,3,42) writeln arrGet(a,1,2,3) b = arrGetArray(a,1,2) writeln len(b)' "42`n4"
++    Test-Program 'ndarray-one' 'a = newNDArray(3) a[2] = 5 writeln a[2]' '5'
++    Test-Program 'ndarray-unset' 'a = newNDArray(2,2) writeln arrGet(a,1,1)' 'STL runtime error: array element is not initialized' 2
++    Test-Program 'ndarray-invalid-deeper' 'a = newNDArray(0,-1)' 'STL runtime error: array size out of range (0..10000000)' 2
++    Test-Program 'mixed-wrong-type' 'a = newArray(1,"x") writeln a[1]' 'STL runtime error: array element type mismatch' 2
++    Test-Program 'mixed-wrong-intermediate' 'a = newArray(1,2) writeln arrGet(a,0,0)' 'STL runtime error: array element type mismatch' 2
++    Test-Program 'gc-heap-reference' 'a = newArray(1) a[0] = "ab" + "cd" gcCollect() writeln arrGetString(a,0) a = 0 writeln gcCollect()' "abcd`n0"
++    Test-Program 'gc-nested-reference' 'a = newArray(1) a[0] = newArray(7,8) gcCollect() writeln arrGet(a,0,1) a = 0 writeln gcCollect()' "8`n0"
++    Test-Program 'gc-cycle' 'a = newArray(1) b = newArray(1) a[0] = b b[0] = a b = 0 writeln gcCollect() a = 0 writeln gcCollect()' "80`n0"
++    Test-Program 'gc-replace-element' 'a = newArray(1) a[0] = "a" + "b" a[0] = 7 writeln gcCollect() writeln a[0] a = 0 writeln gcCollect()' "40`n7`n0"
++    Test-Program 'gc-matrix-pressure' 'm = newMatrix(100,2,"a" + "b") gcCollect() writeln arrGetString(m,99,1) m = 0 writeln gcCollect()' "ab`n0"
++    Test-Rejected 'ndarray-no-dimensions' 'a = newNDArray()'
++    Test-Rejected 'matrix-arity' 'm = newMatrix(2)'
+     Write-Host 'Native compiler smoke tests passed.'
+ }
+ finally { Remove-Item $temp -Recurse -Force }

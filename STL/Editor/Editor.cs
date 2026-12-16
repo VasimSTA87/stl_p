@@ -45,7 +45,7 @@ namespace STL.Editor
         public Editor()
         {
             Text = "STL Editor";
-            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            Icon = Resource.stl_black_pic;
             Width = 1000;
             Height = 700;
             StartPosition = FormStartPosition.CenterScreen;
@@ -89,6 +89,7 @@ namespace STL.Editor
             fileMenu.DropDownItems.Add(exitItem);
 
             var runItem = new ToolStripMenuItem("Запуск", null, RunCode);
+            buildProject.DropDownItems.Add(new ToolStripMenuItem("Native EXE (STL x64, experimental)...", null, CompileToOwnNative));
             buildProject.DropDownItems.Add(new ToolStripMenuItem("Компилировать в LLVM IR...", null, CompileToLlvm));
             buildProject.DropDownItems.Add(new ToolStripMenuItem("Собрать native EXE через Clang...", null, CompileToNative));
             var editMenu = new ToolStripMenuItem("Редактирование");
@@ -269,6 +270,34 @@ namespace STL.Editor
                 outputBox.Text = result.IsSuccess
                     ? "Native EXE сохранён: " + result.OutputPath
                     : "Native compilation error" + Environment.NewLine + FormatCompilerError(result.Error);
+            }
+        }
+
+        private void CompileToOwnNative(object sender, EventArgs e)
+        {
+            using (var dialog = new SaveFileDialog())
+            {
+                dialog.Filter = "Executable files (*.exe)|*.exe";
+                dialog.DefaultExt = "exe";
+                dialog.FileName = string.IsNullOrEmpty(currentFile)
+                    ? "program.exe"
+                    : Path.GetFileNameWithoutExtension(currentFile) + ".exe";
+                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+                try
+                {
+                    string baseDirectory = !string.IsNullOrEmpty(projectDirectory)
+                        ? projectDirectory
+                        : (!string.IsNullOrEmpty(currentFile)
+                            ? Path.GetDirectoryName(currentFile)
+                            : AppDomain.CurrentDomain.BaseDirectory);
+                    STL.Compiler.Native.NativeCompiler.CompileToFileInProject(
+                        codeBox.Text, dialog.FileName, baseDirectory, currentFile);
+                    outputBox.Text = "STL native EXE: " + dialog.FileName;
+                }
+                catch (Exception exception)
+                {
+                    outputBox.Text = "STL native compilation error" + Environment.NewLine + exception.Message;
+                }
             }
         }
 

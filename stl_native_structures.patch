@@ -1,0 +1,301 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index f6796de..26f008d 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -231,6 +231,17 @@ namespace STL.Compiler.Native
+             return true;
+         }
+ 
++        // The parser's struct and enum declarations are named field tables,
++        // not first-class values. A dot cannot occur in a variable identifier.
++        // The trailing dot denotes an existing (possibly empty) structure.
++        private static string StructureKey(string name) { return name + "."; }
++        private static string FieldKey(string name, string field) { return StructureKey(name) + field; }
++
++        private static CompilerException StructureError(string message)
++        {
++            return new CompilerException("Native: " + message, 0);
++        }
++
+         private void InferStatement(Statement statement, Dictionary<string, ValueKind?> locals, FunctionInfo function)
+         {
+             var block = statement as BlockStatement;
+@@ -239,6 +250,30 @@ namespace STL.Compiler.Native
+                 foreach (Statement child in block.NativeStatements) InferStatement(child, locals, function);
+                 return;
+             }
++            var structure = statement as StructAssigmentStatement;
++            if (structure != null)
++            {
++                if (function != null) throw StructureError("structure declarations inside functions are not supported.");
++                string marker = StructureKey(structure.NativeName);
++                if (locals.ContainsKey(marker)) throw StructureError("duplicate structure '" + structure.NativeName + "'.");
++                // Evaluate all initializers before publishing any fields, like Structures.SetStructure.
++                var initializers = new Dictionary<string, ValueKind?>(StringComparer.Ordinal);
++                foreach (string field in structure.NativeFields)
++                    initializers.Add(FieldKey(structure.NativeName, field), InferExpression(structure.NativeInitializers[field], locals));
++                locals.Add(marker, ValueKind.Number);
++                foreach (var pair in initializers) locals.Add(pair.Key, pair.Value);
++                return;
++            }
++            var fieldAssignment = statement as StructValueAssigmentStatement;
++            if (fieldAssignment != null)
++            {
++                if (function != null) throw StructureError("global structure access inside functions is not supported.");
++                if (!locals.ContainsKey(StructureKey(fieldAssignment.NativeStructureName)))
++                    throw StructureError("structure '" + fieldAssignment.NativeStructureName + "' is not definitely declared.");
++                locals[FieldKey(fieldAssignment.NativeStructureName, fieldAssignment.NativeFieldName)] =
++                    InferExpression(fieldAssignment.NativeExpression, locals);
++                return;
++            }
+             var assignment = statement as AssigmentStatement;
+             if (assignment != null)
+             {
+@@ -320,6 +355,15 @@ namespace STL.Compiler.Native
+                 if (literal.NativeValue is StringValue) return ValueKind.String;
+                 throw new CompilerException("Native: unsupported literal type.", 0);
+             }
++            var field = expression as StructureExpression;
++            if (field != null)
++            {
++                string key = FieldKey(field.NativeStructureName, field.NativeFieldName);
++                ValueKind? kind;
++                if (!locals.TryGetValue(key, out kind))
++                    throw StructureError("field '" + key + "' is not definitely assigned (global structures cannot be accessed inside functions yet).");
++                return kind;
++            }
+             var variable = expression as VariableExpression;
+             if (variable != null)
+             {
+@@ -646,6 +690,45 @@ namespace STL.Compiler.Native
+             if (!(statement is BlockStatement)) emitter.ClearTemporariesSince(first);
+         }
+ 
++        private void StoreNamedValue(string name, ValueKind kind)
++        {
++            if (controlDepth > 0 && variables.ContainsKey(name) && kinds[name] != kind)
++                throw new CompilerException("Native MVP: variable or field '" + name + "' cannot change type inside control flow.", 0);
++            kinds[name] = kind;
++            int offset;
++            if (!variables.TryGetValue(name, out offset))
++            {
++                offset = emitter.NewVariableSlot();
++                variables.Add(name, offset);
++            }
++            emitter.StoreSlot(offset);
++            assigned.Add(name);
++        }
++
++        private void EmitStructure(StructAssigmentStatement structure)
++        {
++            if (returnTarget != null || controlDepth != 0)
++                throw StructureError("structures and enums must be declared outside functions and control flow.");
++            string marker = StructureKey(structure.NativeName);
++            if (assigned.Contains(marker)) throw StructureError("duplicate structure '" + structure.NativeName + "'.");
++            var slots = new List<int>();
++            var types = new List<ValueKind>();
++            foreach (string field in structure.NativeFields)
++            {
++                types.Add(EmitExpression(structure.NativeInitializers[field]));
++                int slot = emitter.NewSlot();
++                emitter.StoreSlot(slot);
++                slots.Add(slot);
++            }
++            // Temporary roots keep early initializers live across calls/GC in later ones.
++            assigned.Add(marker);
++            for (int i = 0; i < slots.Count; i++)
++            {
++                emitter.LoadSlot(slots[i]);
++                StoreNamedValue(FieldKey(structure.NativeName, structure.NativeFields[i]), types[i]);
++            }
++        }
++
+         private void EmitStatementCore(Statement statement)
+         {
+             var block = statement as BlockStatement;
+@@ -679,24 +762,23 @@ namespace STL.Compiler.Native
+                 EmitArraySet(arrayAssignment.NativeIndex, arrayAssignment.NativeExpression);
+                 return;
+             }
++            var structure = statement as StructAssigmentStatement;
++            if (structure != null) { EmitStructure(structure); return; }
++            var fieldAssignment = statement as StructValueAssigmentStatement;
++            if (fieldAssignment != null)
++            {
++                if (returnTarget != null || !assigned.Contains(StructureKey(fieldAssignment.NativeStructureName)))
++                    throw StructureError("structure '" + fieldAssignment.NativeStructureName + "' is not definitely declared in this scope.");
++                string key = FieldKey(fieldAssignment.NativeStructureName, fieldAssignment.NativeFieldName);
++                StoreNamedValue(key, EmitExpression(fieldAssignment.NativeExpression));
++                return;
++            }
+             var assignment = statement as AssigmentStatement;
+             if (assignment != null)
+             {
+                 string name = assignment.NativeVariable;
+                 RejectRegister(name);
+-                ValueKind kind = EmitExpression(assignment.NativeExpression);
+-                if (controlDepth > 0 && variables.ContainsKey(name) &&
+-                    kinds[name] != kind)
+-                    throw new CompilerException("Native MVP: variable '" + name + "' cannot change type inside control flow.", 0);
+-                kinds[name] = kind;
+-                int offset;
+-                if (!variables.TryGetValue(name, out offset))
+-                {
+-                    offset = emitter.NewVariableSlot();
+-                    variables.Add(name, offset);
+-                }
+-                emitter.StoreSlot(offset);
+-                assigned.Add(name);
++                StoreNamedValue(name, EmitExpression(assignment.NativeExpression));
+                 return;
+             }
+             var write = statement as WriteStatement;
+@@ -868,6 +950,16 @@ namespace STL.Compiler.Native
+                 throw new CompilerException("Native MVP: unsupported literal type " +
+                     (literal.NativeValue == null ? "null" : literal.NativeValue.GetType().Name) + ".", 0);
+             }
++            var field = expression as StructureExpression;
++            if (field != null)
++            {
++                string key = FieldKey(field.NativeStructureName, field.NativeFieldName);
++                int slot;
++                if (!assigned.Contains(key) || !variables.TryGetValue(key, out slot))
++                    throw StructureError("field '" + key + "' is not definitely assigned.");
++                emitter.LoadSlot(slot);
++                return kinds[key];
++            }
+             var variable = expression as VariableExpression;
+             if (variable != null)
+             {
+diff --git a/STL/Compiler/Native/README.md b/STL/Compiler/Native/README.md
+index 231675d..37bc8e3 100644
+--- a/STL/Compiler/Native/README.md
++++ b/STL/Compiler/Native/README.md
+@@ -105,12 +105,12 @@ been executed on Windows during preparation of this patch.
+   or more elements of any supported type (number, string, array). Element
+   assignment `a[i] = x` supports all three types; copying an array variable
+   shares its reference. `len(a)` returns its length. `a[i]` and `arrGet(a,i)`
+-  read numeric elements, as before. Use native-only `arrGetString(a,i)` and
++  read numeric elements, as before. Use `arrGetString(a,i)` and
+   `arrGetArray(a,i)` to read other types explicitly; a type mismatch is a
+   runtime error rather than interpreting pointer bits as a number. All three
+   getters accept multiple indices, following nested arrays at each step.
+   `arrSet(a,i,...,x)` stores and returns x with its original type. The two
+-  typed getters do not exist in the interpreter yet. `newNDArray(d1,...,dn)`
++  typed getters are also available in the interpreter with the array compatibility patch. `newNDArray(d1,...,dn)`
+   creates nested arrays with unset leaf elements, for 1..8 dimensions.
+   `newMatrix(rows,cols[,fill])` creates nested arrays with numeric zero or
+   the given fill value; `matrixGet`, `matrixSet`, `matrixRows`, `matrixCols`
+@@ -139,6 +139,18 @@ been executed on Windows during preparation of this patch.
+   static literals and CRT overhead). `gcCollect()` forces collection and
+   returns the same statistic afterward. Both diagnostics are native-only.
+   This statistic is not the Windows working-set size; the CRT may retain pages.
++- Named `struct` and `enum` declarations use the existing parser. Fields
++  are persistent, GC-rooted slots distinct from ordinary variables. Numeric,
++  string and array fields support reads, updates, new fields, and use as
++  function arguments/results (pass the field value, not the whole structure).
++  Initializers are evaluated in order before the structure becomes visible.
++  Existing fields can be updated inside branches and loops without changing
++  their type there; new fields must be definitely assigned before reading.
++  Declarations must be outside functions, conditions and loops. Global field
++  access from inside a function, nested structures, first-class structure
++  values and dynamic field names are not implemented. The interpreter's
++  existing named structures are not first-class values either. Enums are
++  mutable named fields, like in the interpreter.
+ - Modules, graphics, simulated registers and bitwise operations remain unsupported. Unsupported nodes produce an error,
+   rather than fallback execution.
+ - Each variable and binary expression uses a stack slot. The stack frame is
+diff --git a/STL/Expressions/StructureExpression.cs b/STL/Expressions/StructureExpression.cs
+index c2d7306..d710691 100644
+--- a/STL/Expressions/StructureExpression.cs
++++ b/STL/Expressions/StructureExpression.cs
+@@ -5,6 +5,8 @@ namespace STL.Expressions
+     {
+         private readonly string structureName;
+         private readonly string valueName;
++        internal string NativeStructureName { get { return structureName; } }
++        internal string NativeFieldName { get { return valueName; } }
+ 
+         public StructureExpression(string name, string variable)
+         {
+diff --git a/STL/Statements/StructAssigmentStatement.cs b/STL/Statements/StructAssigmentStatement.cs
+index e694654..85bfa5d 100644
+--- a/STL/Statements/StructAssigmentStatement.cs
++++ b/STL/Statements/StructAssigmentStatement.cs
+@@ -10,6 +10,9 @@ namespace STL.Statements
+         private readonly List<string> names;
+         private readonly Dictionary<string, Expression> expressions;
+         private readonly AccessModifier accessModifier;
++        internal string NativeName { get { return structName; } }
++        internal IList<string> NativeFields { get { return names; } }
++        internal IDictionary<string, Expression> NativeInitializers { get { return expressions; } }
+ 
+         public StructAssigmentStatement(string structName, List<string> names, Dictionary<string, Expression> valueses, AccessModifier accessModifier = AccessModifier.Private)
+         {
+diff --git a/STL/Statements/StructValueAssigmentStatement.cs b/STL/Statements/StructValueAssigmentStatement.cs
+index 55dc34b..f035c87 100644
+--- a/STL/Statements/StructValueAssigmentStatement.cs
++++ b/STL/Statements/StructValueAssigmentStatement.cs
+@@ -8,6 +8,9 @@ namespace STL.Statements
+         private readonly string structName;
+         private readonly string valuesName;
+         private readonly Expression expression;
++        internal string NativeStructureName { get { return structName; } }
++        internal string NativeFieldName { get { return valuesName; } }
++        internal Expression NativeExpression { get { return expression; } }
+ 
+         public StructValueAssigmentStatement(string structName, string valuesName, Expression expression)
+         {
+diff --git a/tests/NativeCompilerSmoke.ps1 b/tests/NativeCompilerSmoke.ps1
+index 13d197d..7b304f5 100644
+--- a/tests/NativeCompilerSmoke.ps1
++++ b/tests/NativeCompilerSmoke.ps1
+@@ -58,6 +58,20 @@ function Test-Rejected([string] $name, [string] $source) {
+     if (-not $rejected -or (Test-Path $exe)) { throw "$name : expected a compiler error and no EXE" }
+     Write-Host "PASS $name (rejected)"
+ }
++# Compare the same program and expected output in both execution modes.
++# StlExecutionService resets named structures on each invocation.
++function Test-StructureParity([string] $name, [string] $source, [string] $expected) {
++    Test-Program $name $source $expected
++    $serviceType = $assembly.GetType('STL.Editor.StlExecutionService', $true)
++    $service = [Activator]::CreateInstance($serviceType, $true)
++    $result = $serviceType.GetMethod('Execute').Invoke($service, [object[]] @($source, $temp, '<main>'))
++    $resultType = $result.GetType()
++    $errorValue = $resultType.GetProperty('Error').GetValue($result, $null)
++    if ($null -ne $errorValue) { throw "$name : interpreter error: $errorValue" }
++    $actual = $resultType.GetProperty('Output').GetValue($result, $null).Replace("`r`n", "`n").TrimEnd([char]10)
++    if ($actual -cne $expected) { throw "$name : interpreter expected '$expected', got '$actual'" }
++    Write-Host "PASS $name (interpreter parity)"
++}
+ try {
+     Test-Program 'numeric' "a = 1`nb = a + 2`nwriteln b" '3'
+     Test-Program 'precedence' "a = 8`nb = (a - 2) * 3 / 2`nwriteln b" '9'
+@@ -215,6 +229,27 @@ try {
+     Test-Program 'gc-matrix-pressure' 'm = newMatrix(100,2,"a" + "b") gcCollect() writeln arrGetString(m,99,1) m = 0 writeln gcCollect()' "ab`n0"
+     Test-Rejected 'ndarray-no-dimensions' 'a = newNDArray()'
+     Test-Rejected 'matrix-arity' 'm = newMatrix(2)'
++    Test-StructureParity 'struct-basic' 'struct Person { name = "STL" age = 19 } writeln Person.name writeln Person.age Person.age = Person.age + 1 writeln Person.age' "STL`n19`n20"
++    Test-StructureParity 'struct-empty-new-field' 'struct S {} S.x = 8 writeln S.x' '8'
++    Test-StructureParity 'struct-separate-namespaces' 'S = 5 struct S { x = 7 } struct T { x = 9 } writeln S writeln S.x writeln T.x' "5`n7`n9"
++    Test-StructureParity 'struct-enum' 'enum State { Ready, Busy, Done = 10, Failed } writeln State.Ready writeln State.Busy writeln State.Done writeln State.Failed' "0`n1`n10`n11"
++    Test-StructureParity 'struct-fields-loop' 'struct S { n = 0 } for i = 0 i < 5 i++ { S.n = S.n + i } writeln S.n' '10'
++    Test-StructureParity 'struct-branch-field' 'struct S {} if 1 { S.x = 7 } else { S.x = 8 } writeln S.x' '7'
++    Test-StructureParity 'struct-change-type' 'struct S { x = 2 } S.x = "ok" writeln S.x' 'ok'
++    Test-StructureParity 'struct-array-alias' 'struct S { a = newArray(2,3) } b = S.a b[1] = 7 writeln arrGet(S.a,1)' '7'
++    Test-StructureParity 'struct-field-argument' 'function twice(x) { return x + x } struct S { x = "a" } writeln twice(S.x)' 'aa'
++    Test-StructureParity 'struct-initializer-call' 'function make(n) { return n + 1 } struct S { n = make(8) } writeln S.n' '9'
++    Test-Program 'struct-gc-roots' 'struct S { a = newArray(7,8) t = "a" + "b" } gcCollect() writeln arrGet(S.a,1) writeln S.t S.a = 0 S.t = 0 writeln gcCollect()' "8`nab`n0"
++    Test-Program 'struct-initializer-gc' 'function collect() { gcCollect() return 1 } struct S { a = "a" + "b" n = collect() } writeln S.a writeln S.n' "ab`n1"
++    Test-Rejected 'struct-duplicate' 'struct S {} struct S {}'
++    Test-Rejected 'struct-unknown' 'S.x = 1'
++    Test-Rejected 'struct-missing-field' 'struct S {} writeln S.x'
++    Test-Rejected 'struct-not-yet-visible' 'struct S { x = 1 y = S.x }'
++    Test-Rejected 'struct-maybe-field' 'struct S {} if 0 { S.x = 2 } writeln S.x'
++    Test-Rejected 'struct-loop-declaration' 'while 0 { struct S {} }'
++    Test-Rejected 'struct-function-declaration' 'function f() { struct S {} } f()'
++    Test-Rejected 'struct-function-global' 'struct S { x = 1 } function f() { return S.x } writeln f()'
++    Test-Rejected 'struct-control-type-change' 'struct S { x = 1 } if 1 { S.x = "a" }'
+     Write-Host 'Native compiler smoke tests passed.'
+ }
+ finally { Remove-Item $temp -Recurse -Force }

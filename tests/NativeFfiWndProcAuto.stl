@@ -1,0 +1,36 @@
+// Hidden window; synchronous message delivery and collector-root test.
+extern("autoWndRegister", "user32.dll", "RegisterClassW", "u32", "windowclass")
+extern("autoWndModule", "kernel32.dll", "GetModuleHandleW", "handle", "nullptr")
+extern("autoWndCreate", "user32.dll", "CreateWindowExW", "handle", "u32", "utf16", "utf16", "u32", "i32", "i32", "i32", "i32", "handle", "handle", "handle", "nullptr")
+extern("autoWndSend", "user32.dll", "SendMessageW", "i64", "handle", "u32", "handle", "i64")
+extern("autoWndDestroy", "user32.dll", "DestroyWindow", "i32", "handle")
+extern("autoWndUnregister", "user32.dll", "UnregisterClassW", "i32", "utf16", "handle")
+
+function autoWndProc(hwnd message wParam lParam) {
+    if message == 32769 {
+        local = newArray(10, 20)
+        gcCollect()
+        writeln hwnd > 0
+        writeln wParam
+        writeln lParam
+        writeln local[1]
+        return 1
+    }
+    return 0
+}
+autoWndInstance = autoWndModule(0)
+autoWndAtom = autoWndRegister("autoWndProc")
+writeln autoWndAtom > 0
+if autoWndAtom != 0 {
+    autoWnd = autoWndCreate(0, "STL_autoWndProc", "Hidden STL test", 0, 0, 0, 100, 100, 0, 0, autoWndInstance, 0)
+    writeln autoWnd > 0
+    if autoWnd != 0 {
+        outer = newArray(1, 2)
+        writeln autoWndSend(autoWnd, 0, 0, 0) // WM_NULL: default, no STL callback
+        writeln autoWndSend(autoWnd, 32769, 42, 7)
+        gcCollect()
+        writeln outer[1]
+        writeln autoWndDestroy(autoWnd)
+    }
+    writeln autoWndUnregister("STL_autoWndProc", autoWndInstance)
+}

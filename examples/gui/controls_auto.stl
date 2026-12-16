@@ -1,0 +1,47 @@
+// Hidden desktop test, no interaction required.
+import stlgui stl
+function controlsAutoProc(hwnd message wParam lParam) { return 0 }
+atom = guiRegister("controlsAutoProc")
+writeln atom != 0
+if atom != 0 {
+    win = guiWindow("controlsAutoProc", "Hidden controls test", 0, 0, 400, 300)
+    writeln win != 0
+    if win != 0 {
+        edit = guiEdit(win, 101, "STL", 0, 0, 120, 25)
+        check = guiCheckBox(win, 102, "Check", 0, 30, 120, 25)
+        list = guiListBox(win, 103, 0, 60, 120, 100)
+        combo = guiComboBox(win, 104, 130, 60, 120, 100)
+        writeln edit != 0 && check != 0 && list != 0 && combo != 0
+        if edit != 0 && check != 0 && list != 0 && combo != 0 {
+            writeln guiGetText(edit)
+            guiSetText(edit, "Привіт")
+            writeln guiGetText(edit) == "Привіт"
+            guiSetText(edit, "")
+            writeln len(guiGetText(edit))
+            writeln guiControl(win, 101) == edit
+            writeln guiChecked(check)
+            guiSetChecked(check, 1)
+            writeln guiChecked(check)
+            writeln guiListAdd(list, "A")
+            writeln guiListAdd(list, "B")
+            writeln guiListCount(list)
+            guiListSelect(list, 1)
+            writeln guiListSelected(list)
+            writeln guiComboAdd(combo, "A")
+            writeln guiComboAdd(combo, "B")
+            writeln guiComboCount(combo)
+            guiComboSelect(combo, 1)
+            writeln guiComboSelected(combo)
+        }
+        menu = guiMenu()
+        writeln menu != 0
+        if menu != 0 {
+            writeln guiMenuItem(menu, 201, "Exit") != 0
+            attached = guiAttachMenu(win, menu)
+            writeln attached != 0
+            if attached == 0 { guiDestroyMenu(menu) }
+        }
+        writeln guiClose(win) != 0
+    }
+    writeln guiUnregister("controlsAutoProc") != 0
+}

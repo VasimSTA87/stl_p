@@ -1,0 +1,693 @@
+diff --git a/STL/Statements/BlockStatement.cs b/STL/Statements/BlockStatement.cs
+--- a/STL/Statements/BlockStatement.cs
++++ b/STL/Statements/BlockStatement.cs
+@@ -6,7 +6,9 @@
+     internal class BlockStatement : Statement
+     {
+         private List<Statement> statements;
+ 
++        internal IReadOnlyList<Statement> NativeStatements { get { return statements.AsReadOnly(); } }
++
+         public BlockStatement()
+         {
+             statements = new List<Statement>();
+diff --git a/STL/Statements/AssigmentStatement.cs b/STL/Statements/AssigmentStatement.cs
+--- a/STL/Statements/AssigmentStatement.cs
++++ b/STL/Statements/AssigmentStatement.cs
+@@ -8,7 +8,10 @@
+         private readonly string variable;
+         private readonly Expression expression;
+         private readonly AccessModifier accessModifier;
+ 
++        internal string NativeVariable { get { return variable; } }
++        internal Expression NativeExpression { get { return expression; } }
++
+         public AssigmentStatement(string variable, Expression expression, AccessModifier accessModifier = AccessModifier.Private)
+         {
+             this.variable = variable;
+diff --git a/STL/Statements/WriteLineStatement.cs b/STL/Statements/WriteLineStatement.cs
+--- a/STL/Statements/WriteLineStatement.cs
++++ b/STL/Statements/WriteLineStatement.cs
+@@ -6,7 +6,9 @@
+     internal class WriteLineStatement : Statement
+     {
+         private readonly Expression expression;
+ 
++        internal Expression NativeExpression { get { return expression; } }
++
+         public WriteLineStatement(Expression expression)
+         {
+             this.expression = expression;
+diff --git a/STL/Statements/WriteStatement.cs b/STL/Statements/WriteStatement.cs
+--- a/STL/Statements/WriteStatement.cs
++++ b/STL/Statements/WriteStatement.cs
+@@ -6,7 +6,9 @@
+     internal class WriteStatement : Statement
+     {
+         private readonly Expression expression;
+ 
++        internal Expression NativeExpression { get { return expression; } }
++
+         public WriteStatement(Expression expression)
+         {
+             this.expression = expression;
+diff --git a/STL/Expressions/ValueExpression.cs b/STL/Expressions/ValueExpression.cs
+--- a/STL/Expressions/ValueExpression.cs
++++ b/STL/Expressions/ValueExpression.cs
+@@ -5,7 +5,9 @@
+     internal class ValueExpression : Expression
+     {
+         private readonly Value value;
+ 
++        internal Value NativeValue { get { return value; } }
++
+         public ValueExpression(DoubleValue value)
+         {
+             this.value = value;
+diff --git a/STL/Expressions/VariableExpression.cs b/STL/Expressions/VariableExpression.cs
+--- a/STL/Expressions/VariableExpression.cs
++++ b/STL/Expressions/VariableExpression.cs
+@@ -5,7 +5,9 @@
+     internal class VariableExpression : Expression
+     {
+         private readonly string name;
+ 
++        internal string NativeName { get { return name; } }
++
+         public VariableExpression(string name)
+         {
+             this.name = name;
+diff --git a/STL/Expressions/BinaryExpression.cs b/STL/Expressions/BinaryExpression.cs
+--- a/STL/Expressions/BinaryExpression.cs
++++ b/STL/Expressions/BinaryExpression.cs
+@@ -10,7 +10,11 @@
+         private readonly Expression expr1;
+         private readonly Expression expr2;
+         private readonly string operration;
+ 
++        internal Expression NativeLeft { get { return expr1; } }
++        internal Expression NativeRight { get { return expr2; } }
++        internal string NativeOperator { get { return operration; } }
++
+         public BinaryExpression(char operration, Expression expr1, Expression expr2)
+             : this(operration.ToString(), expr1, expr2)
+         {
+diff --git a/STL/Expressions/UnaryExpression.cs b/STL/Expressions/UnaryExpression.cs
+--- a/STL/Expressions/UnaryExpression.cs
++++ b/STL/Expressions/UnaryExpression.cs
+@@ -6,7 +6,10 @@
+     {
+         private readonly char operation;
+         private readonly Expression operand;
+ 
++        internal char NativeOperator { get { return operation; } }
++        internal Expression NativeOperand { get { return operand; } }
++
+         public UnaryExpression(char operation, Expression operand)
+         {
+             this.operation = operation;
+diff --git a/STL/STL.csproj b/STL/STL.csproj
+--- a/STL/STL.csproj
++++ b/STL/STL.csproj
+@@ -141,6 +141,9 @@
+     <Compile Include="Compiler\IrValue.cs" />
+     <Compile Include="Compiler\LlvmIrCompiler.cs" />
+     <Compile Include="Compiler\LlvmCompilationService.cs" />
++    <Compile Include="Compiler\Native\NativeCompiler.cs" />
++    <Compile Include="Compiler\Native\X64Emitter.cs" />
++    <Compile Include="Compiler\Native\PeWriter.cs" />
+     <AdditionalFiles Include="ExternalLibrary\STD.cs">
+       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+     </AdditionalFiles>
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -89,6 +89,7 @@
+             fileMenu.DropDownItems.Add(exitItem);
+ 
+             var runItem = new ToolStripMenuItem("Запуск", null, RunCode);
++            buildProject.DropDownItems.Add(new ToolStripMenuItem("Native EXE (STL x64, experimental)...", null, CompileToOwnNative));
+             buildProject.DropDownItems.Add(new ToolStripMenuItem("Компилировать в LLVM IR...", null, CompileToLlvm));
+             buildProject.DropDownItems.Add(new ToolStripMenuItem("Собрать native EXE через Clang...", null, CompileToNative));
+             var editMenu = new ToolStripMenuItem("Редактирование");
+@@ -269,6 +270,28 @@
+                 outputBox.Text = result.IsSuccess
+                     ? "Native EXE сохранён: " + result.OutputPath
+                     : "Native compilation error" + Environment.NewLine + FormatCompilerError(result.Error);
++            }
++        }
++
++        private void CompileToOwnNative(object sender, EventArgs e)
++        {
++            using (var dialog = new SaveFileDialog())
++            {
++                dialog.Filter = "Executable files (*.exe)|*.exe";
++                dialog.DefaultExt = "exe";
++                dialog.FileName = string.IsNullOrEmpty(currentFile)
++                    ? "program.exe"
++                    : Path.GetFileNameWithoutExtension(currentFile) + ".exe";
++                if (dialog.ShowDialog(this) != DialogResult.OK) return;
++                try
++                {
++                    STL.Compiler.Native.NativeCompiler.CompileToFile(codeBox.Text, dialog.FileName);
++                    outputBox.Text = "STL native EXE: " + dialog.FileName;
++                }
++                catch (Exception exception)
++                {
++                    outputBox.Text = "STL native compilation error" + Environment.NewLine + exception.Message;
++                }
+             }
+         }
+ 
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+new file mode 100644
+--- /dev/null
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -0,0 +1,133 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using STL.Expressions;
++using STL.LIb;
++using STL.Parser;
++using STL.Statements;
++
++namespace STL.Compiler.Native
++{
++    // Uses the existing interpreter parser and its statement/expression tree.
++    // Unsupported nodes fail before any executable is written.
++    internal sealed class NativeCompiler
++    {
++        private readonly X64Emitter emitter = new X64Emitter();
++        private readonly Dictionary<string, int> variables = new Dictionary<string, int>(StringComparer.Ordinal);
++
++        public static void CompileToFile(string source, string outputPath)
++        {
++            if (string.IsNullOrWhiteSpace(outputPath)) throw new ArgumentException("Output path is required.");
++            byte[] executable = Compile(source);
++            string fullPath = Path.GetFullPath(outputPath);
++            Directory.CreateDirectory(Path.GetDirectoryName(fullPath));
++            File.WriteAllBytes(fullPath, executable);
++        }
++
++        public static byte[] Compile(string source)
++        {
++            var tokens = new Lexer(source ?? string.Empty).Tokenize();
++            Statement program = new STL.Parser.Parser(tokens).Parse();
++            var compiler = new NativeCompiler();
++            compiler.EmitStatement(program);
++            byte[] code = compiler.emitter.Finish();
++            return PeWriter.Build(code, compiler.emitter.FrameSize);
++        }
++
++        private void EmitStatement(Statement statement)
++        {
++            var block = statement as BlockStatement;
++            if (block != null)
++            {
++                foreach (Statement child in block.NativeStatements) EmitStatement(child);
++                return;
++            }
++            var assignment = statement as AssigmentStatement;
++            if (assignment != null)
++            {
++                string name = assignment.NativeVariable;
++                RejectRegister(name);
++                EmitExpression(assignment.NativeExpression);
++                int offset;
++                if (!variables.TryGetValue(name, out offset))
++                {
++                    offset = emitter.NewSlot();
++                    variables.Add(name, offset);
++                }
++                emitter.StoreSlot(offset);
++                return;
++            }
++            var write = statement as WriteStatement;
++            if (write != null)
++            {
++                EmitExpression(write.NativeExpression);
++                emitter.Write(false);
++                return;
++            }
++            var writeLine = statement as WriteLineStatement;
++            if (writeLine != null)
++            {
++                EmitExpression(writeLine.NativeExpression);
++                emitter.Write(true);
++                return;
++            }
++            throw Unsupported(statement);
++        }
++
++        private void EmitExpression(Expression expression)
++        {
++            var literal = expression as ValueExpression;
++            if (literal != null)
++            {
++                var number = literal.NativeValue as DoubleValue;
++                if (number == null) throw Unsupported(expression);
++                emitter.LoadNumber(number.ToDouble());
++                return;
++            }
++            var variable = expression as VariableExpression;
++            if (variable != null)
++            {
++                string name = variable.NativeName;
++                RejectRegister(name);
++                int offset;
++                if (variables.TryGetValue(name, out offset)) emitter.LoadSlot(offset);
++                else if (name == "pi") emitter.LoadNumber(Math.PI);
++                else if (name == "e") emitter.LoadNumber(Math.E);
++                else if (name == "zero") emitter.LoadNumber(0);
++                else throw new CompilerException("Native MVP: variable '" + name + "' has not been assigned.", 0);
++                return;
++            }
++            var binary = expression as BinaryExpression;
++            if (binary != null)
++            {
++                string operation = binary.NativeOperator;
++                if (operation != "+" && operation != "-" && operation != "*" && operation != "/")
++                    throw new CompilerException("Native MVP: unsupported binary operator '" + operation + "'.", 0);
++                EmitExpression(binary.NativeLeft);
++                int temporary = emitter.NewSlot();
++                emitter.StoreSlot(temporary);
++                EmitExpression(binary.NativeRight);
++                emitter.Binary(operation, temporary);
++                return;
++            }
++            var unary = expression as UnaryExpression;
++            if (unary != null && unary.NativeOperator == '-')
++            {
++                EmitExpression(unary.NativeOperand);
++                emitter.Negate();
++                return;
++            }
++            throw Unsupported(expression);
++        }
++
++        private static void RejectRegister(string name)
++        {
++            if (LowLevelRuntime.IsRegister(name))
++                throw new CompilerException("Native MVP: simulated register '" + name + "' is not supported.", 0);
++        }
++        private static CompilerException Unsupported(object node)
++        {
++            return new CompilerException("Native MVP: unsupported node " + node.GetType().Name + ".", 0);
++        }
++    }
++}
+diff --git a/STL/Compiler/Native/PeWriter.cs b/STL/Compiler/Native/PeWriter.cs
+new file mode 100644
+--- /dev/null
++++ b/STL/Compiler/Native/PeWriter.cs
+@@ -0,0 +1,135 @@
++using System;
++using System.IO;
++using System.Text;
++
++namespace STL.Compiler.Native
++{
++    // Minimal PE32+ console executable. No assembler or linker is invoked.
++    // Imports the Windows system CRT for numeric output and process exit.
++    internal static class PeWriter
++    {
++        internal const int TextRva = 0x1000;
++        internal const int PrintfIat = 64;
++        internal const int ExitIat = 72;
++        internal const int Format = 120;
++        internal const int NewLineFormat = 128;
++        private const int FileAlignment = 0x200;
++        private const int SectionAlignment = 0x1000;
++        private const int HeadersSize = 0x200;
++        private const int Pdata = 144;
++        private const int Unwind = 156;
++        private const int DataSize = 164;
++        private const int ImportLookup = 40;
++        private const int PrintfName = 88;
++        private const int ExitName = 98;
++        private const int DllName = 106;
++
++        private static int Align(int value, int alignment)
++        {
++            return checked((value + alignment - 1) & ~(alignment - 1));
++        }
++        internal static int DataRva(int codeSize)
++        {
++            return checked(TextRva + Align(codeSize, SectionAlignment));
++        }
++
++        internal static byte[] Build(byte[] code, int frameSize)
++        {
++            if (code == null || code.Length == 0 || frameSize < 40 || frameSize > 4088 || frameSize % 16 != 8)
++                throw new ArgumentException("Invalid native code or stack frame.");
++            int textRawSize = Align(code.Length, FileAlignment);
++            int dataRva = DataRva(code.Length);
++            int dataRawSize = Align(DataSize, FileAlignment);
++            byte[] data = BuildData(dataRva, code.Length, frameSize);
++            byte[] file = new byte[checked(HeadersSize + textRawSize + dataRawSize)];
++            using (var stream = new MemoryStream(file))
++            using (var w = new BinaryWriter(stream))
++            {
++                w.Write((ushort)0x5A4D); // MZ
++                stream.Position = 0x3C;
++                w.Write(0x80); // e_lfanew
++                stream.Position = 0x80;
++                w.Write(0x00004550); // PE signature
++                w.Write((ushort)0x8664); // AMD64
++                w.Write((ushort)2); // section count
++                w.Write(0u); w.Write(0u); w.Write(0u);
++                w.Write((ushort)0xF0); // optional header size
++                w.Write((ushort)0x0023); // executable, large-address aware, relocs stripped
++                long opt = stream.Position;
++                w.Write((ushort)0x20B); // PE32+
++                w.Write((byte)1); w.Write((byte)0);
++                w.Write(textRawSize); w.Write(dataRawSize); w.Write(0);
++                w.Write(TextRva); w.Write(TextRva);
++                w.Write(0x0000000140000000UL); // preferred image base
++                w.Write(SectionAlignment); w.Write(FileAlignment);
++                w.Write((ushort)6); w.Write((ushort)0); // OS version
++                w.Write((ushort)0); w.Write((ushort)0); // image version
++                w.Write((ushort)6); w.Write((ushort)0); // subsystem version
++                w.Write(0u);
++                w.Write(Align(dataRva + DataSize, SectionAlignment));
++                w.Write(HeadersSize); w.Write(0u); // checksum not required for console EXE
++                w.Write((ushort)3); // Windows console subsystem
++                w.Write((ushort)0x0100); // NX compatible, fixed image base (no ASLR yet)
++                w.Write(0x100000UL); w.Write(0x1000UL); // stack reserve/commit
++                w.Write(0x100000UL); w.Write(0x1000UL); // heap reserve/commit
++                w.Write(0u); w.Write(16u);
++                for (int i = 0; i < 16; i++)
++                {
++                    if (i == 1) { w.Write(dataRva); w.Write(40); } // import directory
++                    else if (i == 3) { w.Write(dataRva + Pdata); w.Write(12); } // exception table
++                    else if (i == 12) { w.Write(dataRva + PrintfIat); w.Write(24); } // IAT
++                    else { w.Write(0u); w.Write(0u); }
++                }
++                if (stream.Position != opt + 0xF0) throw new InvalidOperationException("Invalid PE header size.");
++                Section(w, ".text", code.Length, TextRva, textRawSize, HeadersSize, 0x60000020u);
++                Section(w, ".data", DataSize, dataRva, dataRawSize, HeadersSize + textRawSize, 0xC0000040u);
++                if (stream.Position > HeadersSize) throw new InvalidOperationException("PE headers overflow.");
++                stream.Position = HeadersSize; w.Write(code);
++                stream.Position = HeadersSize + textRawSize; w.Write(data);
++            }
++            return file;
++        }
++
++        private static byte[] BuildData(int rva, int codeSize, int frameSize)
++        {
++            byte[] data = new byte[DataSize];
++            using (var stream = new MemoryStream(data))
++            using (var w = new BinaryWriter(stream))
++            {
++                w.Write(rva + ImportLookup); // OriginalFirstThunk
++                w.Write(0u); w.Write(0u);
++                w.Write(rva + DllName); w.Write(rva + PrintfIat);
++                // The second import descriptor is all zeros.
++                stream.Position = ImportLookup;
++                w.Write((ulong)(rva + PrintfName)); w.Write((ulong)(rva + ExitName)); w.Write(0UL);
++                stream.Position = PrintfIat;
++                w.Write((ulong)(rva + PrintfName)); w.Write((ulong)(rva + ExitName)); w.Write(0UL);
++                stream.Position = PrintfName; w.Write((ushort)0); AsciiZ(w, "printf");
++                stream.Position = ExitName; w.Write((ushort)0); AsciiZ(w, "exit");
++                stream.Position = DllName; AsciiZ(w, "msvcrt.dll");
++                stream.Position = Format; AsciiZ(w, "%.15g");
++                stream.Position = NewLineFormat; AsciiZ(w, "%.15g\n");
++                // Single RUNTIME_FUNCTION record and UNWIND_INFO (UWOP_ALLOC_LARGE).
++                stream.Position = Pdata;
++                w.Write(TextRva); w.Write(TextRva + codeSize); w.Write(rva + Unwind);
++                stream.Position = Unwind;
++                w.Write((byte)1); w.Write((byte)7); w.Write((byte)2); w.Write((byte)0);
++                w.Write((byte)7); w.Write((byte)1); w.Write((ushort)(frameSize / 8));
++            }
++            return data;
++        }
++
++        private static void AsciiZ(BinaryWriter w, string value)
++        {
++            w.Write(Encoding.ASCII.GetBytes(value)); w.Write((byte)0);
++        }
++
++        private static void Section(BinaryWriter w, string name, int size, int rva, int rawSize, int rawOffset, uint flags)
++        {
++            byte[] field = new byte[8];
++            Encoding.ASCII.GetBytes(name).CopyTo(field, 0);
++            w.Write(field); w.Write(size); w.Write(rva); w.Write(rawSize); w.Write(rawOffset);
++            w.Write(0u); w.Write(0u); w.Write((ushort)0); w.Write((ushort)0); w.Write(flags);
++        }
++    }
++}
+diff --git a/STL/Compiler/Native/README.md b/STL/Compiler/Native/README.md
+new file mode 100644
+--- /dev/null
++++ b/STL/Compiler/Native/README.md
+@@ -0,0 +1,54 @@
++# STL native compiler — MVP
++
++Experimental Windows x64 backend. It uses the existing `Lexer` and `Parser` and
++reads their AST directly through read-only accessors. The interpreter and the
++LLVM/Clang build commands remain available and unchanged.
++
++## Build and use
++
++Build the existing `STL` project in Visual Studio (its existing .NET Framework
++4.7.2 and NuGet requirements still apply). In the editor, choose **Build →
++Native EXE (STL x64, experimental)** and select an output file. Open a terminal
++in that directory and execute the generated program.
++
++Example:
++
++```stl
++a = 1
++b = a + 2
++writeln b
++```
++
++Expected output: `3`. No assembler, linker, Clang, LLVM, STL interpreter or .NET
++runtime is required by the generated executable itself. It imports `printf` and
++`exit` from the Windows system library `msvcrt.dll`.
++
++## Tests
++
++From the repository root, after building STL (adjust the path for your build):
++
++```powershell
++powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests\NativeCompilerSmoke.ps1 -AssemblyPath STL\bin\Debug\STL.exe
++```
++
++This runs generated executables on Windows, checks PE32+/AMD64 headers and
++expected output, and checks rejection of unsupported constructs. No test has
++been executed on Windows during preparation of this patch.
++
++## Current scope and limitations
++
++- Numeric literals, variables, assignments, numeric `+ - * /`, unary minus,
++  parentheses, `write`, `writeln`, and initial `pi`, `e`, `zero`.
++- Numeric operations use SSE2 binary64 (`double`), not integer arithmetic.
++- Windows x64 calling convention, shadow space and unwind metadata.
++- Numeric output uses CRT `%.15g`; exact .NET formatting and locale parity
++  (particularly nonfinite values and exponent formatting) are not implemented.
++- Straight-line programs only: no comparisons, branches, loops, functions,
++  strings, arrays, modules, graphics, simulated registers or bitwise operations.
++  Unsupported nodes produce an explicit error, rather than fallback execution.
++- Each variable and binary expression uses a stack slot. The stack frame is
++  limited to 4088 bytes to avoid the need for stack probing.
++- Fixed image base, NX enabled; relocations/ASLR and optimization are future work.
++- Errors from the backend lack individual AST source locations for now.
++- Existing parser limitations are inherited. This backend does not change its
++  grammar or interpreter behavior.
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+new file mode 100644
+--- /dev/null
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -0,0 +1,130 @@
++using System;
++using System.Collections.Generic;
++
++namespace STL.Compiler.Native
++{
++    // Windows x64: XMM0 is the expression result; slots are RSP-relative.
++    internal sealed class X64Emitter
++    {
++        private readonly List<byte> code = new List<byte>();
++        private readonly List<Fixup> fixups = new List<Fixup>();
++        private int slots;
++        private int frameSize;
++
++        private sealed class Fixup
++        {
++            public int Position;
++            public int DataOffset;
++        }
++
++        public X64Emitter()
++        {
++            Emit(0x48, 0x81, 0xEC); // sub rsp, imm32; patched at Finish
++            Int32(0);
++        }
++
++        public int NewSlot()
++        {
++            // The first 32 bytes are the Windows x64 outgoing shadow space.
++            int offset = 32 + slots * 8;
++            if (offset + 8 > 4088)
++                throw new CompilerException("Native MVP: stack frame limit exceeded.", 0);
++            slots++;
++            return offset;
++        }
++
++        public int FrameSize { get { return frameSize; } }
++
++        public void LoadNumber(double value)
++        {
++            Emit(0x48, 0xB8); // mov rax, imm64
++            Int64(BitConverter.DoubleToInt64Bits(value));
++            Emit(0x66, 0x48, 0x0F, 0x6E, 0xC0); // movq xmm0, rax
++        }
++
++        public void LoadSlot(int offset)
++        {
++            Emit(0xF2, 0x0F, 0x10, 0x84, 0x24); // movsd xmm0, [rsp+disp32]
++            Int32(offset);
++        }
++
++        public void StoreSlot(int offset)
++        {
++            Emit(0xF2, 0x0F, 0x11, 0x84, 0x24); // movsd [rsp+disp32], xmm0
++            Int32(offset);
++        }
++
++        // Right operand is in XMM0; the left operand is in a stack slot.
++        public void Binary(string operation, int leftSlot)
++        {
++            Emit(0x66, 0x0F, 0x28, 0xC8); // movapd xmm1, xmm0
++            LoadSlot(leftSlot);
++            switch (operation)
++            {
++                case "+": Emit(0xF2, 0x0F, 0x58, 0xC1); break;
++                case "-": Emit(0xF2, 0x0F, 0x5C, 0xC1); break;
++                case "*": Emit(0xF2, 0x0F, 0x59, 0xC1); break;
++                case "/": Emit(0xF2, 0x0F, 0x5E, 0xC1); break;
++                default: throw new CompilerException("Native MVP: unsupported binary operator '" + operation + "'.", 0);
++            }
++        }
++
++        public void Negate()
++        {
++            // Flip the sign bit rather than subtracting from zero (preserves -0).
++            Emit(0x48, 0xB8);
++            Int64(long.MinValue);
++            Emit(0x66, 0x48, 0x0F, 0x6E, 0xC8); // movq xmm1, rax
++            Emit(0x66, 0x0F, 0x57, 0xC1); // xorpd xmm0, xmm1
++        }
++
++        public void Write(bool newLine)
++        {
++            // printf(format, double): Win64 varargs duplicates the second
++            // argument in XMM1 and RDX. RCX holds the format pointer.
++            Emit(0x66, 0x0F, 0x28, 0xC8); // movapd xmm1, xmm0
++            Emit(0x66, 0x48, 0x0F, 0x7E, 0xC2); // movq rdx, xmm0
++            Emit(0x48, 0x8D, 0x0D); // lea rcx, [rip+disp32]
++            DataReference(newLine ? PeWriter.NewLineFormat : PeWriter.Format);
++            Emit(0xFF, 0x15); // call qword ptr [rip+disp32]
++            DataReference(PeWriter.PrintfIat);
++        }
++
++        public byte[] Finish()
++        {
++            // Entry RSP is 8 mod 16; make it 16-byte aligned before calls.
++            int required = 32 + slots * 8;
++            frameSize = ((required + 8 + 15) & ~15) - 8;
++            Patch32(3, frameSize);
++            Emit(0x31, 0xC9); // xor ecx, ecx
++            Emit(0xFF, 0x15); // call exit(0), which flushes stdout
++            DataReference(PeWriter.ExitIat);
++            Emit(0x0F, 0x0B); // ud2: exit must not return
++            int dataRva = PeWriter.DataRva(code.Count);
++            foreach (Fixup fixup in fixups)
++                Patch32(fixup.Position, checked(dataRva + fixup.DataOffset -
++                    (PeWriter.TextRva + fixup.Position + 4)));
++            return code.ToArray();
++        }
++
++        private void DataReference(int dataOffset)
++        {
++            fixups.Add(new Fixup { Position = code.Count, DataOffset = dataOffset });
++            Int32(0);
++        }
++
++        private void Emit(params byte[] bytes) { code.AddRange(bytes); }
++        private void Int32(int value)
++        {
++            for (int i = 0; i < 4; i++) code.Add((byte)(value >> (i * 8)));
++        }
++        private void Int64(long value)
++        {
++            for (int i = 0; i < 8; i++) code.Add((byte)(value >> (i * 8)));
++        }
++        private void Patch32(int position, int value)
++        {
++            for (int i = 0; i < 4; i++) code[position + i] = (byte)(value >> (i * 8));
++        }
++    }
++}
+diff --git a/tests/NativeCompilerSmoke.ps1 b/tests/NativeCompilerSmoke.ps1
+new file mode 100644
+--- /dev/null
++++ b/tests/NativeCompilerSmoke.ps1
+@@ -0,0 +1,55 @@
++param(
++    [Parameter(Mandatory = $true)] [string] $AssemblyPath
++)
++$ErrorActionPreference = 'Stop'
++if ($PSVersionTable.PSEdition -ne 'Desktop') {
++    throw 'Run this test using Windows PowerShell 5.1 (powershell.exe), not pwsh.'
++}
++if (-not [Environment]::Is64BitOperatingSystem) { throw 'Windows x64 is required.' }
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path $AssemblyPath).Path)
++$type = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true)
++$compile = $type.GetMethod('CompileToFile')
++$temp = Join-Path ([IO.Path]::GetTempPath()) ('stl-native-' + [Guid]::NewGuid().ToString('N'))
++[IO.Directory]::CreateDirectory($temp) | Out-Null
++function Test-Program([string] $name, [string] $source, [string] $expected) {
++    $exe = Join-Path $temp ($name + '.exe')
++    $compile.Invoke($null, [object[]] @($source, $exe)) | Out-Null
++    $bytes = [IO.File]::ReadAllBytes($exe)
++    if ([BitConverter]::ToUInt16($bytes, 0) -ne 0x5A4D) { throw "$name : invalid MZ" }
++    $pe = [BitConverter]::ToInt32($bytes, 0x3C)
++    if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
++        [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664 -or
++        [BitConverter]::ToUInt16($bytes, $pe + 24) -ne 0x20B) { throw "$name : invalid AMD64 PE32+" }
++    $actual = (& $exe) -join "`n"
++    if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) {
++        throw "$name : expected '$expected', got '$actual', exit=$LASTEXITCODE"
++    }
++    Write-Host "PASS $name"
++}
++function Test-Rejected([string] $name, [string] $source) {
++    $exe = Join-Path $temp ($name + '.exe')
++    $rejected = $false
++    try { $compile.Invoke($null, [object[]] @($source, $exe)) | Out-Null }
++    catch {
++        $errorObject = $_.Exception
++        while ($errorObject.InnerException) { $errorObject = $errorObject.InnerException }
++        if ($errorObject.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++        $rejected = $true
++    }
++    if (-not $rejected -or (Test-Path $exe)) { throw "$name : expected a compiler error and no EXE" }
++    Write-Host "PASS $name (rejected)"
++}
++try {
++    Test-Program 'numeric' "a = 1`nb = a + 2`nwriteln b" '3'
++    Test-Program 'precedence' "a = 8`nb = (a - 2) * 3 / 2`nwriteln b" '9'
++    Test-Program 'fraction' 'writeln 5 / 2' '2.5'
++    Test-Program 'negative' "a = 3`nwriteln -a`na = a + 1`nwriteln a" "-3`n4"
++    Test-Program 'nested' 'writeln 10 - (6 / (1 + 2))' '8'
++    Test-Program 'write' "write 1`nwriteln 2" '12'
++    Test-Program 'constants' 'writeln zero + 2' '2'
++    Test-Rejected 'undefined' 'writeln missingVariable'
++    Test-Rejected 'string' 'writeln "hello"'
++    Test-Rejected 'register' 'AX = 1'
++    Write-Host 'Native compiler smoke tests passed.'
++}
++finally { Remove-Item $temp -Recurse -Force }

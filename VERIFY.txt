@@ -1,0 +1,55 @@
+Verified: git apply --numstat on all 50 patches.
+Sequential git apply with --include filters for 167 newly introduced files: PASS.
+33 pre-existing files not tested against original repository.
+PowerShell, C# build, Windows execution not tested.
+
+OK patches/01_stl_native_mvp_fixed.patch
+OK patches/02_stl_native_strings.patch
+OK patches/03_stl_native_control_flow.patch
+OK patches/04_stl_native_functions.patch
+OK patches/05_stl_native_arrays.patch
+OK patches/06_stl_native_text_operations.patch
+OK patches/07_stl_native_typed_functions.patch
+OK patches/08_stl_native_gc.patch
+OK patches/09_stl_native_nested_arrays.patch
+OK patches/10_stl_interpreter_array_compat.patch
+OK patches/11_stl_native_structures.patch
+OK patches/12_stl_native_stdlib.patch
+OK patches/13_stl_native_files_bitwise.patch
+OK patches/14_stl_native_imports_winapi.patch
+OK patches/15_stl_native_ffi.patch
+OK patches/16_stl_native_ffi_extended.patch
+OK patches/17_stl_native_ffi_buffers.patch
+OK patches/18_stl_native_ffi_callbacks.patch
+OK patches/19_stl_native_dialogs.patch
+OK patches/20_stl_native_message_loop.patch
+OK patches/21_stl_native_wndproc.patch
+OK patches/22_stl_native_gui_library.patch
+OK patches/23_stl_native_gui_controls.patch
+OK patches/24_stl_native_gui_resources.patch
+OK patches/25_stl_native_parallel_pair.patch
+OK patches/26_stl_native_parallel_map.patch
+OK patches/27_stl_native_threadpool.patch
+OK patches/28_stl_native_parallel_finalize.patch
+OK patches/29_stl_native_managed_bridge.patch
+OK patches/30_stl_native_optimization.patch
+OK patches/31_stl_native_interpreter_parity.patch
+OK patches/32_stl_native_validation.patch
+OK patches/33_stl_native_release_docs.patch
+OK patches/34_stl_fix_cs0136.patch
+OK patches/35_stl_native_graphics_compat.patch
+OK patches/36_stl_fix_ffi_result_range.patch
+OK patches/37_stl_fix_gdi_handles.patch
+OK patches/38_stl_fix_null_string_array.patch
+OK patches/39_stl_explicit_types_interpreter.patch
+OK patches/40_stl_explicit_types_native_integers.patch
+OK patches/41_stl_explicit_types_floats.patch
+OK patches/42_stl_typed_collections_strings.patch
+OK patches/43_stl_native_packed_arrays.patch
+OK patches/44_stl_native_packed_locals.patch
+OK patches/45_stl_typed_ndarrays.patch
+OK patches/46_stl_typed_ffi.patch
+OK patches/47_stl_native_flow_types.patch
+OK patches/48_stl_native_runtime_numeric_tags.patch
+OK patches/49_stl_native_runtime_arithmetic.patch
+OK patches/50_stl_native_runtime_expressions.patch

@@ -1,0 +1,15 @@
+// Run on a Windows desktop, not a headless test runner.
+// Creates a hidden native STATIC window (no custom message loop yet).
+extern("moduleHandle", "kernel32.dll", "GetModuleHandleW", "handle", "nullptr")
+extern("createWindow", "user32.dll", "CreateWindowExW", "handle", "u32", "utf16", "utf16", "u32", "i32", "i32", "i32", "i32", "handle", "handle", "handle", "nullptr")
+extern("windowExists", "user32.dll", "IsWindow", "i32", "handle")
+extern("destroyWindow", "user32.dll", "DestroyWindow", "i32", "handle")
+
+instance = moduleHandle(0)
+hwnd = createWindow(0, "STATIC", "STL native window", 0, 100, 100, 400, 200, 0, 0, instance, 0)
+if hwnd != 0 {
+    writeln windowExists(hwnd)
+    writeln destroyWindow(hwnd)
+} else {
+    writeln "Window creation failed"
+}

@@ -1,0 +1,42 @@
+// Literal and runtime conversion, ties to even, subnormal and signed zero.
+x = 1.0625
+a = float8 x
+writeln a
+x = 1.1875
+a = x
+writeln a
+x = 0.0029296875
+a = x
+writeln a
+b = float16 1.00048828125
+writeln b
+x = 1.00146484375
+b = x
+writeln b
+x = 0.0000000894069671630859375
+b = x
+if b == float16 0.00000011920928955078125 writeln "half subnormal ok"
+c = float32 16777216
+c += int8 1
+writeln c
+c = float64 c
+c += int8 1
+writeln c
+d = ufloat8 240
+writeln d
+d = ufloat16 65504
+writeln d
+d = ufloat32 0.5
+d += float16 0.25
+writeln d
+d = ufloat64 d
+writeln d
+if float16 1 writeln "true"
+if float8 0 writeln "failed"
+n = int64 9007199254740993
+f = float64 n
+if f == float64 9007199254740992 writeln "explicit rounding ok"
+function twice(x) {
+    return x + x
+}
+writeln twice(float16 1.5)

@@ -1,0 +1,7 @@
+a = int8 10
+flag = 1
+if flag {
+    a = int64 5000000
+}
+a /= int8 0
+writeln "unreachable"

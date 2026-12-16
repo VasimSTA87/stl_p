@@ -8,7 +8,7 @@ namespace STL.LIb
 {
     internal class Functions
     {
-        private static Dictionary<string, Function> functions = new Dictionary<string, Function>()
+        private static readonly Dictionary<string, Function> builtins = new Dictionary<string, Function>()
         {
             {"sin", new SinFunction()},
             {"cos", new CosFunction()},
@@ -21,6 +21,8 @@ namespace STL.LIb
             {"shape", new DimensionsFunction()},
             {"stringToArray", new StringToArray()},
             {"arrGet", new ArrayGetFunction()},
+            {"arrGetString", new TypedArrayGetFunction(true)},
+            {"arrGetArray", new TypedArrayGetFunction(false)},
             {"arrSet", new ArraySetFunction()},
             {"matrixGet", new MatrixGetFunction()},
             {"matrixSet", new MatrixSetFunction()},
@@ -66,6 +68,14 @@ namespace STL.LIb
 
         };
 
+        private static Dictionary<string, Function> functions = new Dictionary<string, Function>(builtins);
+
+        internal static void Reset()
+        {
+            // Restore even built-ins replaced by a user function or imported DLL.
+            functions = new Dictionary<string, Function>(builtins);
+        }
+
         public static bool IsExists(string name)
         {
             return functions.ContainsKey(name);
@@ -75,7 +85,7 @@ namespace STL.LIb
         public static Function Get(string name)
         {
             AccessControl.EnsureAccessible("function", name);
-            if (!IsExists(name)) throw new Exception("0c80000 >> variable dont exists");
+            if (!IsExists(name)) throw new Exception("0c80000 >> Function '" + name + "' does not exist.");
             return functions[name];
         }
 
@@ -426,6 +436,33 @@ namespace STL.LIb
         }
     }
 
+    // Keep explicit typed reads compatible with the native compiler.
+    internal sealed class TypedArrayGetFunction : Function
+    {
+        private readonly bool expectString;
+
+        public TypedArrayGetFunction(bool expectString)
+        {
+            this.expectString = expectString;
+        }
+
+        public Value Execute(Value[] args)
+        {
+            string name = expectString ? "arrGetString" : "arrGetArray";
+            if (args.Length < 2)
+                throw new Exception(name + " expects array and at least one index.");
+
+            ArrayValue array = ArrayMath.RequireArray(args[0], "array");
+            int[] indices = ArrayMath.ReadIndices(args, 1, args.Length - 1);
+            Value result = array.GetAt(indices);
+            if (expectString ? !(result is StringValue) : !(result is ArrayValue))
+                throw new Exception(name + ": expected " + (expectString ? "string" : "array") + " element.");
+
+            // Return the original reference; do not copy nested arrays.
+            return result;
+        }
+    }
+
     class ArraySetFunction : Function
     {
         public Value Execute(Value[] args)
@@ -437,7 +474,7 @@ namespace STL.LIb
             int[] indices = ArrayMath.ReadIndices(args, 1, args.Length - 2);
             Value value = args[args.Length - 1];
             array.SetAt(indices, value);
-            return value;
+            return array.GetAt(indices);
         }
     }
 
@@ -603,7 +640,7 @@ namespace STL.LIb
     {
         public Value Execute(Value[] args)
         {
-            File.Create(args[0].ToString());
+            using (File.Create(args[0].ToString())) { }
             return null;
         }
     }

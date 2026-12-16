@@ -1,0 +1,23 @@
+flag = 1
+a = int8 10
+if flag {
+    a = int64 5000000
+}
+i = 0
+while i < 3 {
+    i += 1
+    if i == 1 {
+        a = uint16 400
+        continue
+    }
+    a += int8 1
+    writeln a
+}
+writeln a
+// Post-test condition observes the canonical runtime type.
+j = 0
+do {
+    j += 1
+    a = int64 5000000
+} while j < 2 && a > int64 0
+writeln a

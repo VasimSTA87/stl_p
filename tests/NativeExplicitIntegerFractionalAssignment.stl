@@ -1,0 +1,3 @@
+a = int8 10
+a = 1.5
+writeln "unexpected"

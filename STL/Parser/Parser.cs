@@ -35,7 +35,11 @@ namespace STL.Parser
             {
                 if (exception is StlException stlException)
                     throw WithSource(stlException);
-                throw new StlException(StlErrorKind.Syntax, "0p000:Parsing failed.", sourceFile, pos, exception);
+                throw new StlException(StlErrorKind.Syntax,
+                    "Parsing failed: " + exception.Message +
+                    " | Token: " + Get(0).GetTokenType() +
+                    " | Text: " + Get(0).GetText(),
+                        sourceFile, pos, exception);
             }
         }
 
@@ -374,9 +378,15 @@ namespace STL.Parser
 
         private Statement ImportStatement()
         {
-            string type = Consume(TokenType.Word).GetText();
-            string dir = Consume(TokenType.Word).GetText();
-            return new ImportStatement(type, dir);
+            string first = Consume(TokenType.Word).GetText();
+            string second = Consume(TokenType.Word).GetText();
+            // Accept the historical type-first syntax and the name-first
+            // syntax used by the bundled Game2D examples.
+            if (first == "stl" || first == "dll" || first == "cs")
+                return new ImportStatement(first, second);
+            if (second == "stl" || second == "dll" || second == "cs")
+                return new ImportStatement(second, first);
+            throw new StlException(StlErrorKind.Import, "Expected import type stl, dll or cs.", sourceFile);
         }
 
         private Statement StructStatement(AccessModifier accessModifier = AccessModifier.Private)
@@ -568,7 +578,7 @@ namespace STL.Parser
                 argNames.Add(Consume(TokenType.Word).GetText());
             }
             Statement body = StatementOrBlock();
-            return new FunctionDefineStatement(name, argNames, body);
+            return new FunctionDefineStatement(name, argNames, body, accessModifier);
         }
 
         private Expression FunctionalExpression()
@@ -779,6 +789,20 @@ namespace STL.Parser
 
         private Expression Unary()
         {
+            if (LookMatch(0, TokenType.Word) && SizedTypes.IsTypeName(Get(0).GetText()))
+            {
+                string type = Consume(TokenType.Word).GetText();
+                // Parse a typed literal directly, before conversion to double.
+                // This preserves all digits of int64/uint64, including MinValue.
+                bool negative = LookMatch(0, TokenType.Minus) &&
+                    (LookMatch(1, TokenType.Number) || LookMatch(1, TokenType.HEX));
+                if (negative) Consume(TokenType.Minus);
+                if (LookMatch(0, TokenType.Number))
+                    return new ExplicitTypeExpression(type, Consume(TokenType.Number).GetText(), false, negative);
+                if (LookMatch(0, TokenType.HEX))
+                    return new ExplicitTypeExpression(type, Consume(TokenType.HEX).GetText(), true, negative);
+                return new ExplicitTypeExpression(type, Unary());
+            }
             if (Match(TokenType.Minus))
             {
                 return new UnaryExpression('-', Unary());
@@ -839,11 +863,11 @@ namespace STL.Parser
             }
             else if (Match(TokenType.True))
             {
-                return new ValueExpression(new DoubleValue(true));
+                return new ValueExpression(true);
             }
             else if (Match(TokenType.False))
             {
-                return new ValueExpression(new DoubleValue(false));
+                return new ValueExpression(false);
             }
             else if (Match(TokenType.Word))
             {

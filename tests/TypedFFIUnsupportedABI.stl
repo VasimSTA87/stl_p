@@ -1,0 +1,1 @@
+extern("echo" "stltypedffi.dll" "echo_f32" "float16" "float16")

@@ -1,0 +1,385 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 08fc5a3..2edeab6 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -1280,7 +1280,7 @@ namespace STL.Compiler.Native
+                         else tags.Add(ArrayTag(elementKinds[i]));
+                     }
+                     emitter.LoadNumber(args.Count);
+-                    emitter.NewArray();
++                    emitter.NewArray(elementKind.HasValue ? TypedArrayTag(elementKind.Value) : 0);
+                     int array = emitter.NewSlot();
+                     emitter.StoreSlot(array);
+                     if (slots.Count != 0)
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index fbd2be9..f8a284f 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -1327,17 +1327,48 @@ namespace STL.Compiler.Native
+             RuntimeCheck(0x86, "array size out of range (0..10000000)");
+         }
+ 
+-        public void NewArray()
++        // Packed numeric tags correspond to NativeCompiler.ValueKind order.
++        // Zero width denotes a bit-packed uint1 array.
++        private static int PackedWidth(int tag)
++        {
++            switch (tag)
++            {
++                case 4: return 0;
++                case 5: case 6: case 13: case 14: return 1;
++                case 7: case 8: case 15: case 16: return 2;
++                case 9: case 10: case 17: case 18: return 4;
++                case 11: case 12: case 19: case 20: return 8;
++                default: throw new ArgumentOutOfRangeException(nameof(tag));
++            }
++        }
++
++        public void NewArray(int packedTag = 0)
+         {
+             int sizeSlot = NewSlot();
+             StoreSlot(sizeSlot);
+             CheckArraySize();
+-            Emit(0x48, 0xC1, 0xE0, 0x04); // shl rax, 4
+-            Emit(0x48, 0x8D, 0x48, 0x08); // lea rcx, [rax+8]
++            if (packedTag == 0)
++            {
++                Emit(0x48, 0xC1, 0xE0, 0x04); // shl rax,4
++                Emit(0x48, 0x8D, 0x48, 0x08); // lea rcx,[rax+8]
++            }
++            else
++            {
++                int width = PackedWidth(packedTag);
++                if (width == 0)
++                {
++                    Emit(0x48, 0x83, 0xC0, 0x07); // add rax,7
++                    Emit(0x48, 0xC1, 0xE8, 0x03); // shr rax,3
++                }
++                else if (width != 1) Emit(0x48, 0xC1, 0xE0, (byte)(width == 2 ? 1 : width == 4 ? 2 : 3));
++                Emit(0x48, 0x8D, 0x48, 0x10); // lea rcx,[rax+16]
++            }
+             CallRaw(heapAllocate);
+             Emit(0x48, 0x85, 0xC0); // test rax, rax
+             RuntimeCheck(0x85, "array allocation failed"); // jnz
+-            Emit(0xC7, 0x40, 0xFC); Int32(2); // header flags: array
++            // Only legacy arrays (flag 2) contain traced references.
++            Emit(0xC7, 0x40, 0xFC); Int32(packedTag == 0 ? 2 : 4);
++            if (packedTag != 0) { Emit(0x48, 0xC7, 0x40, 0x08); Int32(packedTag); }
+             Emit(0x48, 0x89, 0xC2); // mov rdx, rax
+             LoadSlot(sizeSlot);
+             Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax, xmm0
+@@ -1352,7 +1383,7 @@ namespace STL.Compiler.Native
+             EaxToNumber();
+         }
+ 
+-        private void ArrayAddress(int arraySlot)
++        private void ArrayAddress(int arraySlot, int tag)
+         {
+             // Index in XMM0; unsigned compare rejects negative/out-of-range
+             // and the conversion sentinel for NaN or excessive magnitude.
+@@ -1360,13 +1391,128 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0x8B, 0x94, 0x24); Int32(arraySlot); // mov rdx, [rsp+slot]
+             Emit(0x3B, 0x02); // cmp eax, [rdx]
+             RuntimeCheck(0x82, "array index out of range"); // jb
+-            Emit(0x48, 0xC1, 0xE0, 0x04); // shl rax, 4
+-            Emit(0x48, 0x8D, 0x44, 0x02, 0x08); // lea rax, [rdx+rax+8]
++            Emit(0x83, 0x7A, 0xFC, (byte)(tag >= 4 ? 4 : 2)); // cmp allocation flags
++            RuntimeCheck(0x84, "array storage kind mismatch");
++            if (tag < 4)
++            {
++                Emit(0x48, 0xC1, 0xE0, 0x04); // shl rax,4
++                Emit(0x48, 0x8D, 0x44, 0x02, 0x08); // lea rax,[rdx+rax+8]
++                return;
++            }
++            Emit(0x48, 0x83, 0x7A, 0x08, (byte)tag); // shared element tag
++            RuntimeCheck(0x84, "packed array element type mismatch");
++            int width = PackedWidth(tag);
++            if (width == 0)
++            {
++                Emit(0x89, 0xC1); // mov ecx,eax
++                Emit(0x83, 0xE1, 0x07); // and ecx,7 (bit position)
++                Emit(0xC1, 0xE8, 0x03); // shr eax,3 (byte index)
++            }
++            int scale = width <= 1 ? 0 : width == 2 ? 1 : width == 4 ? 2 : 3;
++            Emit(0x48, 0x8D, 0x44, (byte)(0x02 | (scale << 6)), 0x10); // lea rax,[rdx+rax*width+16]
++        }
++
++        // E4M3 and binary16 are stored as actual 8/16-bit encodings. The
++        // expression ABI remains binary64, and values have already been rounded.
++        private void UnpackSmallFloat(int bits)
++        {
++            int mantissa = bits == 8 ? 3 : 10;
++            int bias = bits == 8 ? 7 : 15;
++            var subnormal = new Label(); var done = new Label();
++            if (bits == 8) Emit(0x0F, 0xB6, 0x00); else Emit(0x0F, 0xB7, 0x00);
++            Emit(0x41, 0x89, 0xC3); // mov r11d,eax
++            Emit(0x41, 0xC1, 0xEB, (byte)(bits - 1));
++            Emit(0x49, 0xC1, 0xE3, 0x3F); // sign in r11 bit 63
++            Emit(0x25); Int32((1 << (bits - 1)) - 1);
++            Emit(0x3D); Int32(1 << mantissa); JumpCondition(0x82, subnormal);
++            Emit(0x05); Int32((1023 - bias) << mantissa);
++            Emit(0x48, 0xC1, 0xE0, (byte)(52 - mantissa)); Jump(done);
++            Mark(subnormal);
++            EaxToNumber(); BinaryConstant("*", bits == 8 ? 1.0 / 512.0 : 1.0 / 16777216.0);
++            ValueToRax();
++            Mark(done);
++            Emit(0x4C, 0x09, 0xD8); // or rax,r11
++            RaxToValue();
++        }
++
++        private void PackSmallFloat(int bits)
++        {
++            int mantissa = bits == 8 ? 3 : 10;
++            int bias = bits == 8 ? 7 : 15;
++            var subnormal = new Label(); var done = new Label();
++            ValueToRax();
++            Emit(0x49, 0x89, 0xC3); // mov r11,rax
++            Emit(0x49, 0xC1, 0xEB, 0x3F);
++            Emit(0x41, 0xC1, 0xE3, (byte)(bits - 1));
++            Emit(0x48, 0x0F, 0xBA, 0xF0, 0x3F); // btr rax,63
++            RaxToValue();
++            CompareDoubleConstant(bits == 8 ? 1.0 / 64.0 : 1.0 / 16384.0);
++            JumpCondition(0x82, subnormal);
++            ValueToRax(); Emit(0x48, 0xC1, 0xE8, (byte)(52 - mantissa));
++            Emit(0x2D); Int32((1023 - bias) << mantissa); Jump(done);
++            Mark(subnormal);
++            BinaryConstant("*", bits == 8 ? 512.0 : 16777216.0);
++            Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax,xmm0 (exact)
++            Mark(done);
++            Emit(0x44, 0x09, 0xD8); // or eax,r11d
++        }
++
++        private void ReadPackedElement(int tag)
++        {
++            switch (tag)
++            {
++                case 4:
++                    Emit(0x0F, 0xB6, 0x00, 0xD3, 0xE8, 0x83, 0xE0, 0x01); break;
++                case 5: Emit(0x48, 0x0F, 0xBE, 0x00); break;
++                case 6: Emit(0x0F, 0xB6, 0x00); break;
++                case 7: Emit(0x48, 0x0F, 0xBF, 0x00); break;
++                case 8: Emit(0x0F, 0xB7, 0x00); break;
++                case 9: Emit(0x48, 0x63, 0x00); break;
++                case 10: Emit(0x8B, 0x00); break;
++                case 11: case 12: Emit(0x48, 0x8B, 0x00); break;
++                case 13: case 14: UnpackSmallFloat(8); return;
++                case 15: case 16: UnpackSmallFloat(16); return;
++                case 17: case 18: Emit(0xF3, 0x0F, 0x5A, 0x00); return; // cvtss2sd
++                case 19: case 20: Emit(0xF2, 0x0F, 0x10, 0x00); return;
++                default: throw new ArgumentOutOfRangeException(nameof(tag));
++            }
++            RaxToValue();
++        }
++
++        private void WritePackedElement(int tag)
++        {
++            Emit(0x48, 0x89, 0xC2); // mov rdx,rax (destination)
++            if (tag == 17 || tag == 18)
++            {
++                Emit(0xF2, 0x0F, 0x5A, 0xC0); // cvtsd2ss
++                Emit(0xF3, 0x0F, 0x11, 0x02); // movss [rdx],xmm0
++                return;
++            }
++            if (tag == 13 || tag == 14) PackSmallFloat(8);
++            else if (tag == 15 || tag == 16) PackSmallFloat(16);
++            else ValueToRax();
++            switch (PackedWidth(tag))
++            {
++                case 0:
++                    Emit(0x41, 0xB8); Int32(1); // mov r8d,1
++                    Emit(0x41, 0xD3, 0xE0); // shl r8d,cl
++                    Emit(0x44, 0x0F, 0xB6, 0x0A); // movzx r9d,byte [rdx]
++                    Emit(0x41, 0xF7, 0xD0); // not r8d
++                    Emit(0x45, 0x21, 0xC1); // and r9d,r8d
++                    Emit(0xD3, 0xE0); // shl eax,cl
++                    Emit(0x44, 0x09, 0xC8); // or eax,r9d
++                    Emit(0x88, 0x02); break;
++                case 1: Emit(0x88, 0x02); break;
++                case 2: Emit(0x66, 0x89, 0x02); break;
++                case 4: Emit(0x89, 0x02); break;
++                case 8: Emit(0x48, 0x89, 0x02); break;
++            }
+         }
+ 
+         public void ArrayGet(int arraySlot, int expectedTag = 1)
+         {
+-            ArrayAddress(arraySlot);
++            ArrayAddress(arraySlot, expectedTag);
++            if (expectedTag >= 4) { ReadPackedElement(expectedTag); return; }
+             Emit(0x48, 0x83, 0x78, 0x08, 0x00); // cmp qword [rax+8], 0
+             RuntimeCheck(0x85, "array element is not initialized"); // jne
+             Emit(0x48, 0x83, 0x78, 0x08, (byte)expectedTag);
+@@ -1377,8 +1523,9 @@ namespace STL.Compiler.Native
+         public void ArraySet(int arraySlot, int indexSlot, int valueSlot, int tag = 1)
+         {
+             LoadSlot(indexSlot);
+-            ArrayAddress(arraySlot);
++            ArrayAddress(arraySlot, tag);
+             LoadSlot(valueSlot); // keep address in RAX, result in XMM0
++            if (tag >= 4) { WritePackedElement(tag); return; }
+             Emit(0xF2, 0x0F, 0x11, 0x00); // movsd [rax], xmm0
+             Emit(0x48, 0xC7, 0x40, 0x08); Int32(tag); // mov qword [rax+8], type tag
+         }
+@@ -1440,8 +1587,9 @@ namespace STL.Compiler.Native
+         }
+ 
+         // Header: next (8), total size (uint32), flags (uint32).
+-        // Flags: bit 0 = mark, bit 1 = array. Strings have no outgoing
+-        // references. Array cells tagged string/array are traced; literal
++        // Flags: bit 0 = mark, bit 1 = legacy array, bit 2 = packed numeric array.
++        // Strings and packed numeric arrays have no outgoing references.
++        // Legacy array cells tagged string/array are traced; literal
+         // strings do not appear in the allocation list. Mark to a fixed
+         // point before sweeping, so unreachable cycles are reclaimed.
+         public void EmitHeapRuntime()
+@@ -1524,7 +1672,7 @@ namespace STL.Compiler.Native
+             Mark(cell);
+             Emit(0x4D, 0x85, 0xD2); JumpCondition(0x84, nextOwner);
+             Emit(0x49, 0x83, 0x79, 0x08, 0x02); JumpCondition(0x82, nextCell); // unset/number
+-            Emit(0x49, 0x83, 0x79, 0x08, 0x03); JumpCondition(0x87, nextCell); // sized numeric tags 4..20, not references
++            Emit(0x49, 0x83, 0x79, 0x08, 0x03); JumpCondition(0x87, nextCell); // only reference tags 2 and 3
+             Emit(0x49, 0x39, 0x11); JumpCondition(0x84, mark);
+             Mark(nextCell);
+             Emit(0x49, 0x83, 0xC1, 0x10);
+diff --git a/docs/STL-NATIVE-PACKED-ARRAYS.md b/docs/STL-NATIVE-PACKED-ARRAYS.md
+new file mode 100644
+index 0000000..18fa895
+--- /dev/null
++++ b/docs/STL-NATIVE-PACKED-ARRAYS.md
+@@ -0,0 +1,11 @@
++# Native packed numeric arrays
++
++Apply after `stl_typed_collections_strings.patch`.
++
++The syntax and range checks are unchanged. `newArray(int8 10 20 30)` creates an int8 array. All 17 numeric kinds use physical packed storage in native mode. `uint1` stores eight elements per byte, least significant bit first. Integer kinds store little-endian two's-complement or unsigned words; float8 uses E4M3 with reserved exponent 15, float16 uses binary16, float32 uses binary32, and float64 uses binary64. Unsigned float kinds use the same layout with the existing sign constraint. Values are checked and rounded before storage. Small floats are decoded back to the existing binary64 expression ABI. No optional F16C instructions or DLL are needed.
++
++The allocator header is 16 bytes. The packed payload header is 16 bytes (length and element tag), followed by ceil(length/8) bytes for uint1 or length times element width otherwise. The collector identifies packed numeric arrays by flag 4 and does not traverse their contents. Legacy arrays keep their original layout and flag 2. Indexing verifies both the layout flag and shared tag. GC accounting includes both headers, not any internal overhead of the CRT allocator.
++
++This does not shrink scalar stack slots, function arguments, temporaries, or structure fields. They still occupy 8 bytes; retyping and conservative root scanning require a separate layout design. The managed interpreter's array representation is unchanged. Typed arrays are still one-dimensional; FFI buffers retain their legacy representation. There is no new syntax for allocating a packed array by length.
++
++Run the following in native mode: `NativePackedArrayStorage.stl`, `NativePackedSmallFloats.stl`, `NativePackedArrayLegacyGC.stl` (compare the corresponding expected files). `NativePackedArrayBounds.stl` must terminate with an out-of-range error. Also rerun the previous `TypedCollections.stl`, `TypedArrayNativeGC.stl`, and typed-array error programs.
+diff --git a/docs/STL-TYPED-COLLECTIONS.md b/docs/STL-TYPED-COLLECTIONS.md
+index aceab1c..17923a4 100644
+--- a/docs/STL-TYPED-COLLECTIONS.md
++++ b/docs/STL-TYPED-COLLECTIONS.md
+@@ -6,6 +6,6 @@ Apply after stl_explicit_types_floats.patch. This supersedes the old explicit `s
+ * `newArray(int8 10 20 int16 30)` creates a homogeneous numeric array, because the first initializer has an explicit numeric prefix. At least two initializers are needed in this syntax. Later initializers and writes are converted to the array's established element type with checked range/fraction/sign rules. Explicit casts on individual writes do not change the array's element type. Create a replacement array to change that type. `newArray(n)` still means allocate a legacy array of length n; `newArray(1 2 3)` remains a legacy array. The interpreter retains its previous mixed-value array behavior when no explicit first prefix is used; native legacy arrays still reject explicitly sized elements.
+ * Reads, writes, len, arrGet(array index), arrSet(array index value), and user function specialization on array types are implemented for one-dimensional typed arrays. arrSet returns the converted stored value. Array aliases retain their element type. No typed multidimensional arrays or nested typed arrays in native mode yet. Matrix routines, FFI buffers and parallel map are not adapted to typed native arrays. The interpreter continues to expose its existing additional array APIs; their typed-array parity is not guaranteed.
+ * Structure fields can have any implemented numeric type and follow the same protected-assignment rules as variables. Native restrictions on structure scope and retyping in control flow remain unchanged.
+-* Native cells retain the existing 8-byte payload plus 8-byte tag; all 17 numeric element types have distinct tags (4..20), and the collector traces only string/array tags 2 and 3. This is not packed storage. Native typed indexes are converted to the existing numeric indexing representation; huge nonexact indexes are rejected. Legacy fractional indexes still truncate. Typed array storage is independent of any future ABI/FFI changes.
++* The packed-array update uses one shared numeric tag (4..20) and a contiguous payload in the declared numeric representation. Legacy cells retain their 8-byte payload plus 8-byte tag; the collector traces only legacy array reference tags 2 and 3. Native typed indexes are converted to the existing numeric indexing representation; huge nonexact indexes are rejected. Legacy fractional indexes still truncate. Typed array storage is independent of any future ABI/FFI changes.
+ 
+ Run `tests/TypedCollections.stl` in both modes and compare `tests/TypedCollections.expected.txt`. The seven independent error programs are `TypedArrayOverflow`, `TypedArrayInitializerOverflow`, `TypedArrayExplicitWriteOverflow`, `TypedArrayUnsignedFloat`, `TypedArrayAliasOverflow`, `TypedStructureOverflow`, and `TypedStringImplicitChange`. `TypedArrayNativeGC.stl` checks the native collector while exact uint64 values are live. Existing `ExplicitTypes.stl` and `ExplicitTypesInvalidString.stl` are updated to remove the obsolete prefix.
+diff --git a/tests/NativePackedArrayBounds.stl b/tests/NativePackedArrayBounds.stl
+new file mode 100644
+index 0000000..f25e092
+--- /dev/null
++++ b/tests/NativePackedArrayBounds.stl
+@@ -0,0 +1,2 @@
++a = newArray(uint1 0 1)
++a[2] = 1
+diff --git a/tests/NativePackedArrayLegacyGC.expected.txt b/tests/NativePackedArrayLegacyGC.expected.txt
+new file mode 100644
+index 0000000..b18492c
+--- /dev/null
++++ b/tests/NativePackedArrayLegacyGC.expected.txt
+@@ -0,0 +1,3 @@
++keep me
++-2147483648
++2147483647
+diff --git a/tests/NativePackedArrayLegacyGC.stl b/tests/NativePackedArrayLegacyGC.stl
+new file mode 100644
+index 0000000..6cb2dd0
+--- /dev/null
++++ b/tests/NativePackedArrayLegacyGC.stl
+@@ -0,0 +1,7 @@
++// Exercise both GC layouts. The heap string is reachable via the legacy array.
++a = newArray("keep" + " me" "other")
++b = newArray(int32 -2147483648 2147483647)
++gcCollect()
++writeln arrGetString(a 0)
++writeln b[0]
++writeln b[1]
+diff --git a/tests/NativePackedArrayStorage.expected.txt b/tests/NativePackedArrayStorage.expected.txt
+new file mode 100644
+index 0000000..4bae867
+--- /dev/null
++++ b/tests/NativePackedArrayStorage.expected.txt
+@@ -0,0 +1,14 @@
++34
++35
++36
++40
++48
++1
++1
++0
++-128
++127
++65535
++-2.5
++18446744073709551615
++9007199254740993
+diff --git a/tests/NativePackedArrayStorage.stl b/tests/NativePackedArrayStorage.stl
+new file mode 100644
+index 0000000..60ed7ec
+--- /dev/null
++++ b/tests/NativePackedArrayStorage.stl
+@@ -0,0 +1,28 @@
++// Native only: gcLiveBytes includes the 16-byte allocator header.
++before = gcLiveBytes()
++flags = newArray(uint1 1 0 1 0 1 0 1 0 1)
++writeln gcLiveBytes() - before
++before = gcLiveBytes()
++small = newArray(int8 -128 0 127)
++writeln gcLiveBytes() - before
++before = gcLiveBytes()
++medium = newArray(uint16 0 65535)
++writeln gcLiveBytes() - before
++before = gcLiveBytes()
++real = newArray(float32 1.25 float32 -2.5)
++writeln gcLiveBytes() - before
++before = gcLiveBytes()
++wide = newArray(uint64 18446744073709551615 uint64 9007199254740993)
++writeln gcLiveBytes() - before
++flags[7] = 1
++flags[8] = 0
++gcCollect()
++writeln flags[6]
++writeln flags[7]
++writeln flags[8]
++writeln small[0]
++writeln small[2]
++writeln medium[1]
++writeln real[1]
++writeln wide[0]
++writeln wide[1]
+diff --git a/tests/NativePackedSmallFloats.expected.txt b/tests/NativePackedSmallFloats.expected.txt
+new file mode 100644
+index 0000000..e2c011f
+--- /dev/null
++++ b/tests/NativePackedSmallFloats.expected.txt
+@@ -0,0 +1,6 @@
++float8 subnormal
++float8 negative
++float8 normal
++float16 subnormal
++float16 negative
++float16 normal
+diff --git a/tests/NativePackedSmallFloats.stl b/tests/NativePackedSmallFloats.stl
+new file mode 100644
+index 0000000..86b9c7c
+--- /dev/null
++++ b/tests/NativePackedSmallFloats.stl
+@@ -0,0 +1,11 @@
++a = newArray(float8 0.001953125 float8 -240 0.015625)
++b = newArray(float16 0.000000059604644775390625 float16 -65504 0.00006103515625)
++a[1] = float8 -1.5
++b[1] = float16 -2.25
++gcCollect()
++if a[0] == float8 0.001953125 writeln "float8 subnormal"
++if a[1] == float8 -1.5 writeln "float8 negative"
++if a[2] == float8 0.015625 writeln "float8 normal"
++if b[0] == float16 0.000000059604644775390625 writeln "float16 subnormal"
++if b[1] == float16 -2.25 writeln "float16 negative"
++if b[2] == float16 0.00006103515625 writeln "float16 normal"

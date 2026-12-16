@@ -1,0 +1,8 @@
+import stlmanaged stl
+
+r = managedCall("ManagedDemo.dll", "ManagedDemo.Entry", "Length", "STL")
+writeln r[0]
+writeln r[1]
+r = managedCall("ManagedDemo.dll", "ManagedDemo.Entry", "Negative", "")
+writeln r[0]
+writeln r[1]

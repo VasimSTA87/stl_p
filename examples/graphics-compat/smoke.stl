@@ -1,0 +1,4 @@
+import dll STL_Graphics
+writeln ShouldClose()
+Close()
+writeln ShouldClose()

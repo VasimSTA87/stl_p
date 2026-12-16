@@ -1,0 +1,338 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 2edeab6..c89c6ae 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -514,12 +514,12 @@ namespace STL.Compiler.Native
+             var parameters = info.Definition.NativeParameters;
+             for (int i = 0; i < parameters.Count; i++)
+             {
+-                int slot = emitter.NewVariableSlot();
++                ValueKind kind = info.ParameterKinds[i];
++                int slot = IsSizedNumeric(kind) ? emitter.NewPackedVariableSlot(TypedArrayTag(kind)) : emitter.NewVariableSlot();
+                 variables.Add(parameters[i], slot);
+-                kinds.Add(parameters[i], info.ParameterKinds[i]);
++                kinds.Add(parameters[i], kind);
+                 assigned.Add(parameters[i]);
+-                emitter.LoadArgument(i);
+-                emitter.StoreSlot(slot);
++                emitter.StoreIncomingArgument(i, slot);
+             }
+             InitializeNumber("pi", Math.PI);
+             InitializeNumber("e", Math.E);
+@@ -1507,13 +1507,19 @@ namespace STL.Compiler.Native
+         {
+             if (controlDepth > 0 && variables.ContainsKey(name) && kinds[name] != kind)
+                 throw new CompilerException("Native MVP: variable or field '" + name + "' cannot change type inside control flow.", 0);
+-            kinds[name] = kind;
+             int offset;
+-            if (!variables.TryGetValue(name, out offset))
++            bool exists = variables.TryGetValue(name, out offset);
++            bool packed = IsSizedNumeric(kind);
++            // Retyping changes the storage location only when the encoding
++            // changes. Branch/loop type changes are rejected above as before.
++            if (!exists || (kinds[name] != kind && (packed || IsSizedNumeric(kinds[name]))))
+             {
+-                offset = emitter.NewVariableSlot();
+-                variables.Add(name, offset);
++                int previous = offset;
++                offset = packed ? emitter.NewPackedVariableSlot(TypedArrayTag(kind)) : emitter.NewVariableSlot();
++                variables[name] = offset;
++                if (exists) emitter.ClearNamedRoot(previous);
+             }
++            kinds[name] = kind;
+             emitter.StoreSlot(offset);
+             assigned.Add(name);
+         }
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index f8a284f..59e3193 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -16,7 +16,16 @@ namespace STL.Compiler.Native
+         private readonly List<BranchFixup> branches = new List<BranchFixup>();
+         private int slots;
+         private int frameStart = -1;
+-        private int frameBoundFixup;
++        private int frameBoundFixup, frameClearFixup;
++        // Named numeric storage follows the ordinary 8-byte root/ABI slots.
++        // Negative slot IDs are compile-time handles, never machine displacements.
++        private sealed class PackedLocal
++        {
++            public int Tag, Offset, Bit;
++        }
++        private readonly List<PackedLocal> packedLocals = new List<PackedLocal>();
++        private readonly List<KeyValuePair<int, int>> packedReferences = new List<KeyValuePair<int, int>>();
++        private int packedBytes, flagByte, nextFlagBit;
+         private bool registerFrame;
+         private readonly HashSet<int> persistentSlots = new HashSet<int>();
+         private readonly Label heapAllocate = new Label();
+@@ -162,6 +171,8 @@ namespace STL.Compiler.Native
+             frameStart = code.Count;
+             slots = 0;
+             persistentSlots.Clear();
++            packedLocals.Clear(); packedReferences.Clear();
++            packedBytes = 0; flagByte = 0; nextFlagBit = 8;
+             registerFrame = roots;
+             Emit(0x48, 0x81, 0xEC); // sub rsp, imm32
+             Int32(0);
+@@ -172,8 +183,7 @@ namespace STL.Compiler.Native
+                 Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcFrames);
+                 Emit(0x48, 0x89, 0x44, 0x24, 0x60); // mov [rsp+96], rax
+                 Emit(0x4C, 0x8D, 0x94, 0x24); // lea r10, [rsp+frameSize]
+-                frameBoundFixup = code.Count; Int32(0);
+-                Emit(0x4C, 0x89, 0x54, 0x24, 0x68); // mov [rsp+104], r10
++                frameClearFixup = code.Count; Int32(0);
+                 Emit(0x48, 0x8D, 0x44, 0x24, 0x70); // lea rax, [rsp+112]
+                 var clear = new Label(); var done = new Label();
+                 Mark(clear);
+@@ -181,6 +191,10 @@ namespace STL.Compiler.Native
+                 Emit(0x48, 0xC7, 0x00); Int32(0); // mov qword [rax],0
+                 Emit(0x48, 0x83, 0xC0, 0x08); Jump(clear);
+                 Mark(done);
++                // The compact numeric tail is initialized but not traced by GC.
++                Emit(0x4C, 0x8D, 0x94, 0x24); // lea r10,[rsp+rootEnd]
++                frameBoundFixup = code.Count; Int32(0);
++                Emit(0x4C, 0x89, 0x54, 0x24, 0x68);
+                 Emit(0x48, 0x8D, 0x44, 0x24, 0x60);
+                 Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcFrames);
+             }
+@@ -196,6 +210,16 @@ namespace STL.Compiler.Native
+             Int32(checked(index * 8));
+         }
+ 
++        public void StoreIncomingArgument(int index, int slot)
++        {
++            // Packed encoders make no calls, but the bit encoder clobbers ECX.
++            // Preserve the private ABI's argument pointer in unused shadow space.
++            if (slot < 0) Emit(0x48, 0x89, 0x0C, 0x24); // mov [rsp],rcx
++            LoadArgument(index);
++            StoreSlot(slot);
++            if (slot < 0) Emit(0x48, 0x8B, 0x0C, 0x24); // mov rcx,[rsp]
++        }
++
+         public void Call(Label target, int firstArgumentSlot)
+         {
+             if (firstArgumentSlot < 0) Emit(0x31, 0xC9); // xor ecx, ecx
+@@ -211,12 +235,18 @@ namespace STL.Compiler.Native
+         public void EndFrame(bool entryPoint)
+         {
+             if (frameStart < 0) throw new InvalidOperationException("No open frame.");
+-            int required = SlotBase + slots * 8;
++            int rootEnd = SlotBase + slots * 8;
++            int required = checked(rootEnd + packedBytes);
+             int frameSize = ((required + 8 + 15) & ~15) - 8;
++            if (frameSize > 4088)
++                throw new CompilerException("Native: stack frame limit exceeded.", 0);
++            foreach (var reference in packedReferences)
++                Patch32(reference.Key, rootEnd + reference.Value);
+             Patch32(frameStart + 3, frameSize);
+             if (registerFrame)
+             {
+-                Patch32(frameBoundFixup, frameSize);
++                Patch32(frameClearFixup, frameSize);
++                Patch32(frameBoundFixup, rootEnd);
+                 // Restore previous root frame without changing the XMM0 result.
+                 Emit(0x48, 0x8B, 0x44, 0x24, 0x60);
+                 Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcFrames);
+@@ -255,6 +285,42 @@ namespace STL.Compiler.Native
+             return offset;
+         }
+ 
++        public int NewPackedVariableSlot(int tag)
++        {
++            // Rootless worker/callback frames keep the original ABI storage.
++            if (!registerFrame) return NewVariableSlot();
++            int width = PackedWidth(tag);
++            var local = new PackedLocal { Tag = tag };
++            if (width == 0)
++            {
++                if (nextFlagBit == 8) { flagByte = packedBytes++; nextFlagBit = 0; }
++                local.Offset = flagByte; local.Bit = nextFlagBit++;
++            }
++            else
++            {
++                local.Offset = packedBytes;
++                packedBytes = checked(packedBytes + width);
++            }
++            packedLocals.Add(local);
++            return -packedLocals.Count;
++        }
++
++        private PackedLocal PackedLocalAddress(int slot)
++        {
++            PackedLocal local = packedLocals[-slot - 1];
++            Emit(0x48, 0x8D, 0x84, 0x24); // lea rax,[rsp+packedOffset]
++            packedReferences.Add(new KeyValuePair<int, int>(code.Count, local.Offset));
++            Int32(0);
++            if (local.Tag == 4) { Emit(0xB9); Int32(local.Bit); } // mov ecx,bit
++            return local;
++        }
++
++        public void ClearNamedRoot(int slot)
++        {
++            if (slot < 0) return;
++            Emit(0x48, 0xC7, 0x84, 0x24); Int32(slot); Int32(0);
++        }
++
+         public int SlotCount { get { return slots; } }
+ 
+         // Release expression temporaries when their enclosing statement ends.
+@@ -1237,12 +1303,14 @@ namespace STL.Compiler.Native
+ 
+         public void LoadSlot(int offset)
+         {
++            if (offset < 0) { ReadPackedElement(PackedLocalAddress(offset).Tag); return; }
+             Emit(0xF2, 0x0F, 0x10, 0x84, 0x24); // movsd xmm0, [rsp+disp32]
+             Int32(offset);
+         }
+ 
+         public void StoreSlot(int offset)
+         {
++            if (offset < 0) { WritePackedElement(PackedLocalAddress(offset).Tag); return; }
+             Emit(0xF2, 0x0F, 0x11, 0x84, 0x24); // movsd [rsp+disp32], xmm0
+             Int32(offset);
+         }
+diff --git a/docs/STL-NATIVE-PACKED-LOCALS.md b/docs/STL-NATIVE-PACKED-LOCALS.md
+new file mode 100644
+index 0000000..a22a18d
+--- /dev/null
++++ b/docs/STL-NATIVE-PACKED-LOCALS.md
+@@ -0,0 +1,7 @@
++# Compact native numeric locals and fields
++
++Apply after `stl_native_packed_arrays.patch`. No syntax changes. Named explicitly typed numeric variables and named structure fields in registered native frames use a compact area after the ordinary eight-byte slots. The 17 numeric kinds reuse the packed-array encodings. Eight uint1 locations share one byte, even if other typed variables are declared between them. Integer widths and float widths are 1, 2, 4 or 8 bytes; locations may be unaligned (supported on x86-64). The prologue zeroes the entire frame; the GC root header ends at the boundary before the numeric area. Displacement fixups resolve after all expression slots have been allocated. Windows x64 frame alignment, unwind metadata and the 4088-byte frame limit are preserved.
++
++A same-type assignment reuses the existing location. An explicit type change in straight-line code allocates another location with the new encoding; the old location is not reused in this implementation. A discarded ordinary slot is cleared, so it cannot retain a stale reference. Native type changes inside loops or branches remain subject to the pre-existing static-type restrictions. The private call ABI and expression temporaries remain eight-byte words; typed parameters are packed after being copied, without clobbering the argument pointer. Rootless worker/callback frames retain ordinary storage. Interpreter storage is unchanged. This reduces named numeric payloads, not necessarily total frame size by the same proportion; alignment, ABI slots, temporaries and retired locations remain.
++
++Run NativePackedLocals.stl and NativePackedLocalsGC.stl in native mode and compare their expected output files. NativePackedLocalsOverflow.stl must fail with a range/overflow error. Rerun previous array, typed scalar, function, control-flow and GC regression cases. These STL programs require a built Windows compiler; the accompanying machine-code check tests extracted x86-64 fragments, not the full C# compiler.
+diff --git a/tests/NativePackedLocals.expected.txt b/tests/NativePackedLocals.expected.txt
+new file mode 100644
+index 0000000..d9e0459
+--- /dev/null
++++ b/tests/NativePackedLocals.expected.txt
+@@ -0,0 +1,20 @@
++-128
++65535
++-1.5
++0.125
++2.5
++18446744073709551615
++0
++0
++1
++1
++1
++9007199254740993
++hello
++127
++5000000
++3.5
++0
++point
++18446744073709551615
++0
+diff --git a/tests/NativePackedLocals.stl b/tests/NativePackedLocals.stl
+new file mode 100644
+index 0000000..fc9c0b7
+--- /dev/null
++++ b/tests/NativePackedLocals.stl
+@@ -0,0 +1,54 @@
++// Compare with NativePackedLocals.expected.txt in native mode.
++a = int8 -128
++b = uint16 65535
++c = float8 -1.5
++d = float16 0.125
++e = float32 2.5
++f = uint64 18446744073709551615
++flag0 = uint1 1
++flag1 = uint1 0
++flag2 = uint1 1
++flag3 = uint1 0
++flag4 = uint1 1
++flag5 = uint1 0
++flag6 = uint1 1
++flag7 = uint1 0
++flag8 = uint1 1
++flag7 = true
++flag0 = false
++writeln a
++writeln b
++writeln c
++writeln d
++writeln e
++writeln f
++writeln flag0
++writeln flag1
++writeln flag2
++writeln flag7
++writeln flag8
++a = int64 9007199254740993
++writeln a
++a = "hello"
++writeln a
++a = int8 127
++writeln a
++struct Point {
++    x = int8 -10
++    y = float16 2.5
++    visible = uint1 1
++    text = "point"
++}
++Point.x = int32 5000000
++Point.y = 3.5
++Point.visible = false
++writeln Point.x
++writeln Point.y
++writeln Point.visible
++writeln Point.text
++function choose(flag value) {
++    if flag return value
++    return uint64 0
++}
++writeln choose(uint1 1 uint64 18446744073709551615)
++writeln choose(uint1 0 uint64 18446744073709551615)
+diff --git a/tests/NativePackedLocalsGC.expected.txt b/tests/NativePackedLocalsGC.expected.txt
+new file mode 100644
+index 0000000..8d92809
+--- /dev/null
++++ b/tests/NativePackedLocalsGC.expected.txt
+@@ -0,0 +1,7 @@
++keep me
++30
++1
++0.125
++9007199254740993
++keep field
++12
+diff --git a/tests/NativePackedLocalsGC.stl b/tests/NativePackedLocalsGC.stl
+new file mode 100644
+index 0000000..14da354
+--- /dev/null
++++ b/tests/NativePackedLocalsGC.stl
+@@ -0,0 +1,18 @@
++text = "keep" + " me"
++values = newArray(int8 10 20 30)
++flag = uint1 1
++small = float16 0.125
++struct Sample {
++    value = uint64 9007199254740993
++    name = "keep" + " field"
++}
++gcCollect()
++writeln text
++writeln values[2]
++writeln flag
++writeln small
++writeln Sample.value
++writeln Sample.name
++text = int8 12
++gcCollect()
++writeln text
+diff --git a/tests/NativePackedLocalsOverflow.stl b/tests/NativePackedLocalsOverflow.stl
+new file mode 100644
+index 0000000..35bde71
+--- /dev/null
++++ b/tests/NativePackedLocalsOverflow.stl
+@@ -0,0 +1,3 @@
++a = int8 127
++a += int8 1
++writeln a

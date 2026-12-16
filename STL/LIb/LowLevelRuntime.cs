@@ -19,6 +19,13 @@ namespace STL.LIb
         public static bool GreaterFlag { get; private set; }
         public static bool LessFlag { get; private set; }
 
+        internal static void Reset()
+        {
+            registers["AX"] = registers["BX"] = registers["CX"] = registers["DX"] = 0;
+            memory.Clear();
+            ZeroFlag = GreaterFlag = LessFlag = false;
+        }
+
         public static bool IsRegister(string name)
         {
             return !string.IsNullOrEmpty(name) && registers.ContainsKey(name);

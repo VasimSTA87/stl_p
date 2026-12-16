@@ -1,0 +1,329 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 95f70ee..bb0727c 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -214,7 +214,7 @@ namespace STL.Compiler.Native
+                 }
+                 if (import.NativeType != "stl")
+                     throw new CompilerException("Native: unsupported library '" + import.NativeModule +
+-                        "' (only STL modules and kernel32.dll are currently supported; managed DLLs need a CLR bridge).", 0);
++                        "' (only STL modules and kernel32.dll are currently supported; use the stlmanaged module for .NET Framework methods).", 0);
+                 string path = Path.GetFullPath(Path.Combine(root, import.NativeModule + ".stl"));
+                 if (active.Contains(path))
+                     throw new CompilerException("Native: circular STL import: " + path, 0);
+@@ -1604,6 +1604,11 @@ namespace STL.Compiler.Native
+             // file, save prompts before overwriting. No hooks or multiselect.
+             get { return 0x80808 | (Export == "GetOpenFileNameW" ? 0x1000 : 2); }
+         }
++        internal bool IsManagedInvoke
++        {
++            get { return string.Equals(Library, "stlmanaged.dll", StringComparison.OrdinalIgnoreCase) && Export == "StlManagedInvoke"; }
++        }
++
+         internal bool IsLogFont
+         {
+             get { return string.Equals(Library, "gdi32.dll", StringComparison.OrdinalIgnoreCase) && Export == "CreateFontIndirectW"; }
+@@ -1615,6 +1620,7 @@ namespace STL.Compiler.Native
+         {
+             get
+             {
++                if (IsManagedInvoke) return 4;
+                 if (IsFileDialog) return 512;
+                 if (IsLogFont) return 92;
+                 if (!string.Equals(Library, "user32.dll", StringComparison.OrdinalIgnoreCase)) return 1;
+@@ -1636,6 +1642,7 @@ namespace STL.Compiler.Native
+         {
+             get
+             {
++                if (IsManagedInvoke) return "extern managed result buffer requires at least 4 bytes";
+                 if (IsFileDialog) return "extern file dialog buffer requires at least 512 bytes";
+                 if (IsLogFont) return "extern LOGFONTW buffer requires at least 92 bytes";
+                 if (IsWindowText) return "extern UTF-16 buffer requires at least 2 bytes";
+@@ -1647,6 +1654,16 @@ namespace STL.Compiler.Native
+ 
+         private void ValidateMessageSignature()
+         {
++            if (IsManagedInvoke)
++            {
++                var expected = new[] { ForeignKind.Utf16, ForeignKind.Utf16, ForeignKind.Utf16,
++                    ForeignKind.Utf16, ForeignKind.OutBytes };
++                bool valid = Result == ForeignKind.I32 && Parameters.Length == expected.Length;
++                if (valid)
++                    for (int i = 0; i < expected.Length; i++) valid &= Parameters[i] == expected[i];
++                if (!valid) throw Invalid("StlManagedInvoke requires i32(utf16,utf16,utf16,utf16,outbytes).");
++                return;
++            }
+             if (IsFileDialog || Array.IndexOf(Parameters, ForeignKind.FileDialog) >= 0)
+             {
+                 if (!IsFileDialog || Result != ForeignKind.I32 || Parameters.Length != 1 || Parameters[0] != ForeignKind.FileDialog)
+diff --git a/STL/Compiler/Native/README.md b/STL/Compiler/Native/README.md
+index 69dab8a..34c1692 100644
+--- a/STL/Compiler/Native/README.md
++++ b/STL/Compiler/Native/README.md
+@@ -690,3 +690,43 @@ general atomic operations and concurrent GC are intentionally not exposed
+ in this release; no new thread may allocate STL heap objects. This avoids
+ advertising a general-purpose threading API that the runtime cannot safely
+ support. The interpreter does not yet implement these operations.
++
++## .NET Framework 4.x DLL bridge (optional)
++
++Ordinary native EXEs still have no CLR dependency. For managed calls, build
++`tools/managed/build.cmd` from an x64 Native Tools Command Prompt for Visual
++Studio (Desktop development with C++, Windows SDK, .NET Framework 4.x).
++The script builds `stlmanaged.dll` and `ManagedDemo.dll` in `examples/managed`
++(or in the directory supplied as its first argument). No /clr build is used.
++
++Open `examples/managed/main.stl` with `examples/managed` as the source root,
++compile its EXE into the same directory, and run it with that working directory.
++The expected output is 0, 3, 0, -42 on separate lines. For editor execution,
++copy `stlmanaged.dll` next to the x64 STL editor executable; managed assembly
++paths are resolved against the process working directory, so use an absolute
++path when running inside the editor if necessary.
++
++```text
++import stlmanaged stl
++r = managedCall("ManagedDemo.dll", "ManagedDemo.Entry", "Length", "STL")
++writeln r[0]
++writeln r[1]
++```
++
++The optional module uses the existing FFI. The exact bridge declaration is
++`i32(utf16,utf16,utf16,utf16,outbytes)`; the compiler and interpreter enforce
++at least four writable bytes for its result. `managedCall` returns a two-cell
++numeric array: signed HRESULT and signed Int32 method result. Only status 0
++indicates success. Nonzero status leaves the value zero. A negative method
++result is valid when status is zero.
++
++The bridge starts CLR v4 via ICLRMetaHost/ICLRRuntimeInfo/ICLRRuntimeHost and
++uses ExecuteInDefaultAppDomain. Methods must be public static `int Method(string)`
++in a trusted .NET Framework 4.x assembly; no arbitrary reflection signatures,
++.NET (Core/5+) support, unloading, or sandboxing. The assembly and its dependencies
++must be accessible at run time. The bridge stays loaded and does not stop CLR.
++The old managed `import name dll` remains interpreter-only; use the new module
++explicitly for native code. Embedded NULs in the UTF-16 FFI strings are not supported.
++
++Run `tests/NativeManagedSmoke.ps1` after building the bridge to exercise native
++success/failure and signed results. Windows testing is required.
+diff --git a/examples/managed/.gitignore b/examples/managed/.gitignore
+new file mode 100644
+index 0000000..71b0f26
+--- /dev/null
++++ b/examples/managed/.gitignore
+@@ -0,0 +1,6 @@
++*.dll
++*.exe
++*.obj
++*.exp
++*.lib
++*.pdb
+diff --git a/examples/managed/main.stl b/examples/managed/main.stl
+new file mode 100644
+index 0000000..823e52c
+--- /dev/null
++++ b/examples/managed/main.stl
+@@ -0,0 +1,8 @@
++import stlmanaged stl
++
++r = managedCall("ManagedDemo.dll", "ManagedDemo.Entry", "Length", "STL")
++writeln r[0]
++writeln r[1]
++r = managedCall("ManagedDemo.dll", "ManagedDemo.Entry", "Negative", "")
++writeln r[0]
++writeln r[1]
+diff --git a/examples/managed/stlmanaged.stl b/examples/managed/stlmanaged.stl
+new file mode 100644
+index 0000000..aaa43dc
+--- /dev/null
++++ b/examples/managed/stlmanaged.stl
+@@ -0,0 +1,12 @@
++extern("stlManagedInvoke", "stlmanaged.dll", "StlManagedInvoke", "i32", "utf16", "utf16", "utf16", "utf16", "outbytes")
++
++// Return [HRESULT, signed Int32 result]. A failure leaves result zero.
++public function managedCall(assemblyPath typeName methodName argument) {
++    bytes = newArray(4)
++    status = stlManagedInvoke(assemblyPath, typeName, methodName, argument, bytes)
++    value = bytes[0] + bytes[1] * 256 + bytes[2] * 65536 + bytes[3] * 16777216
++    if value >= 2147483648 {
++        value = value - 4294967296
++    }
++    return newArray(status, value)
++}
+diff --git a/tests/NativeManagedSmoke.ps1 b/tests/NativeManagedSmoke.ps1
+new file mode 100644
+index 0000000..184c865
+--- /dev/null
++++ b/tests/NativeManagedSmoke.ps1
+@@ -0,0 +1,69 @@
++param(
++    [Parameter(Mandatory=$true)] [string] $AssemblyPath,
++    [string] $BridgeDirectory = (Join-Path $PSScriptRoot '..\examples\managed')
++)
++$ErrorActionPreference = 'Stop'
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or -not [Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-managed-' + [Guid]::NewGuid().ToString('N'))
++[IO.Directory]::CreateDirectory($root) | Out-Null
++function Test-Managed([string]$name,[string]$source,[string]$expected,[int]$exitCode=0) {
++    $exe = Join-Path $root ($name + '.exe')
++    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    $process = New-Object Diagnostics.Process
++    $process.StartInfo.FileName = $exe
++    $process.StartInfo.WorkingDirectory = $root
++    $process.StartInfo.UseShellExecute = $false
++    $process.StartInfo.RedirectStandardOutput = $true
++    $process.StartInfo.RedirectStandardError = $true
++    $process.StartInfo.CreateNoWindow = $true
++    try {
++        [void]$process.Start()
++        $stdout = $process.StandardOutput.ReadToEndAsync()
++        $stderr = $process.StandardError.ReadToEndAsync()
++        if (-not $process.WaitForExit(30000)) {
++            $process.Kill(); $process.WaitForExit(); throw "$name timed out"
++        }
++        $actual = $stdout.GetAwaiter().GetResult().Replace("`r`n","`n").TrimEnd([char]10)
++        if ($actual -cne $expected -or $process.ExitCode -ne $exitCode) {
++            throw "$name expected '$expected' exit=$exitCode; got '$actual' exit=$($process.ExitCode) stderr=$($stderr.GetAwaiter().GetResult())"
++        }
++    } finally { $process.Dispose() }
++    Write-Host "PASS $name"
++}
++try {
++    foreach ($dll in @('stlmanaged.dll','ManagedDemo.dll')) {
++        Copy-Item -LiteralPath (Join-Path $BridgeDirectory $dll) -Destination $root
++    }
++    $examples = Join-Path $PSScriptRoot '..\examples\managed'
++    Copy-Item -LiteralPath (Join-Path $examples 'stlmanaged.stl') -Destination $root
++    $sample = Get-Content -LiteralPath (Join-Path $examples 'main.stl') -Raw -Encoding UTF8
++    Test-Managed 'sample' $sample "0`n3`n0`n-42"
++    Test-Managed 'boundaries' 'import stlmanaged stl a=managedCall("ManagedDemo.dll","ManagedDemo.Entry","Minimum","") b=managedCall("ManagedDemo.dll","ManagedDemo.Entry","Maximum","") writeln a[0] writeln a[1] writeln b[0] writeln b[1]' "0`n-2147483648`n0`n2147483647"
++    # Construct source with Unicode without depending on PS 5.1 script encoding.
++    $word = -join @([char]0x0421,[char]0x0422,[char]0x041B)
++    Test-Managed 'unicode' ('import stlmanaged stl r=managedCall("ManagedDemo.dll","ManagedDemo.Entry","Length","'+$word+'") writeln r[0] writeln r[1]') "0`n3"
++    Test-Managed 'missing' 'import stlmanaged stl r=managedCall("Missing.dll","ManagedDemo.Entry","Length","STL") writeln r[0] != 0 writeln r[1]' "1`n0"
++    Test-Managed 'after-failure' 'import stlmanaged stl r=managedCall("Missing.dll","ManagedDemo.Entry","Length","STL") r=managedCall("ManagedDemo.dll","ManagedDemo.Entry","Length","STL") writeln r[0] writeln r[1]' "0`n3"
++    $decl = 'extern("invoke","stlmanaged.dll","StlManagedInvoke","i32","utf16","utf16","utf16","utf16","outbytes") '
++    Test-Managed 'short-buffer' ($decl+'a=newArray(3) invoke("ManagedDemo.dll","ManagedDemo.Entry","Length","STL",a)') 'STL runtime error: extern managed result buffer requires at least 4 bytes' 2
++    $bad = 'extern("invoke","stlmanaged.dll","StlManagedInvoke","i32","utf16")'
++    $rejected = $false
++    try { $compile.Invoke($null,[object[]]@($bad,(Join-Path $root 'bad.exe'),$root,$null)) | Out-Null }
++    catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($e.Message -notmatch 'StlManagedInvoke requires') { throw }
++        $rejected = $true
++    }
++    if (-not $rejected) { throw 'Invalid managed signature was accepted' }
++    Write-Host 'PASS invalid-signature'
++    # The regular native executable must not import stlmanaged.dll.
++    Test-Managed 'no-managed-dependency' 'writeln 42' '42'
++    $image = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $root 'no-managed-dependency.exe')))
++    if ($image.Contains('stlmanaged.dll')) { throw 'Unexpected managed bridge import' }
++    Write-Host 'PASS no managed dependency'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }
+diff --git a/tools/managed/ManagedDemo.cs b/tools/managed/ManagedDemo.cs
+new file mode 100644
+index 0000000..049f392
+--- /dev/null
++++ b/tools/managed/ManagedDemo.cs
+@@ -0,0 +1,10 @@
++namespace ManagedDemo
++{
++    public static class Entry
++    {
++        public static int Length(string argument) { return argument.Length; }
++        public static int Negative(string argument) { return -42; }
++        public static int Minimum(string argument) { return int.MinValue; }
++        public static int Maximum(string argument) { return int.MaxValue; }
++    }
++}
+diff --git a/tools/managed/build.cmd b/tools/managed/build.cmd
+new file mode 100644
+index 0000000..63c1d70
+--- /dev/null
++++ b/tools/managed/build.cmd
+@@ -0,0 +1,20 @@
++@echo off
++setlocal
++rem Run in the x64 Native Tools Command Prompt for Visual Studio.
++where cl.exe >nul 2>&1 || (echo cl.exe not found. Use x64 Native Tools Command Prompt.& exit /b 1)
++if /i not "%VSCMD_ARG_TGT_ARCH%"=="x64" (echo An x64 MSVC toolchain is required.& exit /b 1)
++set "OUT=%~1"
++if not defined OUT set "OUT=%~dp0..\..\examples\managed"
++if not exist "%OUT%" (
++    mkdir "%OUT%" || exit /b 1
++)
++for %%I in ("%OUT%") do set "OUT=%%~fI"
++set "CSC=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
++if not exist "%CSC%" (echo .NET Framework 4.x C# compiler not found.& exit /b 1)
++pushd "%OUT%" || exit /b 1
++cl.exe /nologo /LD /MT /O2 /W4 /EHsc "%~dp0stlmanaged.cpp" /link /MACHINE:X64 /OUT:stlmanaged.dll
++if errorlevel 1 (popd& exit /b 1)
++"%CSC%" /nologo /target:library /platform:anycpu /out:ManagedDemo.dll "%~dp0ManagedDemo.cs"
++if errorlevel 1 (popd& exit /b 1)
++popd
++echo Built stlmanaged.dll and ManagedDemo.dll in "%OUT%".
+diff --git a/tools/managed/stlmanaged.cpp b/tools/managed/stlmanaged.cpp
+new file mode 100644
+index 0000000..2a81a57
+--- /dev/null
++++ b/tools/managed/stlmanaged.cpp
+@@ -0,0 +1,56 @@
++// Windows x64 bridge to .NET Framework 4.x. No /clr compilation is needed.
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <metahost.h>
++#include <mscoree.h>
++#include <cstring>
++#pragma comment(lib, "mscoree.lib")
++
++// The caller supplies a writable four-byte result buffer. The STL compiler
++// and interpreter enforce its minimum size before entering this export.
++// The return value is HRESULT; a negative managed result is NOT an error.
++extern "C" __declspec(dllexport) HRESULT WINAPI StlManagedInvoke(
++    LPCWSTR assemblyPath, LPCWSTR typeName, LPCWSTR methodName,
++    LPCWSTR argument, unsigned char* result) noexcept
++{
++    if (!result) return E_POINTER;
++    std::memset(result, 0, sizeof(DWORD));
++    if (!assemblyPath || !*assemblyPath || !typeName || !*typeName ||
++        !methodName || !*methodName || !argument) return E_INVALIDARG;
++
++    wchar_t fullPath[32768];
++    DWORD pathLength = GetFullPathNameW(assemblyPath, ARRAYSIZE(fullPath), fullPath, nullptr);
++    if (!pathLength) return HRESULT_FROM_WIN32(GetLastError());
++    if (pathLength >= ARRAYSIZE(fullPath)) return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
++
++    DWORD attributes = GetFileAttributesW(fullPath);
++    if (attributes == INVALID_FILE_ATTRIBUTES) return HRESULT_FROM_WIN32(GetLastError());
++    if (attributes & FILE_ATTRIBUTE_DIRECTORY) return HRESULT_FROM_WIN32(ERROR_DIRECTORY);
++
++    ICLRMetaHost* meta = nullptr;
++    ICLRRuntimeInfo* runtime = nullptr;
++    ICLRRuntimeHost* host = nullptr;
++    BOOL loadable = FALSE, started = FALSE;
++    DWORD startupFlags = 0, value = 0;
++
++    HRESULT hr = CLRCreateInstance(CLSID_CLRMetaHost, IID_ICLRMetaHost,
++        reinterpret_cast<void**>(&meta));
++    if (SUCCEEDED(hr)) hr = meta->GetRuntime(L"v4.0.30319", IID_ICLRRuntimeInfo,
++        reinterpret_cast<void**>(&runtime));
++    if (SUCCEEDED(hr)) hr = runtime->IsLoadable(&loadable);
++    if (SUCCEEDED(hr) && !loadable) hr = E_FAIL;
++    if (SUCCEEDED(hr)) hr = runtime->GetInterface(CLSID_CLRRuntimeHost, IID_ICLRRuntimeHost,
++        reinterpret_cast<void**>(&host));
++    if (SUCCEEDED(hr)) hr = runtime->IsStarted(&started, &startupFlags);
++    if (SUCCEEDED(hr) && !started) hr = host->Start();
++    if (SUCCEEDED(hr)) hr = host->ExecuteInDefaultAppDomain(fullPath, typeName,
++        methodName, argument, &value);
++    if (hr == S_OK) std::memcpy(result, &value, sizeof(value));
++
++    // Do not stop CLR: it is shared by subsequent calls and, in the editor,
++    // by the interpreter itself. No CLR work takes place inside DllMain.
++    if (host) host->Release();
++    if (runtime) runtime->Release();
++    if (meta) meta->Release();
++    return hr;
++}

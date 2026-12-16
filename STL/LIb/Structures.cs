@@ -37,12 +37,13 @@ namespace STL.LIb
             return structures[structName];
         }
 
-        public static void SetValue(string structName, string valueName, Value value)
+        public static void SetValue(string structName, string valueName, Value value, bool explicitTypeChange = false)
         {
             AccessControl.EnsureAccessible("structure", structName);
             if (IsExistsValue(structName, valueName))
             {
-                structures[structName][valueName] = value;
+                structures[structName][valueName] = SizedTypes.Assign(structName + "." + valueName,
+                    structures[structName][valueName], value, explicitTypeChange);
                 return;
             }
             if (!IsExistsStructure(structName))

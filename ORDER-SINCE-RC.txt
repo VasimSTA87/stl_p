@@ -1,0 +1,17 @@
+patches/34_stl_fix_cs0136.patch
+patches/35_stl_native_graphics_compat.patch
+patches/36_stl_fix_ffi_result_range.patch
+patches/37_stl_fix_gdi_handles.patch
+patches/38_stl_fix_null_string_array.patch
+patches/39_stl_explicit_types_interpreter.patch
+patches/40_stl_explicit_types_native_integers.patch
+patches/41_stl_explicit_types_floats.patch
+patches/42_stl_typed_collections_strings.patch
+patches/43_stl_native_packed_arrays.patch
+patches/44_stl_native_packed_locals.patch
+patches/45_stl_typed_ndarrays.patch
+patches/46_stl_typed_ffi.patch
+patches/47_stl_native_flow_types.patch
+patches/48_stl_native_runtime_numeric_tags.patch
+patches/49_stl_native_runtime_arithmetic.patch
+patches/50_stl_native_runtime_expressions.patch

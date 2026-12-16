@@ -1,0 +1,552 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index c89c6ae..398482c 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -117,15 +117,42 @@ namespace STL.Compiler.Native
+             else if (!IsNumericKind(kind)) throw new CompilerException("Native: condition must be numeric.", 0);
+         }
+ 
++        // Encode rank and numeric leaf kind in the specialization key. Rank one
++        // keeps its previous values; higher ranks contain references to children.
++        private const int MaxTypedRank = 8;
++        private const int TypedKindCount = (int)ValueKind.ufloat64 - (int)ValueKind.uint1 + 1;
+         private static bool IsTypedArray(ValueKind kind)
+-        { return (int)kind >= (int)ValueKind.Array_uint1 && (int)kind <= (int)ValueKind.Array_ufloat64; }
+-        private static ValueKind TypedArrayKind(ValueKind element)
++        { return (int)kind >= (int)ValueKind.Array_uint1 && (int)kind < (int)ValueKind.Array_uint1 + MaxTypedRank * TypedKindCount; }
++        private static int TypedRank(ValueKind kind)
++        { return ((int)kind - (int)ValueKind.Array_uint1) / TypedKindCount + 1; }
++        private static ValueKind TypedArrayKind(ValueKind element, int rank = 1)
+         {
+-            return (ValueKind)((int)ValueKind.Array_uint1 + (int)element - (int)ValueKind.uint1);
++            if (!IsSizedNumeric(element) || rank < 1 || rank > MaxTypedRank)
++                throw new CompilerException("Native: invalid typed array rank or leaf type.", 0);
++            return (ValueKind)((int)ValueKind.Array_uint1 + (rank - 1) * TypedKindCount + (int)element - (int)ValueKind.uint1);
+         }
+         private static ValueKind ElementKind(ValueKind array)
+         {
+-            return (ValueKind)((int)ValueKind.uint1 + (int)array - (int)ValueKind.Array_uint1);
++            return (ValueKind)((int)ValueKind.uint1 + ((int)array - (int)ValueKind.Array_uint1) % TypedKindCount);
++        }
++        private static ValueKind IndexedKind(ValueKind array, int indices)
++        {
++            int rank = TypedRank(array);
++            if (indices < 1 || indices > rank)
++                throw new CompilerException("Native: incorrect number of typed array indices.", 0);
++            return indices == rank ? ElementKind(array) : TypedArrayKind(ElementKind(array), rank - indices);
++        }
++        private static bool HasTypedFill(IList<Expression> args, bool matrix)
++        { return args.Count >= 2 && (!matrix || args.Count == 3) && args[args.Count - 1] is ExplicitTypeExpression; }
++        private static ValueKind TypedAccessKind(ValueKind array, int indices, bool set, string name)
++        {
++            if (name == "arrGetString") throw new CompilerException("Native: a numeric typed array cannot return a string.", 0);
++            if ((name == "matrixGet" || name == "matrixSet") && TypedRank(array) != 2)
++                throw new CompilerException("Native: matrix access requires rank two.", 0);
++            ValueKind result = IndexedKind(array, indices);
++            if (set && IsTypedArray(result)) throw new CompilerException("Native: use a complete index to write a typed array element; replacing subarrays is not allowed.", 0);
++            if (name == "arrGetArray" && !IsTypedArray(result)) throw new CompilerException("Native: arrGetArray requires a subarray index.", 0);
++            return result;
+         }
+         private static int TypedArrayTag(ValueKind element)
+         { return 4 + (int)element - (int)ValueKind.uint1; }
+@@ -897,7 +924,7 @@ namespace STL.Compiler.Native
+                 if (!locals.TryGetValue(index.NativeVariable, out kind))
+                     throw new CompilerException("Native: variable '" + index.NativeVariable + "' is not definitely assigned.", 0);
+                 if (!kind.HasValue) return null;
+-                if (IsTypedArray(kind.Value)) return ElementKind(kind.Value);
++                if (IsTypedArray(kind.Value)) return IndexedKind(kind.Value, 1);
+                 return kind == ValueKind.String || kind == ValueKind.StringArray ? ValueKind.String : ValueKind.Number;
+             }
+             var binary = expression as BinaryExpression;
+@@ -1022,21 +1049,24 @@ namespace STL.Compiler.Native
+                     case "newArray":
+                         if (args.Count > 1 && !known) return null;
+                         return args.Count > 1 && args[0] is ExplicitTypeExpression && IsSizedNumeric(types[0]) ? TypedArrayKind(types[0]) : ValueKind.Array;
+-                    case "newNDArray": case "newMatrix": case "arrGetArray": return ValueKind.Array;
++                    case "newNDArray": case "newMatrix":
++                        if (!HasTypedFill(args, call.NativeName == "newMatrix")) return ValueKind.Array;
++                        return known ? (ValueKind?)TypedArrayKind(types[args.Count - 1], args.Count - 1) : null;
++                    case "dims": case "shape": return ValueKind.Array;
+                     case "stringToArray": return ValueKind.StringArray;
+-                    case "arrGetString": case "input": case "readf": case "utf16Decode": return ValueKind.String;
+-                    case "arrSet":
++                    case "input": case "readf": case "utf16Decode": return ValueKind.String;
++                    case "arrSet": case "matrixSet":
+                         if (args.Count < 3 || !known) return null;
+-                        return IsTypedArray(types[0]) ? ElementKind(types[0]) : types[args.Count - 1];
+-                    case "arrGet":
+-                        if (!known) return null;
+-                        return args.Count > 0 && IsTypedArray(types[0]) ? ElementKind(types[0]) : ValueKind.Number;
+-                    case "len": case "matrixGet": case "matrixRows": case "matrixCols":
++                        return IsTypedArray(types[0]) ? TypedAccessKind(types[0], args.Count - 2, true, call.NativeName) : types[args.Count - 1];
++                    case "arrGet": case "arrGetArray": case "arrGetString": case "matrixGet":
++                        if (args.Count < 2 || !known) return null;
++                        return IsTypedArray(types[0]) ? TypedAccessKind(types[0], args.Count - 1, false, call.NativeName) :
++                            call.NativeName == "arrGetArray" ? ValueKind.Array : call.NativeName == "arrGetString" ? ValueKind.String : ValueKind.Number;
++                    case "len": case "matrixRows": case "matrixCols":
+                     case "gcCollect": case "gcLiveBytes":
+                     case "sin": case "cos": case "tan": case "toNum":
+                     case "existsFile": case "writef": case "appendText": case "copy": case "move": case "del":
+                     case "band": case "bor": case "bxor": case "bnot": case "bshl": case "bshr": return ValueKind.Number;
+-                    case "matrixSet": return args.Count == 4 && known ? (ValueKind?)types[3] : null;
+                     default: throw new CompilerException("Native: unknown or unsupported function '" + call.NativeName + "'.", 0);
+                 }
+             }
+@@ -1311,8 +1341,9 @@ namespace STL.Compiler.Native
+                     }
+                     return ValueKind.Number;
+                 case "newNDArray":
+-                    if (args.Count < 1 || args.Count > 8)
+-                        throw new CompilerException("Native: newNDArray expects 1..8 dimensions.", 0);
++                    int rank = args.Count - (HasTypedFill(args, false) ? 1 : 0);
++                    if (rank < 1 || rank > MaxTypedRank)
++                        throw new CompilerException("Native: newNDArray expects 1..8 dimensions and an optional typed fill.", 0);
+                     return EmitDimensions(args, false);
+                 case "newMatrix":
+                     if (args.Count != 2 && args.Count != 3)
+@@ -1323,14 +1354,22 @@ namespace STL.Compiler.Native
+                         throw new CompilerException("Native: array getter expects array and index(es).", 0);
+                     ValueKind result = call.NativeName == "arrGetString" ? ValueKind.String :
+                         call.NativeName == "arrGetArray" ? ValueKind.Array : ValueKind.Number;
+-                    return EmitIndexedCall(args, false, result, call.NativeName == "arrGet");
++                    return EmitIndexedCall(args, false, result, call.NativeName);
+                 case "arrSet": case "matrixSet":
+                     if (args.Count < 3 || (call.NativeName == "matrixSet" && args.Count != 4))
+                         throw new CompilerException("Native: array setter expects array, index(es), value.", 0);
+-                    return EmitIndexedCall(args, true, ValueKind.Number, call.NativeName == "arrSet");
++                    return EmitIndexedCall(args, true, ValueKind.Number, call.NativeName);
++                case "dims": case "shape":
++                    if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
++                    ValueKind shapeKind = EmitExpression(args[0]);
++                    if (!IsTypedArray(shapeKind)) throw new CompilerException("Native: dims/shape currently require a typed array.", 0);
++                    EmitTypedShape(TypedRank(shapeKind));
++                    return ValueKind.Array;
+                 case "matrixRows": case "matrixCols":
+                     if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
+-                    RequireArray(args[0]);
++                    ValueKind matrixKind = EmitExpression(args[0]);
++                    if (!IsArrayKind(matrixKind) || (IsTypedArray(matrixKind) && TypedRank(matrixKind) != 2))
++                        throw new CompilerException("Native: matrixRows/matrixCols require a rank-two matrix.", 0);
+                     if (call.NativeName == "matrixCols")
+                     {
+                         int matrix = emitter.NewSlot(); emitter.StoreSlot(matrix);
+@@ -1350,19 +1389,18 @@ namespace STL.Compiler.Native
+         private static int ArrayTag(ValueKind kind)
+         {
+             if (kind == ValueKind.Null || IsSizedNumeric(kind) || IsTypedArray(kind))
+-                throw new CompilerException("Native: use a typed first numeric element for typed arrays; nested typed arrays and null elements are not supported.", 0);
++                throw new CompilerException("Native: use a typed first numeric element for typed arrays; inserting typed arrays into legacy arrays and null elements are not supported.", 0);
+             return kind == ValueKind.Number ? 1 : kind == ValueKind.String ? 2 : 3;
+         }
+ 
+         // Evaluate all call arguments before walking the array, matching the
+         // interpreter's function-call evaluation order.
+-        private ValueKind EmitIndexedCall(IList<Expression> args, bool set, ValueKind result, bool allowTyped)
++        private ValueKind EmitIndexedCall(IList<Expression> args, bool set, ValueKind result, string name)
+         {
+             ValueKind arrayKind = EmitExpression(args[0]);
+             if (!IsArrayKind(arrayKind)) throw new CompilerException("Native: an array is required.", 0);
+             bool typed = IsTypedArray(arrayKind);
+-            if (typed && (!allowTyped || args.Count != (set ? 3 : 2)))
+-                throw new CompilerException("Native: typed arrays require a single index and arrGet/arrSet.", 0);
++            ValueKind target = typed ? TypedAccessKind(arrayKind, args.Count - (set ? 2 : 1), set, name) : result;
+             int current = emitter.NewSlot(); emitter.StoreSlot(current);
+             var indices = new List<int>();
+             for (int i = 1; i < args.Count - (set ? 1 : 0); i++)
+@@ -1376,8 +1414,8 @@ namespace STL.Compiler.Native
+                 result = EmitExpression(args[args.Count - 1]);
+                 if (typed)
+                 {
+-                    ConvertTyped(result, ElementKind(arrayKind), false, "typed array element");
+-                    result = ElementKind(arrayKind);
++                    ConvertTyped(result, target, false, "typed array element");
++                    result = target;
+                 }
+                 value = emitter.NewSlot(); emitter.StoreSlot(value);
+             }
+@@ -1386,8 +1424,8 @@ namespace STL.Compiler.Native
+                 emitter.LoadSlot(indices[i]); emitter.ArrayGet(current, 3); emitter.StoreSlot(current);
+             }
+             int last = indices[indices.Count - 1];
+-            if (typed) result = ElementKind(arrayKind);
+-            int tag = typed ? TypedArrayTag(result) : ArrayTag(result);
++            if (typed) result = target;
++            int tag = typed ? (IsTypedArray(result) ? 3 : TypedArrayTag(result)) : ArrayTag(result);
+             if (set)
+             {
+                 emitter.ArraySet(current, last, value, tag);
+@@ -1399,31 +1437,69 @@ namespace STL.Compiler.Native
+ 
+         private ValueKind EmitDimensions(IList<Expression> args, bool matrix)
+         {
+-            int count = matrix ? 2 : args.Count;
++            bool typed = HasTypedFill(args, matrix);
++            int count = matrix ? 2 : args.Count - (typed ? 1 : 0);
+             var sizes = new List<int>();
++            var sizeKinds = new List<ValueKind>();
+             for (int i = 0; i < count; i++)
+             {
+-                RequireNumber(args[i]);
+-                int slot = emitter.NewSlot(); emitter.StoreSlot(slot); sizes.Add(slot);
++                ValueKind sizeKind = EmitExpression(args[i]);
++                if (!typed && !IsNumericKind(sizeKind)) throw new CompilerException("Native: a numeric dimension is required.", 0);
++                int slot = emitter.NewSlot(); emitter.StoreSlot(slot); sizes.Add(slot); sizeKinds.Add(sizeKind);
+             }
+             int fill = -1, tag = 1;
+-            if (matrix)
++            ValueKind leafKind = ValueKind.Number;
++            if (typed || matrix)
+             {
+-                if (args.Count == 3) tag = ArrayTag(EmitExpression(args[2]));
++                if (args.Count > count)
++                {
++                    leafKind = EmitExpression(args[count]);
++                    tag = typed ? TypedArrayTag(leafKind) : ArrayTag(leafKind);
++                }
+                 else emitter.LoadNumber(0);
+                 fill = emitter.NewSlot(); emitter.StoreSlot(fill);
+             }
+-            foreach (int slot in sizes) { emitter.LoadSlot(slot); emitter.CheckArraySize(); }
++            for (int i = 0; i < sizes.Count; i++)
++            {
++                emitter.LoadSlot(sizes[i]);
++                if (typed)
++                {
++                    ConvertInteger(sizeKinds[i], ValueKind.uint32, false, "typed array dimension");
++                    emitter.SizedIntegerToDouble(true, false, "typed array dimension");
++                    emitter.StoreSlot(sizes[i]);
++                    emitter.CheckPositiveArraySize();
++                }
++                else emitter.CheckArraySize();
++            }
+             EmitDimension(sizes, 0, fill, tag);
+-            return ValueKind.Array;
++            return typed ? TypedArrayKind(leafKind, count) : ValueKind.Array;
++        }
++
++        // Typed dimensions are positive and rectangular. Read one child per
++        // level to build the ordinary numeric shape array; no leaf conversion.
++        private void EmitTypedShape(int rank)
++        {
++            int current = emitter.NewSlot(); emitter.StoreSlot(current);
++            emitter.LoadNumber(rank); emitter.NewArray();
++            int shape = emitter.NewSlot(); emitter.StoreSlot(shape);
++            int index = emitter.NewSlot(), length = emitter.NewSlot();
++            for (int i = 0; i < rank; i++)
++            {
++                emitter.LoadSlot(current); emitter.ArrayLength(); emitter.StoreSlot(length);
++                emitter.LoadNumber(i); emitter.StoreSlot(index);
++                emitter.ArraySet(shape, index, length);
++                if (i + 1 < rank)
++                { emitter.LoadNumber(0); emitter.ArrayGet(current, 3); emitter.StoreSlot(current); }
++            }
++            emitter.LoadSlot(shape);
+         }
+ 
+         // Emits one runtime loop per dimension. Each level roots its parent
+         // before allocating children, including across automatic collection.
+         private void EmitDimension(IList<int> sizes, int depth, int fill, int fillTag)
+         {
+-            emitter.LoadSlot(sizes[depth]); emitter.NewArray();
+             bool leaf = depth == sizes.Count - 1;
++            emitter.LoadSlot(sizes[depth]); emitter.NewArray(leaf && fillTag >= 4 ? fillTag : 0);
+             if (leaf && fill < 0) return;
+             int parent = emitter.NewSlot(); emitter.StoreSlot(parent);
+             int index = emitter.NewSlot(); emitter.LoadNumber(0); emitter.StoreSlot(index);
+@@ -1473,7 +1549,7 @@ namespace STL.Compiler.Native
+             int tag;
+             if (IsTypedArray(arrayKind))
+             {
+-                ValueKind target = ElementKind(arrayKind);
++                ValueKind target = TypedAccessKind(arrayKind, 1, true, "arrSet");
+                 ConvertTyped(kind, target, false, "typed array element");
+                 tag = TypedArrayTag(target);
+             }
+@@ -1832,8 +1908,8 @@ namespace STL.Compiler.Native
+                 RequireArrayIndex(arrayAccess.NativeIndex);
+                 if (IsTypedArray(kind))
+                 {
+-                    ValueKind element = ElementKind(kind);
+-                    emitter.ArrayGet(arraySlot, TypedArrayTag(element));
++                    ValueKind element = IndexedKind(kind, 1);
++                    emitter.ArrayGet(arraySlot, IsTypedArray(element) ? 3 : TypedArrayTag(element));
+                     return element;
+                 }
+                 if (kind == ValueKind.String)
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 59e3193..58beaf6 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -1395,6 +1395,13 @@ namespace STL.Compiler.Native
+             RuntimeCheck(0x86, "array size out of range (0..10000000)");
+         }
+ 
++        public void CheckPositiveArraySize()
++        {
++            CheckArraySize();
++            Emit(0x85, 0xC0); // test eax,eax
++            RuntimeCheck(0x85, "typed array dimensions must be positive");
++        }
++
+         // Packed numeric tags correspond to NativeCompiler.ValueKind order.
+         // Zero width denotes a bit-packed uint1 array.
+         private static int PackedWidth(int tag)
+diff --git a/STL/Expressions/FunctionalExpression.cs b/STL/Expressions/FunctionalExpression.cs
+index 638bb4d..23892f9 100644
+--- a/STL/Expressions/FunctionalExpression.cs
++++ b/STL/Expressions/FunctionalExpression.cs
+@@ -7,6 +7,19 @@
+             Function function = Functions.Get(name);
+             if (function is ArrayFunction && size > 1 && arguments[0] is ExplicitTypeExpression)
+                 return ArrayValue.FromTypedInitializers(values);
++            if (((function is NewNdArrayFunction && size > 1) || (function is NewMatrixFunction && size == 3)) &&
++                arguments[size - 1] is ExplicitTypeExpression)
++                return ArrayValue.CreateTypedDimensions(values, size - 1);
++            if (function is MatrixSetFunction && size == 4 && values[0] is ArrayValue typedMatrix && typedMatrix.TypedRank > 0)
++            {
++                if (typedMatrix.TypedRank != 2) throw SizedTypes.Error("matrixSet requires rank two.");
++                var indices = new[] { values[1].ToInt(), values[2].ToInt() };
++                typedMatrix.SetAt(indices, values[3]);
++                return typedMatrix.GetAt(indices);
++            }
++            if ((function is MatrixGetFunction || function is MatrixRowsFunction || function is MatrixColsFunction) &&
++                size > 0 && values[0] is ArrayValue matrix && matrix.TypedRank > 0 && matrix.TypedRank != 2)
++                throw SizedTypes.Error("Matrix access requires rank two.");
+             if (function is UserDefineFunction userDefineFunction)
+             {
+                 if (size != userDefineFunction.GetArgsCount())
+diff --git a/STL/LIb/ArrayValue.cs b/STL/LIb/ArrayValue.cs
+index 96c9af5..b639525 100644
+--- a/STL/LIb/ArrayValue.cs
++++ b/STL/LIb/ArrayValue.cs
+@@ -9,6 +9,41 @@ namespace STL.LIb
+         // the array object, so aliases and copies cannot bypass its checks.
+         private readonly string elementKind;
+         internal string ElementKind { get { return elementKind; } }
++        private readonly int nestedRank;
++        internal int TypedRank { get { return elementKind == null ? 0 : (nestedRank == 0 ? 1 : nestedRank); } }
++
++        internal static ArrayValue CreateTypedDimensions(Value[] args, int rank)
++        {
++            if (rank < 1 || rank > 8 || args.Length != rank + 1)
++                throw SizedTypes.Error("Expected 1..8 dimensions and a typed initial value.");
++            var fill = args[rank] as SizedNumber;
++            if (fill == null) throw SizedTypes.Error("Expected a typed numeric initial value.");
++            var dimensions = new int[rank];
++            for (int i = 0; i < rank; i++)
++            {
++                var size = (SizedNumber)SizedTypes.ConvertValue("uint32", args[i], false);
++                if (size.Integer < 1 || size.Integer > 10000000)
++                    throw SizedTypes.Error("Typed array dimensions must be in 1..10000000.");
++                dimensions[i] = (int)size.Integer;
++            }
++            return CreateTypedDimension(dimensions, 0, fill);
++        }
++
++        private static ArrayValue CreateTypedDimension(int[] dimensions, int depth, SizedNumber fill)
++        {
++            int rank = dimensions.Length - depth;
++            var array = new ArrayValue(dimensions[depth], fill.Kind, rank);
++            for (int i = 0; i < array.elements.Length; i++)
++                array.elements[i] = rank == 1 ? (Value)fill : CreateTypedDimension(dimensions, depth + 1, fill);
++            return array;
++        }
++
++        private ArrayValue(int size, string kind, int rank)
++        {
++            elementKind = kind;
++            nestedRank = rank;
++            elements = new Value[size];
++        }
+ 
+         internal static ArrayValue FromTypedInitializers(Value[] values)
+         {
+@@ -26,6 +61,7 @@ namespace STL.LIb
+ 
+         private Value CheckElement(Value value)
+         {
++            if (TypedRank > 1) throw SizedTypes.Error("Use a complete index to write a typed array element; replacing subarrays is not allowed.");
+             if (elementKind != null) return SizedTypes.ConvertValue(elementKind, value, false);
+             return value;
+         }
+@@ -47,6 +83,7 @@ namespace STL.LIb
+             if (array == null)
+                 throw new System.ArgumentNullException(nameof(array));
+             elementKind = array.elementKind;
++            nestedRank = array.nestedRank;
+             elements = new Value[array.elements.Length];
+             array.elements.CopyTo(elements, 0);
+         }
+@@ -117,6 +154,7 @@ namespace STL.LIb
+ 
+         public ArrayValue Append(Value value)
+         {
++            if (nestedRank != 0) throw SizedTypes.Error("A dimensioned typed array has fixed lengths.");
+             Value[] next = new Value[elements.Length + 1];
+             elements.CopyTo(next, 0);
+             next[next.Length - 1] = CheckElement(value);
+diff --git a/docs/STL-TYPED-NDARRAYS.md b/docs/STL-TYPED-NDARRAYS.md
+new file mode 100644
+index 0000000..1a36453
+--- /dev/null
++++ b/docs/STL-TYPED-NDARRAYS.md
+@@ -0,0 +1,14 @@
++# Typed multidimensional arrays (experimental)
++
++Apply after `stl_native_packed_locals.patch`.
++
++- `newMatrix(2 3 int16 0)` creates two rows of three signed 16-bit values, all initialized to zero.
++- `newNDArray(2 3 4 uint64 0)` creates a rank-three array. An explicit type expression in the final argument denotes the numeric fill, not another dimension (when there are at least two arguments). Existing calls with untyped dimensions/fill retain their meaning. When a dimension is explicitly typed, use an untyped dimension in final position or append an explicitly typed fill to avoid ambiguity.
++- Typed dimensioned arrays support ranks 1..8, each dimension an exact integer in 1..10000000. Allocation remains limited by memory. Indices are zero-based.
++- `arrGet(a 0 1 2)` reads a scalar; `arrGet(a 0)` and `a[0]` return a child array with the correct rank and numeric kind. Children are aliases, not copies. `arrSet` requires all remaining indices and preserves the leaf kind with the existing conversion/range checks.
++- `matrixGet`, `matrixSet`, `matrixRows`, `matrixCols` support typed rank-two matrices. `matrixSet` returns the converted stored value. `shape` / `dims` return an ordinary numeric array of lengths for typed arrays in native mode.
++- A typed dimensioned array has a fixed rectangular shape. Replacing a child or resizing it is not supported. Updating scalar entries through a child alias is supported.
++- Native parent nodes use the legacy reference layout (GC-traced tag 3); leaf nodes use the compact numeric layout (GC-untraced flag 4) introduced by the packed-array patch. The entire multidimensional object is not one contiguous buffer. Interpreter arrays retain CLR object storage.
++- Matrix arithmetic (add/sub/mul/transpose) is not extended by this patch. Native `dims`/`shape` for legacy arrays and exact FFI buffers are still out of scope.
++
++Tests: `TypedNDArray.stl` (both modes), `NativeTypedNDArrayGC.stl` (native only), corresponding expected output files, and six expected-error cases (`Overflow`, `Bounds`, `FractionalDimension`, `ZeroDimension`, `ReplaceRow`, `WrongRank`). They are regression inputs; executing them requires a rebuilt STL runtime/compiler.
+diff --git a/tests/NativeTypedNDArrayGC.expected.txt b/tests/NativeTypedNDArrayGC.expected.txt
+new file mode 100644
+index 0000000..eff88c9
+--- /dev/null
++++ b/tests/NativeTypedNDArrayGC.expected.txt
+@@ -0,0 +1,3 @@
++9007199254740993
++18446744073709551615
++18446744073709551615
+diff --git a/tests/NativeTypedNDArrayGC.stl b/tests/NativeTypedNDArrayGC.stl
+new file mode 100644
+index 0000000..d7d17db
+--- /dev/null
++++ b/tests/NativeTypedNDArrayGC.stl
+@@ -0,0 +1,15 @@
++// Native: force several collections, preserving nested numeric arrays.
++cube = newNDArray(4 8 12 uint64 9007199254740993)
++arrSet(cube 3 7 11 uint64 18446744073709551615)
++i = 0
++while i < 100 {
++    scratch = newMatrix(2 10 int8 3)
++    i += 1
++}
++gcCollect()
++writeln arrGet(cube 0 0 0)
++writeln arrGet(cube 3 7 11)
++row = arrGet(cube 3 7)
++cube = newNDArray(1 1 1 uint64 0)
++gcCollect()
++writeln row[11]
+diff --git a/tests/TypedNDArray.expected.txt b/tests/TypedNDArray.expected.txt
+new file mode 100644
+index 0000000..ee73c8e
+--- /dev/null
++++ b/tests/TypedNDArray.expected.txt
+@@ -0,0 +1,19 @@
++32000
++2
++3
++123
++42
++42
++18446744073709551615
++9007199254740993
++123
++3
++2
++3
++4
++18446744073709551615
++1
++0
++2.75
++1.5
++7
+diff --git a/tests/TypedNDArray.stl b/tests/TypedNDArray.stl
+new file mode 100644
+index 0000000..8f0f110
+--- /dev/null
++++ b/tests/TypedNDArray.stl
+@@ -0,0 +1,38 @@
++// Run in both modes. All indices are zero-based.
++m = newMatrix(2 3 int16 0)
++matrixSet(m 1 2 32000)
++writeln matrixGet(m 1 2)
++writeln matrixRows(m)
++writeln matrixCols(m)
++row = m[1]
++row[0] = 123
++writeln arrGet(m 1 0)
++writeln matrixSet(m 0 1 42)
++writeln matrixGet(m 0 1)
++cube = newNDArray(2 3 4 uint64 18446744073709551615)
++writeln arrGet(cube 1 2 3)
++arrSet(cube 0 1 2 uint64 9007199254740993)
++plane = arrGet(cube 0)
++line = arrGet(plane 1)
++writeln line[2]
++line[3] = uint64 123
++writeln arrGet(cube 0 1 3)
++s = shape(cube)
++writeln len(s)
++writeln s[0]
++writeln s[1]
++writeln s[2]
++function readLast(array) {
++    return arrGet(array 1 2 3)
++}
++writeln readLast(cube)
++flags = newMatrix(2 9 uint1 0)
++arrSet(flags 1 8 true)
++writeln arrGet(flags 1 8)
++writeln arrGet(flags 0 8)
++f = newMatrix(2 2 float16 1.5)
++writeln matrixSet(f 1 1 2.75)
++writeln matrixGet(f 0 0)
++// Legacy construction retains its old meaning.
++old = newMatrix(2 2 7)
++writeln matrixGet(old 1 1)
+diff --git a/tests/TypedNDArrayBounds.stl b/tests/TypedNDArrayBounds.stl
+new file mode 100644
+index 0000000..13e3610
+--- /dev/null
++++ b/tests/TypedNDArrayBounds.stl
+@@ -0,0 +1,2 @@
++a = newNDArray(2 3 4 uint8 0)
++writeln arrGet(a 1 3 0)
+diff --git a/tests/TypedNDArrayFractionalDimension.stl b/tests/TypedNDArrayFractionalDimension.stl
+new file mode 100644
+index 0000000..5053fba
+--- /dev/null
++++ b/tests/TypedNDArrayFractionalDimension.stl
+@@ -0,0 +1 @@
++a = newNDArray(2 1.5 int16 0)
+diff --git a/tests/TypedNDArrayOverflow.stl b/tests/TypedNDArrayOverflow.stl
+new file mode 100644
+index 0000000..42b6d92
+--- /dev/null
++++ b/tests/TypedNDArrayOverflow.stl
+@@ -0,0 +1,2 @@
++m = newMatrix(2 2 int8 0)
++matrixSet(m 1 1 128)
+diff --git a/tests/TypedNDArrayReplaceRow.stl b/tests/TypedNDArrayReplaceRow.stl
+new file mode 100644
+index 0000000..5b1333e
+--- /dev/null
++++ b/tests/TypedNDArrayReplaceRow.stl
+@@ -0,0 +1,2 @@
++m = newMatrix(2 2 int8 0)
++m[0] = newArray(int8 1 2)
+diff --git a/tests/TypedNDArrayWrongRank.stl b/tests/TypedNDArrayWrongRank.stl
+new file mode 100644
+index 0000000..bfd750e
+--- /dev/null
++++ b/tests/TypedNDArrayWrongRank.stl
+@@ -0,0 +1,2 @@
++a = newNDArray(2 2 2 int16 0)
++writeln matrixGet(a 0 0)
+diff --git a/tests/TypedNDArrayZeroDimension.stl b/tests/TypedNDArrayZeroDimension.stl
+new file mode 100644
+index 0000000..7cf9626
+--- /dev/null
++++ b/tests/TypedNDArrayZeroDimension.stl
+@@ -0,0 +1 @@
++a = newMatrix(0 2 int16 0)

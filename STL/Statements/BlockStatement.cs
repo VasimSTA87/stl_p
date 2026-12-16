@@ -7,6 +7,8 @@ namespace STL.Statements
     {
         private List<Statement> statements;
 
+        internal IReadOnlyList<Statement> NativeStatements { get { return statements.AsReadOnly(); } }
+
         public BlockStatement()
         {
             statements = new List<Statement>();

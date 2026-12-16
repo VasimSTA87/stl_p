@@ -1,0 +1,9 @@
+a = int8 1
+b = int8 1
+flag = 1
+if flag {
+    b = uint64 18446744073709551615
+} else {
+    a = int64 1
+}
+a = b

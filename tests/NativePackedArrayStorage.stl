@@ -1,0 +1,28 @@
+// Native only: gcLiveBytes includes the 16-byte allocator header.
+before = gcLiveBytes()
+flags = newArray(uint1 1 0 1 0 1 0 1 0 1)
+writeln gcLiveBytes() - before
+before = gcLiveBytes()
+small = newArray(int8 -128 0 127)
+writeln gcLiveBytes() - before
+before = gcLiveBytes()
+medium = newArray(uint16 0 65535)
+writeln gcLiveBytes() - before
+before = gcLiveBytes()
+real = newArray(float32 1.25 float32 -2.5)
+writeln gcLiveBytes() - before
+before = gcLiveBytes()
+wide = newArray(uint64 18446744073709551615 uint64 9007199254740993)
+writeln gcLiveBytes() - before
+flags[7] = 1
+flags[8] = 0
+gcCollect()
+writeln flags[6]
+writeln flags[7]
+writeln flags[8]
+writeln small[0]
+writeln small[2]
+writeln medium[1]
+writeln real[1]
+writeln wide[0]
+writeln wide[1]

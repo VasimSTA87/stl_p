@@ -5,6 +5,66 @@ namespace STL.LIb
     internal class ArrayValue : Value
     {
         private Value[] elements;
+        // Null means an ordinary legacy array. A sized element kind belongs to
+        // the array object, so aliases and copies cannot bypass its checks.
+        private readonly string elementKind;
+        internal string ElementKind { get { return elementKind; } }
+        private readonly int nestedRank;
+        internal int TypedRank { get { return elementKind == null ? 0 : (nestedRank == 0 ? 1 : nestedRank); } }
+
+        internal static ArrayValue CreateTypedDimensions(Value[] args, int rank)
+        {
+            if (rank < 1 || rank > 8 || args.Length != rank + 1)
+                throw SizedTypes.Error("Expected 1..8 dimensions and a typed initial value.");
+            var fill = args[rank] as SizedNumber;
+            if (fill == null) throw SizedTypes.Error("Expected a typed numeric initial value.");
+            var dimensions = new int[rank];
+            for (int i = 0; i < rank; i++)
+            {
+                var size = (SizedNumber)SizedTypes.ConvertValue("uint32", args[i], false);
+                if (size.Integer < 1 || size.Integer > 10000000)
+                    throw SizedTypes.Error("Typed array dimensions must be in 1..10000000.");
+                dimensions[i] = (int)size.Integer;
+            }
+            return CreateTypedDimension(dimensions, 0, fill);
+        }
+
+        private static ArrayValue CreateTypedDimension(int[] dimensions, int depth, SizedNumber fill)
+        {
+            int rank = dimensions.Length - depth;
+            var array = new ArrayValue(dimensions[depth], fill.Kind, rank);
+            for (int i = 0; i < array.elements.Length; i++)
+                array.elements[i] = rank == 1 ? (Value)fill : CreateTypedDimension(dimensions, depth + 1, fill);
+            return array;
+        }
+
+        private ArrayValue(int size, string kind, int rank)
+        {
+            elementKind = kind;
+            nestedRank = rank;
+            elements = new Value[size];
+        }
+
+        internal static ArrayValue FromTypedInitializers(Value[] values)
+        {
+            var first = values.Length == 0 ? null : values[0] as SizedNumber;
+            if (first == null) throw SizedTypes.Error("A typed array requires a numeric type prefix in its first initializer.");
+            return new ArrayValue(values, first.Kind);
+        }
+
+        private ArrayValue(Value[] values, string kind)
+        {
+            elementKind = kind;
+            elements = new Value[values.Length];
+            for (int i = 0; i < values.Length; i++) Set(i, values[i]);
+        }
+
+        private Value CheckElement(Value value)
+        {
+            if (TypedRank > 1) throw SizedTypes.Error("Use a complete index to write a typed array element; replacing subarrays is not allowed.");
+            if (elementKind != null) return SizedTypes.ConvertValue(elementKind, value, false);
+            return value;
+        }
 
         public ArrayValue(Value[] elements)
         {
@@ -22,6 +82,8 @@ namespace STL.LIb
         {
             if (array == null)
                 throw new System.ArgumentNullException(nameof(array));
+            elementKind = array.elementKind;
+            nestedRank = array.nestedRank;
             elements = new Value[array.elements.Length];
             array.elements.CopyTo(elements, 0);
         }
@@ -53,7 +115,7 @@ namespace STL.LIb
         public void Set(int index, Value value)
         {
             EnsureIndex(index);
-            elements[index] = value;
+            elements[index] = CheckElement(value);
         }
 
         public Value GetAt(int[] indices)
@@ -92,9 +154,10 @@ namespace STL.LIb
 
         public ArrayValue Append(Value value)
         {
+            if (nestedRank != 0) throw SizedTypes.Error("A dimensioned typed array has fixed lengths.");
             Value[] next = new Value[elements.Length + 1];
             elements.CopyTo(next, 0);
-            next[next.Length - 1] = value;
+            next[next.Length - 1] = CheckElement(value);
             elements = next;
             return this;
         }

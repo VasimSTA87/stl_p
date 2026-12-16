@@ -7,6 +7,10 @@ namespace STL.Statements
         private readonly Expression expression;
         private readonly Statement ifStatement, elseStatement;
 
+        internal Expression NativeCondition { get { return expression; } }
+        internal Statement NativeThen { get { return ifStatement; } }
+        internal Statement NativeElse { get { return elseStatement; } }
+
         public IfStatement(Expression expression, Statement ifStatement, Statement elseStatement)
         {
             this.expression = expression;

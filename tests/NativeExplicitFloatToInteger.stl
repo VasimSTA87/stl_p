@@ -1,0 +1,3 @@
+a = int8 1
+b = float16 1.5
+a = b

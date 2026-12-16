@@ -1,0 +1,3 @@
+a = float32 1
+b = float32 0
+writeln a / b

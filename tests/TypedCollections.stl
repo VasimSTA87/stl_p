@@ -1,0 +1,43 @@
+// Run in both modes. No comma-separated arguments.
+string = "STL"
+writeln string
+string = int32 123
+writeln string
+string = "text"
+writeln string
+nums = newArray(int8 10 20 int16 30)
+nums[0] = 100
+nums[1] += int8 5
+writeln nums[0]
+writeln nums[1]
+writeln len(nums)
+alias = nums
+alias[uint8 2] = int32 50
+writeln arrGet(nums 2)
+writeln arrSet(nums 0 42)
+writeln nums[0]
+function first(array) {
+    return array[0]
+}
+writeln first(nums)
+wide = newArray(uint64 18446744073709551615 uint64 9007199254740993)
+writeln wide[0]
+writeln wide[1]
+real = newArray(float16 1.5 2.5)
+real[0] += float32 0.25
+writeln real[0]
+struct Point {
+    x = int8 10
+    y = float16 2.5
+    title = "point"
+}
+Point.x = 120
+writeln Point.x
+Point.x = int64 5000000
+writeln Point.x
+Point.title = "changed"
+writeln Point.title
+Point.title = int16 15
+writeln Point.title
+Point.title = "restored"
+writeln Point.title

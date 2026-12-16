@@ -1,0 +1,63 @@
+// Native EXE only. Custom class, ordinary nonmodal window, child button.
+extern("wndRegister", "user32.dll", "RegisterClassW", "u32", "windowclass")
+extern("wndModule", "kernel32.dll", "GetModuleHandleW", "handle", "nullptr")
+extern("wndCreate", "user32.dll", "CreateWindowExW", "handle", "u32", "utf16", "utf16", "u32", "i32", "i32", "i32", "i32", "handle", "handle", "handle", "nullptr")
+extern("wndShow", "user32.dll", "ShowWindow", "i32", "handle", "i32")
+extern("wndExists", "user32.dll", "IsWindow", "i32", "handle")
+extern("wndDestroy", "user32.dll", "DestroyWindow", "i32", "handle")
+extern("wndTitle", "user32.dll", "SetWindowTextW", "i32", "handle", "utf16")
+extern("wndPeek", "user32.dll", "PeekMessageW", "i32", "outbytes", "handle", "u32", "u32", "u32")
+extern("wndTranslate", "user32.dll", "TranslateMessage", "i32", "inoutbytes")
+extern("wndDispatch", "user32.dll", "DispatchMessageW", "i64", "inoutbytes")
+extern("wndSleep", "kernel32.dll", "Sleep", "void", "u32")
+extern("wndQuit", "user32.dll", "PostQuitMessage", "void", "i32")
+extern("wndUnregister", "user32.dll", "UnregisterClassW", "i32", "utf16", "handle")
+
+function wndRead32(bytes offset) {
+    return bytes[offset] + bytes[offset + 1] * 256 + bytes[offset + 2] * 65536 + bytes[offset + 3] * 16777216
+}
+
+function onMainWindow(hwnd message wParam lParam) {
+    if message == 273 && band(wParam, 65535) == 101 {
+        wndTitle(hwnd, "STL: button clicked!")
+        writeln "Button clicked"
+        return 1
+    }
+    if message == 256 {
+        writeln "Key: " + wParam
+    }
+    // Returning 0 delegates processing to DefWindowProcW.
+    return 0
+}
+
+wndInstance = wndModule(0)
+if wndRegister("onMainWindow") == 0 {
+    writeln "RegisterClassW failed"
+} else {
+    wndMain = wndCreate(0, "STL_onMainWindow", "STL custom window", 13565952, 100, 100, 500, 280, 0, 0, wndInstance, 0)
+    if wndMain == 0 {
+        writeln "CreateWindowExW failed"
+    } else {
+        // WS_CHILD | WS_VISIBLE | WS_TABSTOP; control identifier 101.
+        wndButton = wndCreate(0, "BUTTON", "Click me", 1342242816, 30, 30, 160, 45, wndMain, 101, wndInstance, 0)
+        if wndButton == 0 { writeln "Button creation failed" }
+        wndShow(wndMain, 5)
+        wndMsg = newArray(48)
+        while wndExists(wndMain) != 0 {
+            if wndPeek(wndMsg, wndMain, 0, 0, 1) != 0 {
+                if wndRead32(wndMsg, 8) == 18 {
+                    wndExit = wndRead32(wndMsg, 16)
+                    if wndExit >= 2147483648 { wndExit -= 4294967296 }
+                    wndQuit(wndExit)
+                    break
+                }
+                wndTranslate(wndMsg)
+                wndDispatch(wndMsg)
+            } else {
+                wndSleep(10)
+            }
+        }
+        if wndExists(wndMain) != 0 { wndDestroy(wndMain) }
+    }
+    wndUnregister("STL_onMainWindow", wndInstance)
+}

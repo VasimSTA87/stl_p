@@ -1,0 +1,649 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 6e48814..bc51287 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -162,6 +162,8 @@ namespace STL.Compiler.Native
+         { return IsSizedNumeric(kind) || kind == ValueKind.String; }
+         private ValueKind PreserveAssignedKind(string name, ValueKind next, Expression expression)
+         {
++            if (uncertain.Contains(name) && !SizedTypes.AllowsTypeChange(expression))
++                throw new CompilerException("Native: '" + name + "' may have different protected types; use an explicit numeric prefix or a quoted literal to reset it.", 0);
+             ValueKind previous;
+             if (assigned.Contains(name) && kinds.TryGetValue(name, out previous) && IsProtectedKind(previous) &&
+                 !SizedTypes.AllowsTypeChange(expression))
+@@ -193,6 +195,29 @@ namespace STL.Compiler.Native
+         private readonly Dictionary<string, ValueKind> kinds = new Dictionary<string, ValueKind>(StringComparer.Ordinal);
+ 
+         private HashSet<string> assigned = new HashSet<string>(StringComparer.Ordinal);
++        // A name may have different encodings on paths that have joined. No
++        // implicit assignment may silently discard a protected runtime type.
++        private readonly HashSet<string> uncertain = new HashSet<string>(StringComparer.Ordinal);
++        // One persistent location per name and encoding, shared by all paths.
++        // Non-packed values share the ordinary eight-byte root slot.
++        private readonly Dictionary<string, Dictionary<ValueKind, int>> namedSlots =
++            new Dictionary<string, Dictionary<ValueKind, int>>(StringComparer.Ordinal);
++        private sealed class FlowState
++        {
++            internal HashSet<string> Assigned, Uncertain;
++            internal Dictionary<string, ValueKind> Kinds;
++            internal Dictionary<string, int> Slots;
++        }
++        private sealed class LoopFlow
++        {
++            internal FlowState Entry;
++            internal readonly List<FlowState> BreakExits = new List<FlowState>();
++            internal readonly Dictionary<string, HashSet<ValueKind>> FirstOrdinary =
++                new Dictionary<string, HashSet<ValueKind>>(StringComparer.Ordinal);
++            internal readonly Dictionary<string, HashSet<ValueKind>> ProtectedWrites =
++                new Dictionary<string, HashSet<ValueKind>>(StringComparer.Ordinal);
++        }
++        private readonly Stack<LoopFlow> loopFlows = new Stack<LoopFlow>();
+         private readonly Stack<X64Emitter.Label> breakTargets = new Stack<X64Emitter.Label>();
+         private readonly Stack<X64Emitter.Label> continueTargets = new Stack<X64Emitter.Label>();
+         private int controlDepth;
+@@ -280,7 +305,7 @@ namespace STL.Compiler.Native
+ 
+         private void InitializeNumber(string name, double value)
+         {
+-            int slot = emitter.NewVariableSlot();
++            int slot = NamedSlot(name, ValueKind.Number);
+             variables.Add(name, slot);
+             kinds.Add(name, ValueKind.Number);
+             assigned.Add(name);
+@@ -528,7 +553,7 @@ namespace STL.Compiler.Native
+         private void EmitFunction(FunctionInfo info)
+         {
+             // Each invocation owns its local variables and temporary slots.
+-            variables.Clear(); kinds.Clear(); assigned.Clear();
++            variables.Clear(); kinds.Clear(); assigned.Clear(); uncertain.Clear(); namedSlots.Clear();
+             controlDepth = 0;
+             returnTarget = new X64Emitter.Label();
+             activeReturnKind = info.ReturnKind.Value;
+@@ -542,7 +567,7 @@ namespace STL.Compiler.Native
+             for (int i = 0; i < parameters.Count; i++)
+             {
+                 ValueKind kind = info.ParameterKinds[i];
+-                int slot = IsSizedNumeric(kind) ? emitter.NewPackedVariableSlot(TypedArrayTag(kind)) : emitter.NewVariableSlot();
++                int slot = NamedSlot(parameters[i], kind);
+                 variables.Add(parameters[i], slot);
+                 kinds.Add(parameters[i], kind);
+                 assigned.Add(parameters[i]);
+@@ -756,6 +781,24 @@ namespace STL.Compiler.Native
+             return true;
+         }
+ 
++        // True if execution can reach the following statement in the same
++        // block. A nested loop may still fall through even if its body exits.
++        private static bool FlowFallsThrough(Statement statement)
++        {
++            if (statement is ReturnStatement || statement is BreakStatement || statement is ContinueStatement)
++                return false;
++            var block = statement as BlockStatement;
++            if (block != null)
++            {
++                foreach (Statement child in block.NativeStatements)
++                    if (!FlowFallsThrough(child)) return false;
++            }
++            var conditional = statement as IfStatement;
++            if (conditional != null && conditional.NativeElse != null)
++                return FlowFallsThrough(conditional.NativeThen) || FlowFallsThrough(conditional.NativeElse);
++            return true;
++        }
++
+         // The parser's struct and enum declarations are named field tables,
+         // not first-class values. A dot cannot occur in a variable identifier.
+         // The trailing dot denotes an existing (possibly empty) structure.
+@@ -772,7 +815,11 @@ namespace STL.Compiler.Native
+             var block = statement as BlockStatement;
+             if (block != null)
+             {
+-                foreach (Statement child in block.NativeStatements) InferStatement(child, locals, function);
++                foreach (Statement child in block.NativeStatements)
++                {
++                    InferStatement(child, locals, function);
++                    if (!FlowFallsThrough(child)) break;
++                }
+                 return;
+             }
+             var structure = statement as StructAssigmentStatement;
+@@ -843,12 +890,21 @@ namespace STL.Compiler.Native
+                 var right = CopyKinds(locals);
+                 InferStatement(conditional.NativeThen, left, function);
+                 if (conditional.NativeElse != null) InferStatement(conditional.NativeElse, right, function);
++                bool leftLive = FlowFallsThrough(conditional.NativeThen);
++                bool rightLive = conditional.NativeElse == null || FlowFallsThrough(conditional.NativeElse);
+                 locals.Clear();
+-                foreach (var pair in left)
++                if (leftLive != rightLive)
++                {
++                    foreach (var pair in leftLive ? left : right) locals.Add(pair.Key, pair.Value);
++                }
++                else if (leftLive)
+                 {
+-                    ValueKind? other;
+-                    if (right.TryGetValue(pair.Key, out other))
+-                        locals.Add(pair.Key, pair.Value == other ? pair.Value : null);
++                    foreach (var pair in left)
++                    {
++                        ValueKind? other;
++                        if (right.TryGetValue(pair.Key, out other))
++                            locals.Add(pair.Key, pair.Value == other ? pair.Value : null);
++                    }
+                 }
+                 return;
+             }
+@@ -1612,25 +1668,54 @@ namespace STL.Compiler.Native
+             if (!(statement is BlockStatement)) emitter.ClearTemporariesSince(first);
+         }
+ 
+-        private void StoreNamedValue(string name, ValueKind kind)
++        private int NamedSlot(string name, ValueKind kind)
+         {
+-            if (controlDepth > 0 && variables.ContainsKey(name) && kinds[name] != kind)
+-                throw new CompilerException("Native MVP: variable or field '" + name + "' cannot change type inside control flow.", 0);
+-            int offset;
+-            bool exists = variables.TryGetValue(name, out offset);
+-            bool packed = IsSizedNumeric(kind);
+-            // Retyping changes the storage location only when the encoding
+-            // changes. Branch/loop type changes are rejected above as before.
+-            if (!exists || (kinds[name] != kind && (packed || IsSizedNumeric(kinds[name]))))
++            Dictionary<ValueKind, int> locations;
++            if (!namedSlots.TryGetValue(name, out locations))
++            {
++                locations = new Dictionary<ValueKind, int>();
++                namedSlots.Add(name, locations);
++            }
++            ValueKind encoding = IsSizedNumeric(kind) ? kind : ValueKind.Number;
++            int slot;
++            if (!locations.TryGetValue(encoding, out slot))
++            {
++                slot = IsSizedNumeric(kind) ? emitter.NewPackedVariableSlot(TypedArrayTag(kind)) : emitter.NewVariableSlot();
++                locations.Add(encoding, slot);
++            }
++            return slot;
++        }
++
++        private static void RecordKind(Dictionary<string, HashSet<ValueKind>> map, string name, ValueKind kind)
++        {
++            HashSet<ValueKind> values;
++            if (!map.TryGetValue(name, out values))
++            {
++                values = new HashSet<ValueKind>();
++                map.Add(name, values);
++            }
++            values.Add(kind);
++        }
++
++        private void StoreNamedValue(string name, ValueKind kind, bool explicitChange = true)
++        {
++            foreach (LoopFlow loop in loopFlows)
+             {
+-                int previous = offset;
+-                offset = packed ? emitter.NewPackedVariableSlot(TypedArrayTag(kind)) : emitter.NewVariableSlot();
+-                variables[name] = offset;
+-                if (exists) emitter.ClearNamedRoot(previous);
++                if (loop.Entry.Assigned.Contains(name)) continue;
++                if (!assigned.Contains(name) && !explicitChange) RecordKind(loop.FirstOrdinary, name, kind);
++                if (IsProtectedKind(kind)) RecordKind(loop.ProtectedWrites, name, kind);
+             }
++            int slot = NamedSlot(name, kind);
++            // The old ordinary pointer slot must not retain an object after a
++            // numeric retype. This MOV leaves the expression result intact.
++            int root;
++            if (namedSlots[name].TryGetValue(ValueKind.Number, out root) && root != slot)
++                emitter.ClearNamedRoot(root);
++            variables[name] = slot;
+             kinds[name] = kind;
+-            emitter.StoreSlot(offset);
++            emitter.StoreSlot(slot);
+             assigned.Add(name);
++            uncertain.Remove(name);
+         }
+ 
+         private void EmitStructure(StructAssigmentStatement structure)
+@@ -1663,7 +1748,11 @@ namespace STL.Compiler.Native
+             var block = statement as BlockStatement;
+             if (block != null)
+             {
+-                foreach (Statement child in block.NativeStatements) EmitStatement(child);
++                foreach (Statement child in block.NativeStatements)
++                {
++                    EmitStatement(child);
++                    if (!FlowFallsThrough(child)) break;
++                }
+                 return;
+             }
+             var returned = statement as ReturnStatement;
+@@ -1703,7 +1792,7 @@ namespace STL.Compiler.Native
+                 string key = FieldKey(fieldAssignment.NativeStructureName, fieldAssignment.NativeFieldName);
+                 ValueKind fieldKind = EmitExpression(fieldAssignment.NativeExpression);
+                 fieldKind = PreserveAssignedKind(key, fieldKind, fieldAssignment.NativeExpression);
+-                StoreNamedValue(key, fieldKind);
++                StoreNamedValue(key, fieldKind, SizedTypes.AllowsTypeChange(fieldAssignment.NativeExpression));
+                 return;
+             }
+             var assignment = statement as AssigmentStatement;
+@@ -1713,7 +1802,7 @@ namespace STL.Compiler.Native
+                 RejectRegister(name);
+                 ValueKind next = EmitExpression(assignment.NativeExpression);
+                 next = PreserveAssignedKind(name, next, assignment.NativeExpression);
+-                StoreNamedValue(name, next);
++                StoreNamedValue(name, next, SizedTypes.AllowsTypeChange(assignment.NativeExpression));
+                 return;
+             }
+             var write = statement as WriteStatement;
+@@ -1757,6 +1846,8 @@ namespace STL.Compiler.Native
+             {
+                 if (breakTargets.Count == 0)
+                     throw new CompilerException("Native MVP: break/continue outside a loop.", 0);
++                if (statement is BreakStatement) loopFlows.Peek().BreakExits.Add(CaptureFlow());
++                else RequireLoopEdge(loopFlows.Peek(), "continue");
+                 emitter.ClearTemporariesSince(0);
+                 emitter.Jump(statement is BreakStatement ? breakTargets.Peek() : continueTargets.Peek());
+                 return;
+@@ -1764,9 +1855,52 @@ namespace STL.Compiler.Native
+             throw Unsupported(statement);
+         }
+ 
+-        private HashSet<string> CopyAssigned()
++        private FlowState CaptureFlow()
++        {
++            return new FlowState
++            {
++                Assigned = new HashSet<string>(assigned, StringComparer.Ordinal),
++                Uncertain = new HashSet<string>(uncertain, StringComparer.Ordinal),
++                Kinds = new Dictionary<string, ValueKind>(kinds, StringComparer.Ordinal),
++                Slots = new Dictionary<string, int>(variables, StringComparer.Ordinal)
++            };
++        }
++
++        private void RestoreFlow(FlowState state)
+         {
+-            return new HashSet<string>(assigned, StringComparer.Ordinal);
++            assigned = new HashSet<string>(state.Assigned, StringComparer.Ordinal);
++            uncertain.Clear(); uncertain.UnionWith(state.Uncertain);
++            kinds.Clear(); foreach (var pair in state.Kinds) kinds.Add(pair.Key, pair.Value);
++            variables.Clear(); foreach (var pair in state.Slots) variables.Add(pair.Key, pair.Value);
++        }
++
++        private static bool MayBeProtected(FlowState state, string name)
++        {
++            ValueKind kind;
++            return state.Uncertain.Contains(name) || (state.Assigned.Contains(name) &&
++                state.Kinds.TryGetValue(name, out kind) && IsProtectedKind(kind));
++        }
++
++        private void JoinFlows(FlowState left, FlowState right)
++        {
++            assigned.Clear(); uncertain.Clear(); kinds.Clear(); variables.Clear();
++            var names = new HashSet<string>(left.Assigned, StringComparer.Ordinal);
++            names.UnionWith(right.Assigned); names.UnionWith(left.Uncertain); names.UnionWith(right.Uncertain);
++            foreach (string name in names)
++            {
++                ValueKind l, r;
++                bool lk = left.Kinds.TryGetValue(name, out l), rk = right.Kinds.TryGetValue(name, out r);
++                if (left.Assigned.Contains(name) && right.Assigned.Contains(name) && lk == rk && (!lk || l == r))
++                {
++                    assigned.Add(name);
++                    if (lk)
++                    {
++                        // Both paths wrote the canonical slot for this encoding.
++                        kinds.Add(name, l); variables.Add(name, left.Slots[name]);
++                    }
++                }
++                else if (MayBeProtected(left, name) || MayBeProtected(right, name)) uncertain.Add(name);
++            }
+         }
+ 
+         private void EmitIf(IfStatement conditional)
+@@ -1777,27 +1911,46 @@ namespace STL.Compiler.Native
+             RequireCondition(conditional.NativeCondition);
+             emitter.ClearTemporariesSince(firstConditionSlot);
+             emitter.JumpIfFalse(otherwise);
+-            var before = CopyAssigned();
++            var before = CaptureFlow();
+             controlDepth++;
+             EmitStatement(conditional.NativeThen);
+-            var thenAssigned = CopyAssigned();
++            var thenState = CaptureFlow();
++            bool thenLive = FlowFallsThrough(conditional.NativeThen);
+             emitter.Jump(end);
+             emitter.Mark(otherwise);
+-            assigned = before;
++            RestoreFlow(before);
+             if (conditional.NativeElse != null) EmitStatement(conditional.NativeElse);
+-            assigned.IntersectWith(thenAssigned);
++            bool elseLive = conditional.NativeElse == null || FlowFallsThrough(conditional.NativeElse);
++            var elseState = CaptureFlow();
++            if (thenLive && elseLive) JoinFlows(thenState, elseState);
++            else if (thenLive) RestoreFlow(thenState);
++            else if (elseLive) RestoreFlow(elseState);
++            else RestoreFlow(before); // no reachable continuation
+             controlDepth--;
+             emitter.Mark(end);
+         }
+ 
++        private void RequireLoopEdge(LoopFlow loop, string edge)
++        {
++            foreach (string name in loop.Entry.Assigned)
++            {
++                ValueKind expected, actual;
++                if (!loop.Entry.Kinds.TryGetValue(name, out expected)) continue; // structure marker
++                if (!assigned.Contains(name) || !kinds.TryGetValue(name, out actual) || actual != expected)
++                    throw new CompilerException("Native: '" + name + "' must restore type " + expected +
++                        " before loop " + edge + ". Runtime-varying loop types are not supported yet.", 0);
++            }
++        }
++
+         private void EmitLoop(Expression condition, Statement body, Statement increment, bool postTest)
+         {
+             var test = new X64Emitter.Label();
+             var start = new X64Emitter.Label();
+             var next = new X64Emitter.Label();
+             var end = new X64Emitter.Label();
+-            var before = CopyAssigned();
++            var loop = new LoopFlow { Entry = CaptureFlow() };
+             controlDepth++;
++            loopFlows.Push(loop);
+             breakTargets.Push(end);
+             continueTargets.Push(next);
+             if (!postTest)
+@@ -1810,11 +1963,13 @@ namespace STL.Compiler.Native
+             }
+             emitter.Mark(start);
+             EmitStatement(body);
++            if (FlowFallsThrough(body)) RequireLoopEdge(loop, "body exit");
+             emitter.Mark(next);
+-            // A continue may bypass any assignment in the body. Only facts
+-            // known before the loop are guaranteed at its next/test point.
+-            assigned = CopySet(before);
++            // Continue and normal body exit agree with the entry types. A
++            // variable created in the body is not definitely assigned here.
++            RestoreFlow(loop.Entry);
+             if (increment != null) EmitStatement(increment);
++            RequireLoopEdge(loop, "back edge");
+             if (postTest)
+             {
+                 int firstConditionSlot = emitter.SlotCount;
+@@ -1827,13 +1982,25 @@ namespace STL.Compiler.Native
+             emitter.Mark(end);
+             continueTargets.Pop();
+             breakTargets.Pop();
++            loopFlows.Pop();
+             controlDepth--;
+-            assigned = before;
+-        }
+-
+-        private static HashSet<string> CopySet(HashSet<string> source)
+-        {
+-            return new HashSet<string>(source, StringComparer.Ordinal);
++            RestoreFlow(loop.Entry);
++            // Break may carry a different type to the exit (but never to the
++            // next iteration). Merge each actual exit with the normal path.
++            foreach (FlowState exit in loop.BreakExits) JoinFlows(CaptureFlow(), exit);
++            // A new name can retain a protected type from an earlier iteration.
++            // Reject an implicit first write that could change that type.
++            foreach (var pair in loop.ProtectedWrites)
++            {
++                HashSet<ValueKind> first;
++                if (loop.FirstOrdinary.TryGetValue(pair.Key, out first))
++                    foreach (ValueKind initial in first)
++                        foreach (ValueKind previous in pair.Value)
++                            if (initial != previous)
++                                throw new CompilerException("Native: initialize loop variable '" + pair.Key +
++                                    "' with an explicit type on every path before changing its type.", 0);
++                if (!assigned.Contains(pair.Key)) uncertain.Add(pair.Key);
++            }
+         }
+ 
+         // Fold only arithmetic that is exact in binary64 for any rounding mode.
+@@ -1996,6 +2163,8 @@ namespace STL.Compiler.Native
+             {
+                 string name = variable.NativeName;
+                 RejectRegister(name);
++                if (uncertain.Contains(name))
++                    throw new CompilerException("Native: type of '" + name + "' depends on control flow; explicitly reassign it before reading.", 0);
+                 int offset;
+                 if (!assigned.Contains(name) || !variables.TryGetValue(name, out offset))
+                     throw new CompilerException("Native MVP: variable '" + name + "' is not definitely assigned.", 0);
+diff --git a/docs/STL-NATIVE-FLOW-TYPES.md b/docs/STL-NATIVE-FLOW-TYPES.md
+new file mode 100644
+index 0000000..7aafb7d
+--- /dev/null
++++ b/docs/STL-NATIVE-FLOW-TYPES.md
+@@ -0,0 +1,13 @@
++# Native flow-sensitive type changes
++
++Apply after `stl_typed_ffi.patch`. This is a compiler-only change; the interpreter already evaluates assignments on the executed path. No syntax changes.
++
++* An explicit numeric prefix or quoted literal may change a variable/field type in an if/else branch. Ordinary assignment still preserves a protected type. Branches start with independent copies of the entry facts.
++* At a join, a name is readable only if all continuing paths have assigned it with the same type. Each encoding has a canonical persistent stack location, so equal kinds never depend on which branch was emitted first. A name whose protected kind may differ must be reset with an explicit assignment independent of the ambiguous old value. Reading an ambiguous value, including `int64 a` when `a` is ambiguous, is not implemented.
++* A path ending in return, break or continue does not participate in a following if/else join. Function specializations still have a single return kind. Local changes on returning paths need not be restored.
++* A loop may temporarily retype existing names. All paths reaching the increment/test/back edge (including continue) must restore the loop-entry kinds. Break paths are merged separately with normal loop exit. A name with different protected kinds on these exits needs an independent explicit reset before use. The analysis conservatively allows zero iterations even for do-while; names newly introduced inside a loop are not definitely assigned after it. New names must not have an implicit first assignment that could silently discard a protected type left by a previous iteration.
++* Packed numeric slots are allocated once per name and encoding in each frame. The ordinary root slot is cleared when moving to a packed slot if it has already been allocated; in a loop a root allocated later in emission may conservatively retain an old reference until the next overwrite or return. Packed bytes are not traced by GC. This patch does not introduce runtime tags, heterogeneous function returns or a dynamic call ABI. The 4088-byte native frame limit is unchanged.
++
++## Regression cases
++
++Build STL in Visual Studio, then compile and run `NativeFlowRetype.stl` and `NativeFlowLoopRetype.stl` in native mode; compare with their `.expected.txt` files. `NativeFlowAmbiguousRead`, `NativeFlowAmbiguousAssign`, `NativeFlowContinueMismatch`, `NativeFlowBackEdgeMismatch`, `NativeFlowImplicitLoopRetype` and `NativeFlowBreakAmbiguous` must be rejected at compilation. `NativeFlowBranchOverflow.stl` must compile but terminate at runtime with an overflow error. Rerun the existing native smoke, typed scalar/array/FFI, GC and control flow cases. These files are regression inputs, not evidence that the Windows compiler has already passed them.
+diff --git a/tests/NativeFlowAmbiguousAssign.stl b/tests/NativeFlowAmbiguousAssign.stl
+new file mode 100644
+index 0000000..ba112c3
+--- /dev/null
++++ b/tests/NativeFlowAmbiguousAssign.stl
+@@ -0,0 +1,6 @@
++a = int8 1
++flag = 1
++if flag {
++    a = int64 5000000
++}
++a = 5000000
+diff --git a/tests/NativeFlowAmbiguousRead.stl b/tests/NativeFlowAmbiguousRead.stl
+new file mode 100644
+index 0000000..d2cfdf9
+--- /dev/null
++++ b/tests/NativeFlowAmbiguousRead.stl
+@@ -0,0 +1,6 @@
++a = int8 1
++flag = 1
++if flag {
++    a = int64 5000000
++}
++writeln a
+diff --git a/tests/NativeFlowBackEdgeMismatch.stl b/tests/NativeFlowBackEdgeMismatch.stl
+new file mode 100644
+index 0000000..df7c690
+--- /dev/null
++++ b/tests/NativeFlowBackEdgeMismatch.stl
+@@ -0,0 +1,6 @@
++a = int8 1
++i = 0
++while i < 2 {
++    i += 1
++    a = int64 5000000
++}
+diff --git a/tests/NativeFlowBranchOverflow.stl b/tests/NativeFlowBranchOverflow.stl
+new file mode 100644
+index 0000000..790c166
+--- /dev/null
++++ b/tests/NativeFlowBranchOverflow.stl
+@@ -0,0 +1,8 @@
++a = int8 1
++flag = 1
++if flag {
++    a = 5000000
++} else {
++    a = 10
++}
++writeln a
+diff --git a/tests/NativeFlowBreakAmbiguous.stl b/tests/NativeFlowBreakAmbiguous.stl
+new file mode 100644
+index 0000000..d472c19
+--- /dev/null
++++ b/tests/NativeFlowBreakAmbiguous.stl
+@@ -0,0 +1,7 @@
++a = int8 1
++i = 0
++while i < 2 {
++    a = int64 5000000
++    break
++}
++writeln a
+diff --git a/tests/NativeFlowContinueMismatch.stl b/tests/NativeFlowContinueMismatch.stl
+new file mode 100644
+index 0000000..6baed9f
+--- /dev/null
++++ b/tests/NativeFlowContinueMismatch.stl
+@@ -0,0 +1,7 @@
++a = int8 1
++i = 0
++while i < 2 {
++    i += 1
++    a = int64 5000000
++    continue
++}
+diff --git a/tests/NativeFlowImplicitLoopRetype.stl b/tests/NativeFlowImplicitLoopRetype.stl
+new file mode 100644
+index 0000000..eb60ffc
+--- /dev/null
++++ b/tests/NativeFlowImplicitLoopRetype.stl
+@@ -0,0 +1,6 @@
++i = 0
++while i < 2 {
++    a = 5000000
++    a = int8 1
++    i += 1
++}
+diff --git a/tests/NativeFlowLoopRetype.expected.txt b/tests/NativeFlowLoopRetype.expected.txt
+new file mode 100644
+index 0000000..f055914
+--- /dev/null
++++ b/tests/NativeFlowLoopRetype.expected.txt
+@@ -0,0 +1,11 @@
++1001
++1002
++1003
++3
++exit
++400
++5000000
++5000001
++1.5
++1.5
++400
+diff --git a/tests/NativeFlowLoopRetype.stl b/tests/NativeFlowLoopRetype.stl
+new file mode 100644
+index 0000000..db1ab52
+--- /dev/null
++++ b/tests/NativeFlowLoopRetype.stl
+@@ -0,0 +1,36 @@
++// Temporary type change, followed by restoration before the back edge.
++counter = 0
++value = int8 3
++while counter < 4 {
++    counter += 1
++    value = int64 (counter + 1000)
++    writeln value
++    value = int8 3
++    if counter == 2 continue
++    if counter == 3 break
++}
++writeln value
++
++// A break can carry another type out of the loop. Reset explicitly.
++while counter < 5 {
++    value = "exit"
++    writeln value
++    break
++}
++value = uint16 400
++writeln value
++
++// The for increment and do-while test see the entry encoding.
++for k = 0 k < 2 k = k + 1 {
++    value = int64 (k + 5000000)
++    writeln value
++    value = uint16 400
++}
++j = 0
++do {
++    j += 1
++    value = float32 1.5
++    writeln value
++    value = uint16 400
++} while j < 2
++writeln value
+diff --git a/tests/NativeFlowRetype.expected.txt b/tests/NativeFlowRetype.expected.txt
+new file mode 100644
+index 0000000..979f809
+--- /dev/null
++++ b/tests/NativeFlowRetype.expected.txt
+@@ -0,0 +1,9 @@
++5000001
++6000001
++hello
++123
++18446744073709551615
++123
++5000000
++12
++654321
+diff --git a/tests/NativeFlowRetype.stl b/tests/NativeFlowRetype.stl
+new file mode 100644
+index 0000000..d98fa5b
+--- /dev/null
++++ b/tests/NativeFlowRetype.stl
+@@ -0,0 +1,54 @@
++// Both branches converge to the same packed location, regardless of flag.
++function selectNumber(flag) {
++    value = int8 7
++    if flag {
++        value = int64 5000000
++    } else {
++        value = int64 6000000
++    }
++    value += int8 1
++    return value
++}
++writeln selectNumber(1)
++writeln selectNumber(0)
++
++// Divergent branches: use each type locally; explicitly reset at the join.
++function selectText(flag) {
++    value = int8 9
++    if flag {
++        value = "hello"
++        writeln value
++    } else {
++        value = uint64 18446744073709551615
++        writeln value
++    }
++    value = int16 123
++    return value
++}
++writeln selectText(1)
++writeln selectText(0)
++
++// A returning path does not poison the type of the live branch.
++function early(flag) {
++    value = int8 10
++    if flag {
++        value = int64 5000000
++        return value
++    }
++    value = int64 12
++    return value
++}
++writeln early(1)
++writeln early(0)
++
++// Fields follow the same rules.
++struct Point {
++    x = int8 1
++}
++flag = 0
++if flag {
++    Point.x = int32 123456
++} else {
++    Point.x = int32 654321
++}
++writeln Point.x

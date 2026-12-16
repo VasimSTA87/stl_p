@@ -6,6 +6,8 @@ namespace STL.Expressions
     {
         private readonly string name;
 
+        internal string NativeName { get { return name; } }
+
         public VariableExpression(string name)
         {
             this.name = name;

@@ -1,0 +1,288 @@
+// Native STL GUI library for Windows x64. Import before other statements.
+// guiRegister requires a literal callback name, not a variable.
+extern("guiRegister", "user32.dll", "RegisterClassW", "u32", "windowclass")
+extern("guiRawModule", "kernel32.dll", "GetModuleHandleW", "handle", "nullptr")
+extern("guiRawCreate", "user32.dll", "CreateWindowExW", "handle", "u32", "utf16", "utf16", "u32", "i32", "i32", "i32", "i32", "handle", "handle", "handle", "nullptr")
+extern("guiRawShow", "user32.dll", "ShowWindow", "i32", "handle", "i32")
+extern("guiRawExists", "user32.dll", "IsWindow", "i32", "handle")
+extern("guiRawDestroy", "user32.dll", "DestroyWindow", "i32", "handle")
+extern("guiRawUnregister", "user32.dll", "UnregisterClassW", "i32", "utf16", "handle")
+extern("guiRawSetText", "user32.dll", "SetWindowTextW", "i32", "handle", "utf16")
+extern("guiRawTextLength", "user32.dll", "GetWindowTextLengthW", "i32", "handle")
+extern("guiRawPeek", "user32.dll", "PeekMessageW", "i32", "outbytes", "handle", "u32", "u32", "u32")
+extern("guiRawTranslate", "user32.dll", "TranslateMessage", "i32", "inoutbytes")
+extern("guiRawDispatch", "user32.dll", "DispatchMessageW", "i64", "inoutbytes")
+extern("guiRawSleep", "kernel32.dll", "Sleep", "void", "u32")
+extern("guiRawInvalidate", "user32.dll", "InvalidateRect", "i32", "handle", "nullptr", "i32")
+extern("guiRawUpdate", "user32.dll", "UpdateWindow", "i32", "handle")
+extern("guiRawBeginPaint", "user32.dll", "BeginPaint", "handle", "handle", "outbytes")
+extern("guiRawEndPaint", "user32.dll", "EndPaint", "i32", "handle", "inoutbytes")
+extern("guiRawClientRect", "user32.dll", "GetClientRect", "i32", "handle", "outbytes")
+extern("guiRawMoveTo", "gdi32.dll", "MoveToEx", "i32", "handle", "i32", "i32", "nullptr")
+extern("guiRawLineTo", "gdi32.dll", "LineTo", "i32", "handle", "i32", "i32")
+extern("guiRawRectangle", "gdi32.dll", "Rectangle", "i32", "handle", "i32", "i32", "i32", "i32")
+extern("guiRawEllipse", "gdi32.dll", "Ellipse", "i32", "handle", "i32", "i32", "i32", "i32")
+extern("guiRawPixel", "gdi32.dll", "SetPixel", "u32", "handle", "i32", "i32", "u32")
+extern("guiRawColor", "gdi32.dll", "SetTextColor", "u32", "handle", "u32")
+extern("guiRawBkMode", "gdi32.dll", "SetBkMode", "i32", "handle", "i32")
+extern("guiRawTextOut", "gdi32.dll", "TextOutW", "i32", "handle", "i32", "i32", "utf16", "i32")
+
+extern("guiRawGetText", "user32.dll", "GetWindowTextW", "i32", "handle", "outbytes", "i32")
+extern("guiRawItem", "user32.dll", "GetDlgItem", "handle", "handle", "i32")
+extern("guiRawSendNumber", "user32.dll", "SendMessageW", "i64", "handle", "u32", "i64", "i64")
+extern("guiRawSendText", "user32.dll", "SendMessageW", "i64", "handle", "u32", "i64", "utf16")
+extern("guiRawEnable", "user32.dll", "EnableWindow", "i32", "handle", "i32")
+extern("guiRawMenu", "user32.dll", "CreateMenu", "handle")
+extern("guiRawPopup", "user32.dll", "CreatePopupMenu", "handle")
+extern("guiRawAppendMenu", "user32.dll", "AppendMenuW", "i32", "handle", "u32", "handle", "utf16")
+extern("guiRawSetMenu", "user32.dll", "SetMenu", "i32", "handle", "handle")
+extern("guiRawDrawMenu", "user32.dll", "DrawMenuBar", "i32", "handle")
+extern("guiRawDestroyMenu", "user32.dll", "DestroyMenu", "i32", "handle")
+extern("guiRawPen", "gdi32.dll", "CreatePen", "handle", "i32", "i32", "u32")
+extern("guiRawBrush", "gdi32.dll", "CreateSolidBrush", "handle", "u32")
+extern("guiRawSelect", "gdi32.dll", "SelectObject", "handle", "handle", "handle")
+extern("guiRawDeleteObject", "gdi32.dll", "DeleteObject", "i32", "handle")
+
+extern("guiRawStockObject", "gdi32.dll", "GetStockObject", "handle", "i32")
+extern("guiRawFont", "gdi32.dll", "CreateFontIndirectW", "handle", "inoutbytes")
+extern("guiRawLoadImage", "user32.dll", "LoadImageW", "handle", "nullptr", "utf16", "u32", "i32", "i32", "u32")
+extern("guiRawCompatibleDC", "gdi32.dll", "CreateCompatibleDC", "handle", "handle")
+extern("guiRawDeleteDC", "gdi32.dll", "DeleteDC", "i32", "handle")
+extern("guiRawBitBlt", "gdi32.dll", "BitBlt", "i32", "handle", "i32", "i32", "i32", "i32", "handle", "i32", "i32", "u32")
+extern("guiRawOpenFile", "comdlg32.dll", "GetOpenFileNameW", "i32", "filedialog")
+extern("guiRawSaveFile", "comdlg32.dll", "GetSaveFileNameW", "i32", "filedialog")
+extern("guiRawDialogError", "comdlg32.dll", "CommDlgExtendedError", "u32")
+
+public function guiWindow(className title x y width height) {
+    return guiRawCreate(0, "STL_" + className, title, 13565952, x, y, width, height, 0, 0, guiRawModule(0), 0)
+}
+
+public function guiButton(parent id title x y width height) {
+    return guiRawCreate(0, "BUTTON", title, 1342242816, x, y, width, height, parent, id, guiRawModule(0), 0)
+}
+
+public function guiLabel(parent id title x y width height) {
+    return guiRawCreate(0, "STATIC", title, 1342177280, x, y, width, height, parent, id, guiRawModule(0), 0)
+}
+
+public function guiEdit(parent id title x y width height) {
+    // WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL
+    return guiRawCreate(0, "EDIT", title, 1350631552, x, y, width, height, parent, id, guiRawModule(0), 0)
+}
+
+public function guiSetText(hwnd title) { return guiRawSetText(hwnd, title) }
+public function guiTextLength(hwnd) { return guiRawTextLength(hwnd) }
+public function guiShow(hwnd) { return guiRawShow(hwnd, 5) }
+public function guiClose(hwnd) { return guiRawDestroy(hwnd) }
+public function guiExists(hwnd) { return guiRawExists(hwnd) }
+public function guiUnregister(className) { return guiRawUnregister("STL_" + className, guiRawModule(0)) }
+
+// Unsigned little-endian DWORD; useful for MSG.message and control IDs.
+public function guiRead32(bytes offset) {
+    return bytes[offset] + bytes[offset + 1] * 256 + bytes[offset + 2] * 65536 + bytes[offset + 3] * 16777216
+}
+
+public function guiReadSigned32(bytes offset) {
+    value = guiRead32(bytes, offset)
+    if value >= 2147483648 { value -= 4294967296 }
+    return value
+}
+
+// Single-window, same-thread event loop; stops on WM_QUIT or destruction.
+public function guiRun(hwnd) {
+    msg = newArray(48)
+    while guiExists(hwnd) != 0 {
+        if guiRawPeek(msg, 0, 0, 0, 1) != 0 {
+            if guiRead32(msg, 8) == 18 { return guiReadSigned32(msg, 16) }
+            guiRawTranslate(msg)
+            guiRawDispatch(msg)
+        } else {
+            guiRawSleep(10)
+        }
+    }
+    return 0
+}
+
+public function guiInvalidate(hwnd) { return guiRawInvalidate(hwnd, 0, 1) }
+public function guiUpdate(hwnd) { return guiRawUpdate(hwnd) }
+// Use only within WM_PAINT. Always pair successful BeginPaint and EndPaint.
+public function guiBeginPaint(hwnd paint) { return guiRawBeginPaint(hwnd, paint) }
+public function guiEndPaint(hwnd paint) { return guiRawEndPaint(hwnd, paint) }
+public function guiClientRect(hwnd rect) { return guiRawClientRect(hwnd, rect) }
+
+public function guiRgb(red green blue) {
+    return band(red, 255) + band(green, 255) * 256 + band(blue, 255) * 65536
+}
+public function guiLine(dc x1 y1 x2 y2) {
+    if guiRawMoveTo(dc, x1, y1, 0) == 0 { return 0 }
+    return guiRawLineTo(dc, x2, y2)
+}
+public function guiRectangle(dc left top right bottom) { return guiRawRectangle(dc, left, top, right, bottom) }
+public function guiEllipse(dc left top right bottom) { return guiRawEllipse(dc, left, top, right, bottom) }
+public function guiPixel(dc x y color) { return guiRawPixel(dc, x, y, color) }
+public function guiTextColor(dc color) { return guiRawColor(dc, color) }
+public function guiTransparentText(dc) { return guiRawBkMode(dc, 1) }
+public function guiDrawText(dc x y title) { return guiRawTextOut(dc, x, y, title, len(title)) }
+
+// Same-process control text; up to 32767 UTF-16 code units.
+// Zero-length text and a failed GetWindowTextW both yield an empty string.
+public function guiGetText(hwnd) {
+    capacity = guiTextLength(hwnd) + 1
+    if capacity > 32768 { capacity = 32768 }
+    if capacity < 1 { return "" }
+    bytes = newArray(capacity * 2)
+    count = guiRawGetText(hwnd, bytes, capacity)
+    return utf16Decode(bytes, count)
+}
+public function guiControl(parent id) { return guiRawItem(parent, id) }
+public function guiEnable(hwnd enabled) { return guiRawEnable(hwnd, enabled) }
+public function guiHide(hwnd) { return guiRawShow(hwnd, 0) }
+public function guiCommandId(wParam) { return band(wParam, 65535) }
+public function guiCommandCode(wParam) { return band(bshr(wParam, 16), 65535) }
+
+// Single-selection, string-backed controls (not owner-drawn).
+public function guiCheckBox(parent id title x y width height) {
+    return guiRawCreate(0, "BUTTON", title, 1342242819, x, y, width, height, parent, id, guiRawModule(0), 0)
+}
+public function guiChecked(hwnd) { return guiRawSendNumber(hwnd, 240, 0, 0) }
+public function guiSetChecked(hwnd checked) { return guiRawSendNumber(hwnd, 241, checked != 0, 0) }
+public function guiListBox(parent id x y width height) {
+    // WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY
+    return guiRawCreate(0, "LISTBOX", "", 1352728577, x, y, width, height, parent, id, guiRawModule(0), 0)
+}
+public function guiListAdd(hwnd title) { return guiRawSendText(hwnd, 384, 0, title) }
+public function guiListCount(hwnd) { return guiRawSendNumber(hwnd, 395, 0, 0) }
+public function guiListSelected(hwnd) { return guiRawSendNumber(hwnd, 392, 0, 0) }
+public function guiListSelect(hwnd index) { return guiRawSendNumber(hwnd, 390, index, 0) }
+public function guiComboBox(parent id x y width height) {
+    // WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
+    return guiRawCreate(0, "COMBOBOX", "", 1344339971, x, y, width, height, parent, id, guiRawModule(0), 0)
+}
+public function guiComboAdd(hwnd title) { return guiRawSendText(hwnd, 323, 0, title) }
+public function guiComboCount(hwnd) { return guiRawSendNumber(hwnd, 326, 0, 0) }
+public function guiComboSelected(hwnd) { return guiRawSendNumber(hwnd, 327, 0, 0) }
+public function guiComboSelect(hwnd index) { return guiRawSendNumber(hwnd, 334, index, 0) }
+
+// A successful append of a popup transfers it to the parent menu. A
+// successfully attached menu is owned by the window. Destroy unattached menus only.
+public function guiMenu() { return guiRawMenu() }
+public function guiPopup() { return guiRawPopup() }
+public function guiMenuItem(menu id title) { return guiRawAppendMenu(menu, 0, id, title) }
+public function guiMenuPopup(menu popup title) { return guiRawAppendMenu(menu, 16, popup, title) }
+public function guiAttachMenu(hwnd menu) { return guiRawSetMenu(hwnd, menu) }
+public function guiRefreshMenu(hwnd) { return guiRawDrawMenu(hwnd) }
+public function guiDestroyMenu(menu) { return guiRawDestroyMenu(menu) }
+
+// Restore selected GDI objects before deleting objects owned by this helper.
+public function guiColoredLine(dc x1 y1 x2 y2 width color) {
+    pen = guiRawPen(0, width, color)
+    if pen == 0 { return 0 }
+    previous = guiRawSelect(dc, pen)
+    if previous == 0 { guiRawDeleteObject(pen) return 0 }
+    result = guiLine(dc, x1, y1, x2, y2)
+    if guiRawSelect(dc, previous) == 0 { return 0 }
+    guiRawDeleteObject(pen)
+    return result
+}
+public function guiFilledRectangle(dc left top right bottom color) {
+    brush = guiRawBrush(color)
+    if brush == 0 { return 0 }
+    previous = guiRawSelect(dc, brush)
+    if previous == 0 { guiRawDeleteObject(brush) return 0 }
+    result = guiRectangle(dc, left, top, right, bottom)
+    if guiRawSelect(dc, previous) == 0 { return 0 }
+    guiRawDeleteObject(brush)
+    return result
+}
+public function guiFilledEllipse(dc left top right bottom color) {
+    brush = guiRawBrush(color)
+    if brush == 0 { return 0 }
+    previous = guiRawSelect(dc, brush)
+    if previous == 0 { guiRawDeleteObject(brush) return 0 }
+    result = guiEllipse(dc, left, top, right, bottom)
+    if guiRawSelect(dc, previous) == 0 { return 0 }
+    guiRawDeleteObject(brush)
+    return result
+}
+
+// Write a signed/unsigned 32-bit value into a byte array in little-endian order.
+public function guiWrite32(bytes offset value) {
+    bytes[offset] = band(value, 255)
+    bytes[offset + 1] = band(bshr(value, 8), 255)
+    bytes[offset + 2] = band(bshr(value, 16), 255)
+    bytes[offset + 3] = band(bshr(value, 24), 255)
+    return 1
+}
+
+// DEFAULT_GUI_FONT is a borrowed stock object. Do not delete it.
+public function guiDefaultFont() { return guiRawStockObject(17) }
+// Create an owned Segoe UI font, height in logical pixels, weight 0..1000.
+// The font must remain alive until all controls/DCs stop using it.
+public function guiCreateFont(height weight italic) {
+    if height < 1 || height > 512 || weight < 0 || weight > 1000 { return 0 }
+    font = newArray(92)
+    for i = 0 i < 92 i++ { font[i] = 0 }
+    guiWrite32(font, 0, -height)
+    guiWrite32(font, 16, weight)
+    font[20] = italic != 0
+    font[23] = 1 // DEFAULT_CHARSET
+    font[26] = 5 // CLEARTYPE_QUALITY
+    // LOGFONTW.lfFaceName: UTF-16LE, 32 code units, already NUL-filled.
+    font[28] = 83
+    font[30] = 101
+    font[32] = 103
+    font[34] = 111
+    font[36] = 101
+    font[38] = 32
+    font[40] = 85
+    font[42] = 73
+    return guiRawFont(font)
+}
+public function guiSetFont(hwnd font) { return guiRawSendNumber(hwnd, 48, font, 1) }
+public function guiSelectFont(dc font) { return guiRawSelect(dc, font) }
+public function guiDeleteGdiObject(object) { return guiRawDeleteObject(object) }
+
+// Load an owned BMP (not PNG/JPEG). Width and height 0 preserve original size.
+// The caller must delete it when no DC has it selected.
+public function guiLoadBitmap(path width height) {
+    if width < 0 || height < 0 { return 0 }
+    return guiRawLoadImage(0, path, 0, width, height, 8208)
+}
+// Copy pixels from the bitmap's top-left corner, at most its actual dimensions.
+public function guiDrawBitmap(dc bitmap x y width height) {
+    if dc == 0 || bitmap == 0 || width <= 0 || height <= 0 { return 0 }
+    memory = guiRawCompatibleDC(dc)
+    if memory == 0 { return 0 }
+    previous = guiRawSelect(memory, bitmap)
+    if previous == 0 { guiRawDeleteDC(memory) return 0 }
+    result = guiRawBitBlt(dc, x, y, width, height, memory, 0, 0, 13369376)
+    guiRawSelect(memory, previous)
+    guiRawDeleteDC(memory)
+    return result
+}
+
+// File dialog output: one NUL-terminated UTF-16 path. No embedded pointers
+// are exposed to STL; the FFI owns the OPENFILENAMEW structure.
+public function guiDecodePath(bytes) {
+    capacity = len(bytes) / 2
+    count = 0
+    while count < capacity {
+        if bytes[count * 2] == 0 && bytes[count * 2 + 1] == 0 {
+            return utf16Decode(bytes, count)
+        }
+        count++
+    }
+    return ""
+}
+public function guiOpenFile() {
+    bytes = newArray(65536)
+    if guiRawOpenFile(bytes) == 0 { return "" }
+    return guiDecodePath(bytes)
+}
+public function guiSaveFile() {
+    bytes = newArray(65536)
+    if guiRawSaveFile(bytes) == 0 { return "" }
+    return guiDecodePath(bytes)
+}
+// Call immediately after an empty file-dialog result: 0 means cancellation.
+public function guiFileDialogError() { return guiRawDialogError() }

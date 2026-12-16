@@ -1,0 +1,12 @@
+import dll STL_Graphics
+
+Create("STL Graphics compatibility" 800 600)
+while (!ShouldClose()) {
+    PollEvents()
+    if (!ShouldClose()) {
+        BeginFrame(0.03 0.03 0.05)
+        DrawRectangle(100 100 200 150 0.2 0.82 0.95)
+        EndFrame()
+    }
+}
+Close()

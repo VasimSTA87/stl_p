@@ -1,100 +1,108 @@
 diff --git a/STL/Statements/BlockStatement.cs b/STL/Statements/BlockStatement.cs
 --- a/STL/Statements/BlockStatement.cs
 +++ b/STL/Statements/BlockStatement.cs
-@@ -6,6 +6,8 @@
+@@ -6,7 +6,9 @@
      internal class BlockStatement : Statement
      {
          private List<Statement> statements;
-+
+ 
 +        internal IReadOnlyList<Statement> NativeStatements { get { return statements.AsReadOnly(); } }
++
          public BlockStatement()
          {
              statements = new List<Statement>();
 diff --git a/STL/Statements/AssigmentStatement.cs b/STL/Statements/AssigmentStatement.cs
 --- a/STL/Statements/AssigmentStatement.cs
 +++ b/STL/Statements/AssigmentStatement.cs
-@@ -8,6 +8,9 @@
+@@ -8,7 +8,10 @@
          private readonly string variable;
          private readonly Expression expression;
          private readonly AccessModifier accessModifier;
-+
+ 
 +        internal string NativeVariable { get { return variable; } }
 +        internal Expression NativeExpression { get { return expression; } }
++
          public AssigmentStatement(string variable, Expression expression, AccessModifier accessModifier = AccessModifier.Private)
          {
              this.variable = variable;
 diff --git a/STL/Statements/WriteLineStatement.cs b/STL/Statements/WriteLineStatement.cs
 --- a/STL/Statements/WriteLineStatement.cs
 +++ b/STL/Statements/WriteLineStatement.cs
-@@ -6,6 +6,8 @@
+@@ -6,7 +6,9 @@
      internal class WriteLineStatement : Statement
      {
          private readonly Expression expression;
-+
+ 
 +        internal Expression NativeExpression { get { return expression; } }
++
          public WriteLineStatement(Expression expression)
          {
              this.expression = expression;
 diff --git a/STL/Statements/WriteStatement.cs b/STL/Statements/WriteStatement.cs
 --- a/STL/Statements/WriteStatement.cs
 +++ b/STL/Statements/WriteStatement.cs
-@@ -6,6 +6,8 @@
+@@ -6,7 +6,9 @@
      internal class WriteStatement : Statement
      {
          private readonly Expression expression;
-+
+ 
 +        internal Expression NativeExpression { get { return expression; } }
++
          public WriteStatement(Expression expression)
          {
              this.expression = expression;
 diff --git a/STL/Expressions/ValueExpression.cs b/STL/Expressions/ValueExpression.cs
 --- a/STL/Expressions/ValueExpression.cs
 +++ b/STL/Expressions/ValueExpression.cs
-@@ -5,6 +5,8 @@
+@@ -5,7 +5,9 @@
      internal class ValueExpression : Expression
      {
          private readonly Value value;
-+
+ 
 +        internal Value NativeValue { get { return value; } }
++
          public ValueExpression(DoubleValue value)
          {
              this.value = value;
 diff --git a/STL/Expressions/VariableExpression.cs b/STL/Expressions/VariableExpression.cs
 --- a/STL/Expressions/VariableExpression.cs
 +++ b/STL/Expressions/VariableExpression.cs
-@@ -5,6 +5,8 @@
+@@ -5,7 +5,9 @@
      internal class VariableExpression : Expression
      {
          private readonly string name;
-+
+ 
 +        internal string NativeName { get { return name; } }
++
          public VariableExpression(string name)
          {
              this.name = name;
 diff --git a/STL/Expressions/BinaryExpression.cs b/STL/Expressions/BinaryExpression.cs
 --- a/STL/Expressions/BinaryExpression.cs
 +++ b/STL/Expressions/BinaryExpression.cs
-@@ -10,6 +10,10 @@
+@@ -10,7 +10,11 @@
          private readonly Expression expr1;
          private readonly Expression expr2;
          private readonly string operration;
-+
+ 
 +        internal Expression NativeLeft { get { return expr1; } }
 +        internal Expression NativeRight { get { return expr2; } }
 +        internal string NativeOperator { get { return operration; } }
++
          public BinaryExpression(char operration, Expression expr1, Expression expr2)
              : this(operration.ToString(), expr1, expr2)
          {
 diff --git a/STL/Expressions/UnaryExpression.cs b/STL/Expressions/UnaryExpression.cs
 --- a/STL/Expressions/UnaryExpression.cs
 +++ b/STL/Expressions/UnaryExpression.cs
-@@ -6,6 +6,9 @@
+@@ -6,7 +6,10 @@
      {
          private readonly char operation;
          private readonly Expression operand;
-+
+ 
 +        internal char NativeOperator { get { return operation; } }
 +        internal Expression NativeOperand { get { return operand; } }
++
          public UnaryExpression(char operation, Expression operand)
          {
              this.operation = operation;

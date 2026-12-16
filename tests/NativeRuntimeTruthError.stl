@@ -1,0 +1,6 @@
+a = uint1 0
+flag = 1
+if flag {
+    a = int64 2
+}
+if a writeln "must not print"

@@ -1,0 +1,27 @@
+// Hidden desktop test. No user interaction.
+import stlgui stl
+
+function guiTestProc(hwnd message wParam lParam) { return 0 }
+
+atom = guiRegister("guiTestProc")
+writeln atom != 0
+if atom != 0 {
+    window = guiWindow("guiTestProc", "Hidden STL GUI test", 0, 0, 400, 250)
+    writeln window != 0
+    if window != 0 {
+        button = guiButton(window, 101, "Click", 10, 10, 80, 25)
+        label = guiLabel(window, 102, "Label", 10, 45, 80, 25)
+        edit = guiEdit(window, 103, "Hello", 10, 80, 120, 25)
+        writeln button != 0 && label != 0 && edit != 0
+        if edit != 0 {
+            writeln guiTextLength(edit)
+            writeln guiSetText(edit, "STL") != 0
+            writeln guiTextLength(edit)
+        }
+        rect = newArray(16)
+        writeln guiClientRect(window, rect) != 0
+        writeln guiReadSigned32(rect, 8) > 0 && guiReadSigned32(rect, 12) > 0
+        writeln guiClose(window) != 0
+    }
+    writeln guiUnregister("guiTestProc") != 0
+}

@@ -1,0 +1,54 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 74ee305..737f8fc 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -925,7 +925,12 @@ namespace STL.Compiler.Native
+                     dialogBuffer = slots[0];
+                     slots[0] = emitter.PrepareFileDialog(originals[0], dialogBuffer, foreign.FileDialogFlags);
+                 }
+-                emitter.ForeignCall(foreign, slots);
++                // DispatchMessage returns an opaque LRESULT which need not fit a STL number.
++                // When called as a statement, keep the call and buffer copy-back, but discard LRESULT.
++                bool discardMessageResult = discardResult &&
++                    string.Equals(foreign.Library, "user32.dll", StringComparison.OrdinalIgnoreCase) &&
++                    (foreign.Export == "DispatchMessageW" || foreign.Export == "DispatchMessageA");
++                emitter.ForeignCall(foreign, slots, discardMessageResult);
+                 if (dialogBuffer >= 0) slots[0] = dialogBuffer;
+                 if (bufferIndex >= 0)
+                 {
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 08d3936..df6aeff 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -862,7 +862,7 @@ namespace STL.Compiler.Native
+             Mark(done); EndFrame(false);
+         }
+ 
+-        public void ForeignCall(ForeignSignature signature, int[] slots)
++        public void ForeignCall(ForeignSignature signature, int[] slots, bool discardResult = false)
+         {
+             // Win64 uses positional registers for the first four arguments.
+             // Stack arguments 5..12 use the reserved outgoing area [rsp+32..88].
+@@ -891,6 +891,12 @@ namespace STL.Compiler.Native
+                 }
+             }
+             CallImport(signature.IatOffset);
++            if (discardResult)
++            {
++                // The external call already happened; the caller can still copy back buffers.
++                LoadNumber(0);
++                return;
++            }
+             switch (signature.Result)
+             {
+                 case ForeignKind.I32: Emit(0x48, 0x63, 0xC0); RaxToNumber(); break; // movsxd rax,eax
+@@ -903,7 +909,8 @@ namespace STL.Compiler.Native
+                 case ForeignKind.F64: break;
+                 case ForeignKind.F32: Emit(0xF3, 0x0F, 0x5A, 0xC0); break; // cvtss2sd xmm0,xmm0
+                 case ForeignKind.I64: case ForeignKind.U64: case ForeignKind.Handle:
+-                    CheckForeignExactInteger(signature.Result, "extern 64-bit result out of exact range");
++                    CheckForeignExactInteger(signature.Result, "extern 64-bit result out of exact range: " +
++                        signature.Library + "!" + signature.Export + " (" + signature.Alias + ")");
+                     RaxToNumber(); break;
+                 default: throw new InvalidOperationException("Invalid extern return type.");
+             }

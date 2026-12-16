@@ -3,8 +3,8 @@
 public function main() {
 	writeln "ASM STYLE START"
 
-	MOV AX 12
-	MOV BX 5
+	MOV AX int8 12
+	MOV BX int8 5
 
 loop:
 	CMP AX BX

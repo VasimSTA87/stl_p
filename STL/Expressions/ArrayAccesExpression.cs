@@ -7,6 +7,8 @@ namespace STL.Expressions
     {
         private readonly string variable;
         private readonly Expression index;
+        internal string NativeVariable { get { return variable; } }
+        internal Expression NativeIndex { get { return index; } }
 
         public ArrayAccesExpression(string variable, Expression index)
         {

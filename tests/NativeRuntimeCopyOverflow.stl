@@ -1,0 +1,7 @@
+a = int8 1
+flag = 1
+if flag {
+    a = uint64 18446744073709551615
+}
+b = int8 0
+b = a // runtime: actual source is uint64, exceeds int8

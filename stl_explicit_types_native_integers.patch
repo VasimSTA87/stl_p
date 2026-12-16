@@ -1,0 +1,684 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index fbe4f62..583c36a 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -14,7 +14,67 @@ namespace STL.Compiler.Native
+     {
+         private readonly X64Emitter emitter = new X64Emitter();
+         private readonly Dictionary<string, int> variables = new Dictionary<string, int>(StringComparer.Ordinal);
+-        private enum ValueKind { Number, String, Array, Null, StringArray }
++        private enum ValueKind { Number, String, Array, Null, StringArray,
++            uint1, int8, uint8, int16, uint16, int32, uint32, int64, uint64 }
++
++        private static bool IsSizedInteger(ValueKind kind) { return (int)kind >= (int)ValueKind.uint1 && (int)kind <= (int)ValueKind.uint64; }
++        private static bool UnsignedInteger(ValueKind kind) { return kind.ToString().StartsWith("u", StringComparison.Ordinal); }
++        private static int IntegerBits(ValueKind kind)
++        { return int.Parse(kind.ToString().Substring(UnsignedInteger(kind) ? 4 : 3), System.Globalization.CultureInfo.InvariantCulture); }
++        private static ValueKind IntegerKind(string name)
++        {
++            ValueKind kind;
++            if (!Enum.TryParse<ValueKind>(name, out kind) || !IsSizedInteger(kind))
++                throw new CompilerException("Native: explicit type '" + name + "' is not implemented yet.", 0);
++            return kind;
++        }
++        private static ValueKind IntegerOperand(ValueKind kind)
++        {
++            if (kind == ValueKind.Number) return ValueKind.int64;
++            if (!IsSizedInteger(kind)) throw new CompilerException("Native: sized integer arithmetic requires integer operands.", 0);
++            return kind;
++        }
++        private static ValueKind PromoteSized(ValueKind left, ValueKind right)
++        {
++            left = IntegerOperand(left); right = IntegerOperand(right);
++            int l = IntegerBits(left), r = IntegerBits(right);
++            bool lu = UnsignedInteger(left), ru = UnsignedInteger(right);
++            if (lu == ru) return IntegerKind((lu ? "uint" : "int") + Math.Max(l, r));
++            int signed = lu ? r : l, unsigned = lu ? l : r;
++            if (unsigned == 64)
++                throw new CompilerException("Native: mixing uint64 with signed integers requires an explicit conversion.", 0);
++            return IntegerKind("int" + (signed > unsigned ? signed : unsigned < 8 ? 8 : unsigned * 2));
++        }
++        private void ConvertInteger(ValueKind source, ValueKind target, bool truncate, string context)
++        {
++            if (source == ValueKind.Number)
++                emitter.DoubleToSizedInteger(UnsignedInteger(target), IntegerBits(target), truncate, context);
++            else if (IsSizedInteger(source))
++                emitter.CheckSizedInteger(UnsignedInteger(source), UnsignedInteger(target), IntegerBits(target), context);
++            else throw new CompilerException("Native: " + context + " requires a numeric value.", 0);
++        }
++        private ValueKind EmitExplicitInteger(ExplicitTypeExpression expression)
++        {
++            ValueKind kind = IntegerKind(expression.TypeName);
++            if (expression.NativeHasLiteral)
++            {
++                var number = (SizedNumber)expression.Eval();
++                ulong bits = UnsignedInteger(kind) ? (ulong)number.Integer : unchecked((ulong)(long)number.Integer);
++                emitter.LoadInteger(bits);
++            }
++            else
++            {
++                ValueKind source = EmitExpression(expression.NativeOperand);
++                ConvertInteger(source, kind, true, "conversion to " + kind);
++            }
++            return kind;
++        }
++        private void RequireCondition(Expression expression)
++        {
++            ValueKind kind = EmitExpression(expression);
++            if (IsSizedInteger(kind)) emitter.SizedTruthToNumber();
++            else if (!IsNumericKind(kind)) throw new CompilerException("Native: condition must be numeric.", 0);
++        }
+ 
+         private static bool IsArrayKind(ValueKind kind)
+         { return kind == ValueKind.Array || kind == ValueKind.StringArray; }
+@@ -28,6 +88,7 @@ namespace STL.Compiler.Native
+         {
+             if (kind == ValueKind.Null) emitter.LoadString("null");
+             else if (kind == ValueKind.Number) emitter.NumberToString();
++            else if (IsSizedInteger(kind)) emitter.SizedIntegerToString(UnsignedInteger(kind));
+             else if (kind != ValueKind.String)
+                 throw new CompilerException("Native: array-to-text conversion is not supported.", 0);
+         }
+@@ -405,7 +466,7 @@ namespace STL.Compiler.Native
+         private static string Signature(string name, ValueKind[] parameters)
+         {
+             var key = new System.Text.StringBuilder(name).Append(':');
+-            foreach (ValueKind parameter in parameters) key.Append((int)parameter);
++            foreach (ValueKind parameter in parameters) key.Append((int)parameter).Append(',');
+             return key.ToString();
+         }
+ 
+@@ -643,7 +704,12 @@ namespace STL.Compiler.Native
+             var assignment = statement as AssigmentStatement;
+             if (assignment != null)
+             {
+-                locals[assignment.NativeVariable] = InferExpression(assignment.NativeExpression, locals);
++                ValueKind? next = InferExpression(assignment.NativeExpression, locals);
++                ValueKind? previous;
++                if (!(assignment.NativeExpression is ExplicitTypeExpression) &&
++                    locals.TryGetValue(assignment.NativeVariable, out previous) && previous.HasValue && IsSizedInteger(previous.Value))
++                    next = previous;
++                locals[assignment.NativeVariable] = next;
+                 return;
+             }
+             var arraySet = statement as ArrayAssigmentStatement;
+@@ -714,8 +780,13 @@ namespace STL.Compiler.Native
+ 
+         private ValueKind? InferExpression(Expression expression, Dictionary<string, ValueKind?> locals)
+         {
+-            if (expression is ExplicitTypeExpression)
+-                throw new CompilerException("Native: explicit sized types are currently supported only by the interpreter.", 0);
++            var explicitInteger = expression as ExplicitTypeExpression;
++            if (explicitInteger != null)
++            {
++                ValueKind target = IntegerKind(explicitInteger.TypeName);
++                if (!explicitInteger.NativeHasLiteral) InferExpression(explicitInteger.NativeOperand, locals);
++                return target;
++            }
+             var literal = expression as ValueExpression;
+             if (literal != null)
+             {
+@@ -757,23 +828,26 @@ namespace STL.Compiler.Native
+             {
+                 ValueKind? left = InferExpression(binary.NativeLeft, locals);
+                 ValueKind? right = InferExpression(binary.NativeRight, locals);
+-                if (binary.NativeOperator != "+") return ValueKind.Number;
+-                if (left == ValueKind.String || right == ValueKind.String) return ValueKind.String;
+-                if (left.HasValue && right.HasValue) return ValueKind.Number;
++                if (binary.NativeOperator == "+" && (left == ValueKind.String || right == ValueKind.String)) return ValueKind.String;
++                if (left.HasValue && right.HasValue)
++                    return IsSizedInteger(left.Value) || IsSizedInteger(right.Value)
++                        ? PromoteSized(left.Value, right.Value) : ValueKind.Number;
+                 return null;
+             }
+             var comparison = expression as ConditionalExpression;
+             if (comparison != null)
+             {
+-                InferExpression(comparison.NativeLeft, locals);
+-                InferExpression(comparison.NativeRight, locals);
+-                return ValueKind.Number;
++                ValueKind? left = InferExpression(comparison.NativeLeft, locals);
++                ValueKind? right = InferExpression(comparison.NativeRight, locals);
++                if (!left.HasValue || !right.HasValue) return null;
++                return IsSizedInteger(left.Value) || IsSizedInteger(right.Value) ? ValueKind.uint1 : ValueKind.Number;
+             }
+             var unary = expression as UnaryExpression;
+             if (unary != null)
+             {
+-                InferExpression(unary.NativeOperand, locals);
+-                return ValueKind.Number;
++                ValueKind? operand = InferExpression(unary.NativeOperand, locals);
++                if (!operand.HasValue) return null;
++                return IsSizedInteger(operand.Value) ? (unary.NativeOperator == '!' ? ValueKind.uint1 : operand.Value) : ValueKind.Number;
+             }
+             var call = expression as FunctionalExpression;
+             if (call != null)
+@@ -1175,8 +1249,8 @@ namespace STL.Compiler.Native
+ 
+         private static int ArrayTag(ValueKind kind)
+         {
+-            if (kind == ValueKind.Null)
+-                throw new CompilerException("Native: null array elements are not supported yet.", 0);
++            if (kind == ValueKind.Null || IsSizedInteger(kind))
++                throw new CompilerException("Native: null and explicitly sized integer array elements are not supported yet.", 0);
+             return kind == ValueKind.Number ? 1 : kind == ValueKind.String ? 2 : 3;
+         }
+ 
+@@ -1291,6 +1365,7 @@ namespace STL.Compiler.Native
+             ValueKind kind = EmitExpression(expression);
+             if (IsArrayKind(kind))
+                 throw new CompilerException("Native: direct array output is not supported; output an element or len(array).", 0);
++            if (IsSizedInteger(kind)) { emitter.WriteSizedInteger(newline, UnsignedInteger(kind)); return; }
+             if (kind == ValueKind.Null) ConvertToText(kind);
+             emitter.Write(newline, kind == ValueKind.String || kind == ValueKind.Null);
+         }
+@@ -1330,7 +1405,9 @@ namespace STL.Compiler.Native
+             var types = new List<ValueKind>();
+             foreach (string field in structure.NativeFields)
+             {
+-                types.Add(EmitExpression(structure.NativeInitializers[field]));
++                ValueKind fieldKind = EmitExpression(structure.NativeInitializers[field]);
++                if (IsSizedInteger(fieldKind)) throw StructureError("explicitly typed fields are not supported yet.");
++                types.Add(fieldKind);
+                 int slot = emitter.NewSlot();
+                 emitter.StoreSlot(slot);
+                 slots.Add(slot);
+@@ -1387,7 +1464,9 @@ namespace STL.Compiler.Native
+                 if (returnTarget != null || !assigned.Contains(StructureKey(fieldAssignment.NativeStructureName)))
+                     throw StructureError("structure '" + fieldAssignment.NativeStructureName + "' is not definitely declared in this scope.");
+                 string key = FieldKey(fieldAssignment.NativeStructureName, fieldAssignment.NativeFieldName);
+-                StoreNamedValue(key, EmitExpression(fieldAssignment.NativeExpression));
++                ValueKind fieldKind = EmitExpression(fieldAssignment.NativeExpression);
++                if (IsSizedInteger(fieldKind)) throw StructureError("explicitly typed fields are not supported yet.");
++                StoreNamedValue(key, fieldKind);
+                 return;
+             }
+             var assignment = statement as AssigmentStatement;
+@@ -1395,7 +1474,15 @@ namespace STL.Compiler.Native
+             {
+                 string name = assignment.NativeVariable;
+                 RejectRegister(name);
+-                StoreNamedValue(name, EmitExpression(assignment.NativeExpression));
++                ValueKind next = EmitExpression(assignment.NativeExpression);
++                ValueKind previous;
++                if (assigned.Contains(name) && kinds.TryGetValue(name, out previous) && IsSizedInteger(previous) &&
++                    !(assignment.NativeExpression is ExplicitTypeExpression))
++                {
++                    ConvertInteger(next, previous, false, "variable '" + name + "' (" + previous + ")");
++                    next = previous;
++                }
++                StoreNamedValue(name, next);
+                 return;
+             }
+             var write = statement as WriteStatement;
+@@ -1456,7 +1543,7 @@ namespace STL.Compiler.Native
+             var otherwise = new X64Emitter.Label();
+             var end = new X64Emitter.Label();
+             int firstConditionSlot = emitter.SlotCount;
+-            RequireNumber(conditional.NativeCondition);
++            RequireCondition(conditional.NativeCondition);
+             emitter.ClearTemporariesSince(firstConditionSlot);
+             emitter.JumpIfFalse(otherwise);
+             var before = CopyAssigned();
+@@ -1486,7 +1573,7 @@ namespace STL.Compiler.Native
+             {
+                 emitter.Mark(test);
+                 int firstConditionSlot = emitter.SlotCount;
+-                RequireNumber(condition);
++                RequireCondition(condition);
+                 emitter.ClearTemporariesSince(firstConditionSlot);
+                 emitter.JumpIfFalse(end);
+             }
+@@ -1500,7 +1587,7 @@ namespace STL.Compiler.Native
+             if (postTest)
+             {
+                 int firstConditionSlot = emitter.SlotCount;
+-                RequireNumber(condition);
++                RequireCondition(condition);
+                 emitter.ClearTemporariesSince(firstConditionSlot);
+                 emitter.JumpIfFalse(end);
+                 emitter.Jump(start);
+@@ -1593,8 +1680,8 @@ namespace STL.Compiler.Native
+         // XMM0 contains binary64 or the raw bits of a string/array pointer.
+         private ValueKind EmitExpression(Expression expression)
+         {
+-            if (expression is ExplicitTypeExpression)
+-                throw new CompilerException("Native: explicit sized types are currently supported only by the interpreter.", 0);
++            var explicitInteger = expression as ExplicitTypeExpression;
++            if (explicitInteger != null) return EmitExplicitInteger(explicitInteger);
+             double folded;
+             if (TryFoldNumber(expression, out folded))
+             {
+@@ -1615,7 +1702,7 @@ namespace STL.Compiler.Native
+                 if (!assigned.Contains(name) || !variables.TryGetValue(name, out offset))
+                     throw new CompilerException("Native: variable '" + name + "' is not definitely assigned.", 0);
+                 ValueKind kind = kinds[name];
+-                if (IsNumericKind(kind))
++                if (IsNumericKind(kind) || IsSizedInteger(kind))
+                     throw new CompilerException("Native: numeric/null indexing is not supported.", 0);
+                 emitter.LoadSlot(offset);
+                 int arraySlot = emitter.NewSlot();
+@@ -1704,6 +1791,20 @@ namespace STL.Compiler.Native
+                 int temporary = emitter.NewSlot();
+                 emitter.StoreSlot(temporary);
+                 ValueKind right = EmitExpression(binary.NativeRight);
++                if ((IsSizedInteger(left) || IsSizedInteger(right)) && left != ValueKind.String && right != ValueKind.String)
++                {
++                    if (bitwise) throw new CompilerException("Native: sized integer bitwise operations are not implemented yet.", 0);
++                    ValueKind promoted = PromoteSized(left, right);
++                    ConvertInteger(right, promoted, false, "right integer operand");
++                    int rightInteger = emitter.NewSlot(); emitter.StoreSlot(rightInteger);
++                    emitter.LoadSlot(temporary);
++                    ConvertInteger(left, promoted, false, "left integer operand");
++                    emitter.StoreSlot(temporary);
++                    emitter.LoadSlot(rightInteger);
++                    emitter.SizedBinary(operation, temporary, UnsignedInteger(promoted));
++                    ConvertInteger(promoted, promoted, false, "arithmetic result of " + promoted);
++                    return promoted;
++                }
+                 if (IsNumericKind(left) && IsNumericKind(right))
+                 {
+                     if (bitwise) emitter.Bitwise(operation, temporary);
+@@ -1731,6 +1832,31 @@ namespace STL.Compiler.Native
+                 int temporary = emitter.NewSlot();
+                 emitter.StoreSlot(temporary);
+                 ValueKind right = EmitExpression(comparison.NativeRight);
++                if (IsSizedInteger(left) || IsSizedInteger(right))
++                {
++                    if (comparison.NativeOperator == ConditionalExpression.Operator.And || comparison.NativeOperator == ConditionalExpression.Operator.Or)
++                    {
++                        if (IsSizedInteger(right)) emitter.SizedTruthToNumber();
++                        else if (right != ValueKind.Number) throw new CompilerException("Native: numeric logical operand required.", 0);
++                        int rightTruth = emitter.NewSlot(); emitter.StoreSlot(rightTruth);
++                        emitter.LoadSlot(temporary);
++                        if (IsSizedInteger(left)) emitter.SizedTruthToNumber();
++                        else if (left != ValueKind.Number) throw new CompilerException("Native: numeric logical operand required.", 0);
++                        emitter.StoreSlot(temporary); emitter.LoadSlot(rightTruth);
++                        emitter.Compare(comparison.NativeOperator, temporary);
++                        emitter.DoubleToSizedInteger(true, 1, false, "logical result");
++                    }
++                    else
++                    {
++                        ValueKind promoted = PromoteSized(left, right);
++                        ConvertInteger(right, promoted, false, "right comparison operand");
++                        int rightInteger = emitter.NewSlot(); emitter.StoreSlot(rightInteger);
++                        emitter.LoadSlot(temporary); ConvertInteger(left, promoted, false, "left comparison operand");
++                        emitter.StoreSlot(temporary); emitter.LoadSlot(rightInteger);
++                        emitter.SizedCompare(comparison.NativeOperator, temporary, UnsignedInteger(promoted));
++                    }
++                    return ValueKind.uint1;
++                }
+                 if (IsNumericKind(left) && IsNumericKind(right))
+                     emitter.Compare(comparison.NativeOperator, temporary);
+                 else if (left == ValueKind.String && !IsArrayKind(right) &&
+@@ -1748,7 +1874,20 @@ namespace STL.Compiler.Native
+             var unary = expression as UnaryExpression;
+             if (unary != null && (unary.NativeOperator == '-' || unary.NativeOperator == '!' || unary.NativeOperator == '~'))
+             {
+-                RequireNumber(unary.NativeOperand);
++                ValueKind operand = EmitExpression(unary.NativeOperand);
++                if (IsSizedInteger(operand))
++                {
++                    if (unary.NativeOperator == '!')
++                    {
++                        emitter.SizedTruthToNumber(); emitter.LogicalNot();
++                        emitter.DoubleToSizedInteger(true, 1, false, "logical result"); return ValueKind.uint1;
++                    }
++                    if (unary.NativeOperator == '~') throw new CompilerException("Native: sized bitwise not is not implemented yet.", 0);
++                    emitter.SizedNegate(UnsignedInteger(operand));
++                    ConvertInteger(operand, operand, false, "negation of " + operand);
++                    return operand;
++                }
++                if (!IsNumericKind(operand)) throw new CompilerException("Native: numeric operand required.", 0);
+                 if (unary.NativeOperator == '-') emitter.Negate();
+                 else if (unary.NativeOperator == '~') emitter.BitwiseNot();
+                 else emitter.LogicalNot();
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 57f493f..5ec6e4d 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -269,6 +269,194 @@ namespace STL.Compiler.Native
+             }
+         }
+ 
++        // Sized integers use the raw 64-bit ABI word in XMM0, never binary64.
++        public void LoadInteger(ulong value)
++        {
++            Emit(0x48, 0xB8); Int64(unchecked((long)value)); RaxToValue();
++        }
++
++        private void ValueToRax() { Emit(0x66, 0x48, 0x0F, 0x7E, 0xC0); }
++        private void CompareRaxConstant(ulong value)
++        {
++            Emit(0x49, 0xBA); Int64(unchecked((long)value)); // mov r10, imm64
++            Emit(0x4C, 0x39, 0xD0); // cmp rax,r10
++        }
++
++        public void CheckSizedInteger(bool sourceUnsigned, bool targetUnsigned, int bits, string context)
++        {
++            ValueToRax();
++            string message = context + ": integer overflow or incompatible type";
++            if (targetUnsigned)
++            {
++                if (!sourceUnsigned) { Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x89, message); } // jns
++                if (bits < 64) { CompareRaxConstant((1UL << bits) - 1); RuntimeCheck(0x86, message); }
++            }
++            else
++            {
++                ulong max = (1UL << (bits - 1)) - 1;
++                if (sourceUnsigned) { CompareRaxConstant(max); RuntimeCheck(0x86, message); }
++                else if (bits < 64)
++                {
++                    CompareRaxConstant(max); RuntimeCheck(0x8E, message);
++                    CompareRaxConstant(unchecked((ulong)(-(1L << (bits - 1))))); RuntimeCheck(0x8D, message);
++                }
++            }
++        }
++
++        private void CompareDoubleConstant(double value)
++        {
++            // ucomisd xmm0,[rip+disp32]. Reject NaN separately before using flags.
++            long bits = BitConverter.DoubleToInt64Bits(value);
++            int offset;
++            if (!numberConstants.TryGetValue(bits, out offset))
++            {
++                offset = ReserveData(BitConverter.GetBytes(bits), 8);
++                numberConstants.Add(bits, offset);
++            }
++            Emit(0x66, 0x0F, 0x2E, 0x05); DataReference(offset);
++        }
++
++        public void DoubleToSizedInteger(bool unsigned, int bits, bool truncate, string context)
++        {
++            string message = context + ": value is not representable as an integer";
++            Emit(0x66, 0x0F, 0x2E, 0xC0); RuntimeCheck(0x8B, message); // ordered
++            // Conversion bounds: signed truncation admits values just below zero for unsigned
++            // explicit conversions (e.g. -0.5 -> 0). Upper bounds are exclusive.
++            CompareDoubleConstant(unsigned ? (truncate ? -1.0 : 0.0) : -9223372036854775808.0);
++            RuntimeCheck(unsigned && truncate ? (byte)0x87 : (byte)0x83, message);
++            CompareDoubleConstant(unsigned ? 18446744073709551616.0 : 9223372036854775808.0);
++            RuntimeCheck(0x82, message);
++            if (unsigned)
++            {
++                var small = new Label(); var done = new Label();
++                CompareDoubleConstant(9223372036854775808.0);
++                Emit(0x0F, 0x82); BranchReference(small);
++                // For [2^63,2^64), subtract 2^63 exactly, convert, then set the high bit.
++                BinaryConstant("-", 9223372036854775808.0);
++                Emit(0x66, 0x0F, 0x28, 0xC8); // preserve reduced value for round-trip
++                Emit(0xF2, 0x48, 0x0F, 0x2C, 0xC0);
++                if (!truncate)
++                {
++                    RaxToNumber(); Emit(0x66, 0x0F, 0x2E, 0xC1); RuntimeCheck(0x84, message);
++                }
++                Emit(0x48, 0x0F, 0xBA, 0xE8, 0x3F); // bts rax,63
++                Jump(done); Mark(small);
++                Emit(0x66, 0x0F, 0x28, 0xC8);
++                Emit(0xF2, 0x48, 0x0F, 0x2C, 0xC0);
++                if (!truncate)
++                {
++                    RaxToNumber(); Emit(0x66, 0x0F, 0x2E, 0xC1); RuntimeCheck(0x84, message);
++                }
++                Mark(done);
++            }
++            else
++            {
++                Emit(0x66, 0x0F, 0x28, 0xC8);
++                Emit(0xF2, 0x48, 0x0F, 0x2C, 0xC0);
++                if (!truncate)
++                {
++                    RaxToNumber(); Emit(0x66, 0x0F, 0x2E, 0xC1); RuntimeCheck(0x84, message);
++                }
++            }
++            RaxToValue(); CheckSizedInteger(unsigned, unsigned, bits, context);
++        }
++
++        public void SizedTruthToNumber()
++        {
++            ValueToRax(); CompareRaxConstant(1);
++            RuntimeCheck(0x86, "typed logical value must be 0 or 1");
++            RaxToNumber();
++        }
++
++        public void SizedNegate(bool unsigned)
++        {
++            ValueToRax(); Emit(0x48, 0xF7, 0xD8); // neg rax
++            RuntimeCheck(unsigned ? (byte)0x83 : (byte)0x81, "integer negation overflow"); // jnc / jno
++            RaxToValue();
++        }
++
++        private void LoadSizedOperands(int leftSlot)
++        {
++            // right -> r10; left -> rax
++            Emit(0x66, 0x49, 0x0F, 0x7E, 0xC2);
++            Emit(0x48, 0x8B, 0x84, 0x24); Int32(leftSlot);
++        }
++
++        public void SizedBinary(string operation, int leftSlot, bool unsigned)
++        {
++            LoadSizedOperands(leftSlot);
++            const string message = "typed integer arithmetic overflow";
++            switch (operation)
++            {
++                case "+":
++                    Emit(0x4C, 0x01, 0xD0); RuntimeCheck(unsigned ? (byte)0x83 : (byte)0x81, message); break;
++                case "-":
++                    Emit(0x4C, 0x29, 0xD0); RuntimeCheck(unsigned ? (byte)0x83 : (byte)0x81, message); break;
++                case "*":
++                    if (unsigned)
++                    {
++                        Emit(0x49, 0xF7, 0xE2); // mul r10 -> rdx:rax
++                        RuntimeCheck(0x83, message);
++                    }
++                    else { Emit(0x49, 0x0F, 0xAF, 0xC2); RuntimeCheck(0x81, message); }
++                    break;
++                case "/":
++                    Emit(0x4D, 0x85, 0xD2); RuntimeCheck(0x85, "integer division by zero");
++                    if (unsigned) { Emit(0x31, 0xD2); Emit(0x49, 0xF7, 0xF2); }
++                    else
++                    {
++                        // Avoid the hardware exception on INT64_MIN / -1.
++                        var safe = new Label();
++                        Emit(0x49, 0x83, 0xFA, 0xFF); Emit(0x0F, 0x85); BranchReference(safe);
++                        Emit(0x49, 0xBB); Int64(long.MinValue);
++                        Emit(0x4C, 0x39, 0xD8); RuntimeCheck(0x85, message);
++                        Mark(safe); Emit(0x48, 0x99); Emit(0x49, 0xF7, 0xFA);
++                    }
++                    break;
++                default: throw new CompilerException("Native: unsupported sized integer operation.", 0);
++            }
++            RaxToValue();
++        }
++
++        public void SizedCompare(ConditionalExpression.Operator operation, int leftSlot, bool unsigned)
++        {
++            LoadSizedOperands(leftSlot); Emit(0x4C, 0x39, 0xD0);
++            byte condition;
++            switch (operation)
++            {
++                case ConditionalExpression.Operator.Equals: condition = 0x94; break;
++                case ConditionalExpression.Operator.NotEquals: condition = 0x95; break;
++                case ConditionalExpression.Operator.LT: condition = unsigned ? (byte)0x92 : (byte)0x9C; break;
++                case ConditionalExpression.Operator.LTEQ: condition = unsigned ? (byte)0x96 : (byte)0x9E; break;
++                case ConditionalExpression.Operator.GT: condition = unsigned ? (byte)0x97 : (byte)0x9F; break;
++                case ConditionalExpression.Operator.GTEQ: condition = unsigned ? (byte)0x93 : (byte)0x9D; break;
++                default: throw new CompilerException("Native: unsupported sized comparison.", 0);
++            }
++            Emit(0x0F, condition, 0xC0); Emit(0x0F, 0xB6, 0xC0); RaxToValue();
++        }
++
++        private int SizedFormat(bool unsigned, bool newline)
++        {
++            // msvcrt's I64 length modifier works on the target Windows CRT.
++            return ReserveData(Encoding.ASCII.GetBytes((unsigned ? "%I64u" : "%I64d") + (newline ? "\n\0" : "\0")), 1);
++        }
++
++        public void WriteSizedInteger(bool newline, bool unsigned)
++        {
++            Emit(0x66, 0x48, 0x0F, 0x7E, 0xC2); // movq rdx,xmm0
++            Emit(0x48, 0x8D, 0x0D); DataReference(SizedFormat(unsigned, newline));
++            CallImport(PeWriter.PrintfIat);
++        }
++
++        public void SizedIntegerToString(bool unsigned)
++        {
++            int value = NewSlot(); StoreSlot(value);
++            Emit(0xB9); Int32(64); AllocateString();
++            int buffer = SaveRax(); LoadPointerRcx(buffer);
++            Emit(0x48, 0x8D, 0x15); DataReference(SizedFormat(unsigned, false));
++            LoadR8(value); CallImport(PeWriter.SprintfIat); LoadSlot(buffer);
++        }
++
+         public void LoadNumber(double value)
+         {
+             long bits = BitConverter.DoubleToInt64Bits(value);
+diff --git a/STL/Expressions/ExplicitTypeExpression.cs b/STL/Expressions/ExplicitTypeExpression.cs
+index e2a2761..e6488b2 100644
+--- a/STL/Expressions/ExplicitTypeExpression.cs
++++ b/STL/Expressions/ExplicitTypeExpression.cs
+@@ -13,6 +13,8 @@ namespace STL.Expressions
+         private readonly string literal;
+         private readonly bool hexadecimal;
+         private readonly bool negative;
++        internal bool NativeHasLiteral { get { return literal != null; } }
++        internal Expression NativeOperand { get { return operand; } }
+ 
+         internal ExplicitTypeExpression(string typeName, Expression operand)
+         {
+diff --git a/docs/STL-NATIVE-EXPLICIT-INTEGERS.md b/docs/STL-NATIVE-EXPLICIT-INTEGERS.md
+new file mode 100644
+index 0000000..fd941fa
+--- /dev/null
++++ b/docs/STL-NATIVE-EXPLICIT-INTEGERS.md
+@@ -0,0 +1,11 @@
++# Native sized integers (experimental)
++
++Requires `stl_explicit_types_interpreter.patch`.
++The native backend accepts uint1, int8/uint8, int16/uint16, int32/uint32 and int64/uint64.
++A literal after the type prefix is parsed exactly by the shared AST. Native integer values use raw 64-bit slots, not binary64. A narrow type checks its range but does not yet reduce the slot width.
++
++Assignment retains a previously established integer type unless the root of the right-hand expression is an explicit type prefix. Compound assignment retains the destination type. Arithmetic (+ - * /) checks the promoted type and the destination; division of integers truncates toward zero. Explicit conversion of a binary64 expression truncates, whereas ordinary assignment requires an integral value. Typed logical operands must be 0 or 1. Native errors terminate with status 2.
++
++Limits: no typed floating point or explicit string prefix in the native backend yet. Mixing a signed integer and uint64 needs an explicit conversion; arithmetic/comparison with an untyped number requires it to be an integral int64 value. Typed arrays, typed structure fields, typed FFI, and typed bitwise operations are not implemented. Type-changing assignments inside control flow retain the existing native restriction. Boolean literals and comparisons of legacy numbers still use the old binary64 ABI; sized comparisons produce uint1. Existing dynamically typed, unprefixed code keeps the legacy numeric representation. User functions specialize on parameter kinds; the existing consistent-return-type rule remains.
++
++Compile `tests/NativeExplicitIntegers.stl` in both modes and compare with `tests/NativeExplicitIntegers.expected.txt`. The `NativeExplicitInteger*Overflow.stl`, `NativeExplicitIntegerInvalidTruth.stl`, `NativeExplicitIntegerFractionalAssignment.stl` and `NativeExplicitIntegerDivideZero.stl` tests must fail rather than print `unexpected` or terminate with a CPU divide exception. Test on Windows with a rebuilt compiler before relying on this feature.
+diff --git a/tests/NativeExplicitIntegerCompoundOverflow.stl b/tests/NativeExplicitIntegerCompoundOverflow.stl
+new file mode 100644
+index 0000000..c2aab15
+--- /dev/null
++++ b/tests/NativeExplicitIntegerCompoundOverflow.stl
+@@ -0,0 +1,3 @@
++a = int8 127
++a += int8 1
++writeln "unexpected"
+diff --git a/tests/NativeExplicitIntegerDivideZero.stl b/tests/NativeExplicitIntegerDivideZero.stl
+new file mode 100644
+index 0000000..ea81575
+--- /dev/null
++++ b/tests/NativeExplicitIntegerDivideZero.stl
+@@ -0,0 +1,2 @@
++a = int64 1
++writeln a / int8 0
+diff --git a/tests/NativeExplicitIntegerFractionalAssignment.stl b/tests/NativeExplicitIntegerFractionalAssignment.stl
+new file mode 100644
+index 0000000..78f4cc8
+--- /dev/null
++++ b/tests/NativeExplicitIntegerFractionalAssignment.stl
+@@ -0,0 +1,3 @@
++a = int8 10
++a = 1.5
++writeln "unexpected"
+diff --git a/tests/NativeExplicitIntegerImplicitOverflow.stl b/tests/NativeExplicitIntegerImplicitOverflow.stl
+new file mode 100644
+index 0000000..41648d8
+--- /dev/null
++++ b/tests/NativeExplicitIntegerImplicitOverflow.stl
+@@ -0,0 +1,4 @@
++a = int8 10
++b = 5000000
++a = b
++writeln "unexpected"
+diff --git a/tests/NativeExplicitIntegerInvalidTruth.stl b/tests/NativeExplicitIntegerInvalidTruth.stl
+new file mode 100644
+index 0000000..e4a31af
+--- /dev/null
++++ b/tests/NativeExplicitIntegerInvalidTruth.stl
+@@ -0,0 +1 @@
++if int64 2 writeln "unexpected"
+diff --git a/tests/NativeExplicitIntegerSignedDivisionOverflow.stl b/tests/NativeExplicitIntegerSignedDivisionOverflow.stl
+new file mode 100644
+index 0000000..643bf6c
+--- /dev/null
++++ b/tests/NativeExplicitIntegerSignedDivisionOverflow.stl
+@@ -0,0 +1,2 @@
++a = int64 -9223372036854775808
++writeln a / int8 -1
+diff --git a/tests/NativeExplicitIntegerUnsignedOverflow.stl b/tests/NativeExplicitIntegerUnsignedOverflow.stl
+new file mode 100644
+index 0000000..df29812
+--- /dev/null
++++ b/tests/NativeExplicitIntegerUnsignedOverflow.stl
+@@ -0,0 +1,3 @@
++a = uint64 18446744073709551615
++a += uint8 1
++writeln "unexpected"
+diff --git a/tests/NativeExplicitIntegers.expected.txt b/tests/NativeExplicitIntegers.expected.txt
+new file mode 100644
+index 0000000..22c2760
+--- /dev/null
++++ b/tests/NativeExplicitIntegers.expected.txt
+@@ -0,0 +1,15 @@
++100
++5000100
++5000100
++18446744073709551615
++18446744073709551614
++-9223372036854775808
++1
++1
++true
++18446744073709551615
++exact=9007199254740993
++-2
++8589934592
++9223372036854775808
++4
+diff --git a/tests/NativeExplicitIntegers.stl b/tests/NativeExplicitIntegers.stl
+new file mode 100644
+index 0000000..dc7c8e5
+--- /dev/null
++++ b/tests/NativeExplicitIntegers.stl
+@@ -0,0 +1,33 @@
++// Shared interpreter/native integer subset. No comma argument separators.
++a = int8 10
++a = 100
++writeln a
++a = int32 5000000
++a += int8 100
++writeln a
++a = int64 a
++writeln a
++b = uint64 18446744073709551615
++writeln b
++b -= uint8 1
++writeln b
++writeln int64 -9223372036854775808
++writeln int64 9007199254740993 > int64 9007199254740992
++flag = uint1 0
++flag = true
++writeln flag
++if int64 1 writeln "true"
++if int64 0 writeln "unexpected"
++function echo(n) {
++    return n
++}
++writeln echo(uint64 18446744073709551615)
++writeln "exact=" + int64 9007199254740993
++writeln (int64 -7) / (int8 3)
++writeln (uint64 4294967296) * (uint8 2)
++writeln uint64 (9223372036854775808)
++c = int8 2
++while c < int8 4 {
++    c += int8 1
++}
++writeln c

@@ -1,0 +1,3 @@
+a = uint64 18446744073709551615
+a += uint8 1
+writeln "unexpected"

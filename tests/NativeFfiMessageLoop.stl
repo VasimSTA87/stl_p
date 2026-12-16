@@ -1,0 +1,61 @@
+// Interactive desktop demo. Run the compiled EXE, not inside the STL editor.
+// Uses the system STATIC window class; this is not a custom WndProc.
+extern("loopModule", "kernel32.dll", "GetModuleHandleW", "handle", "nullptr")
+extern("loopCreate", "user32.dll", "CreateWindowExW", "handle", "u32", "utf16", "utf16", "u32", "i32", "i32", "i32", "i32", "handle", "handle", "handle", "nullptr")
+extern("loopShow", "user32.dll", "ShowWindow", "i32", "handle", "i32")
+extern("loopExists", "user32.dll", "IsWindow", "i32", "handle")
+extern("loopDestroy", "user32.dll", "DestroyWindow", "i32", "handle")
+extern("loopTitle", "user32.dll", "SetWindowTextW", "i32", "handle", "utf16")
+extern("loopTimer", "user32.dll", "SetTimer", "handle", "handle", "handle", "u32", "nullptr")
+extern("loopKillTimer", "user32.dll", "KillTimer", "i32", "handle", "handle")
+extern("loopPeek", "user32.dll", "PeekMessageW", "i32", "outbytes", "handle", "u32", "u32", "u32")
+extern("loopTranslate", "user32.dll", "TranslateMessage", "i32", "inoutbytes")
+extern("loopDispatch", "user32.dll", "DispatchMessageW", "i64", "inoutbytes")
+extern("loopSleep", "kernel32.dll", "Sleep", "void", "u32")
+extern("loopQuit", "user32.dll", "PostQuitMessage", "void", "i32")
+
+function loopReadU32(bytes offset) {
+    return bytes[offset] + bytes[offset + 1] * 256 + bytes[offset + 2] * 65536 + bytes[offset + 3] * 16777216
+}
+
+loopWnd = loopCreate(0, "STATIC", "STL window", 13565952, 100, 100, 500, 280, 0, 0, loopModule(0), 0)
+if loopWnd == 0 {
+    writeln "Window creation failed"
+} else {
+    loopId = loopTimer(loopWnd, 1, 1000, 0)
+    if loopId == 0 {
+        writeln "Timer creation failed"
+    } else {
+        loopShow(loopWnd, 5)
+        loopMsg = newArray(48)
+        loopCount = 0
+        // Poll the target window instead of blocking in GetMessage after it closes.
+        while loopExists(loopWnd) != 0 {
+            if loopPeek(loopMsg, loopWnd, 0, 0, 1) != 0 {
+                loopCode = loopReadU32(loopMsg, 8)
+                if loopCode == 18 {
+                    // WM_QUIT belongs to the thread, not the window. Preserve it.
+                    loopExitCode = loopReadU32(loopMsg, 16)
+                    if loopExitCode >= 2147483648 { loopExitCode -= 4294967296 }
+                    loopQuit(loopExitCode)
+                    break
+                }
+                if loopCode == 275 {
+                    loopCount++
+                    loopTitle(loopWnd, "STL timer: " + loopCount)
+                }
+                loopTranslate(loopMsg)
+                loopDispatch(loopMsg)
+            } else {
+                loopSleep(10)
+            }
+        }
+        if loopExists(loopWnd) != 0 {
+            loopKillTimer(loopWnd, loopId)
+        }
+        writeln loopCount
+    }
+    if loopExists(loopWnd) != 0 {
+        loopDestroy(loopWnd)
+    }
+}
