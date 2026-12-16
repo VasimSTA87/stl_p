@@ -1,0 +1,2096 @@
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index 508fcbe95c388dadc3395e89631565ea37f3cffb..1e83f2f9806a9ac003b33028c82a1c60621f468c 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -1,1029 +1,942 @@
+ using System;
+ using System.Collections.Generic;
++using System.Diagnostics;
+ using System.Drawing;
+ using System.IO;
+ using System.Linq;
+ using System.Text;
+ using System.Text.RegularExpressions;
++using System.Threading.Tasks;
+ using System.Windows.Forms;
+-using System.Xml.Linq;
+ using ScintillaNET;
+ using STL.Compiler;
+-using STL.LIb;
+ using STL.Parser;
+-using STL.Statements;
+ 
+ namespace STL.Editor
+ {
+     public partial class Editor : Form
+     {
+-        private readonly Scintilla codeBox;
+-        private readonly TextBox outputBox;
+-        private readonly TreeView projectTree;
++        private sealed class Document
++        {
++            internal string Path, SavedText;
++            internal TabPage Page;
++            internal Scintilla Code;
++            internal Timer HighlightTimer;
++            internal bool Dirty { get { return Code.Text != SavedText; } }
++        }
++
++        private sealed class Diagnostic
++        {
++            internal string Path, Message;
++            internal Document Document;
++            internal int Position = -1, Line;
++            public override string ToString() { return Message; }
++        }
++
+         private readonly ProjectService projectService = new ProjectService();
+         private readonly SourceFileService sourceFileService = new SourceFileService();
+-        private readonly StlExecutionService executionService = new StlExecutionService();
+-        private readonly LlvmCompilationService llvmCompilationService = new LlvmCompilationService();
+-        private readonly LocalizationService localizationService = new LocalizationService();
+-        private SplitContainer mainSplit;
+-        private SplitContainer editorSplit;
+-        private string currentFile;
+-        private string projectDirectory;
+-        private bool darkTheme;
+-        private string language = "ru";
+         private readonly EditorSettings settings = new EditorSettings();
+-        private static readonly string[] CompletionItems =
+-        {
+-            "write", "writeln", "if", "else", "while", "for", "do", "break", "continue",
+-            "function", "return", "import", "struct", "public", "private", "null",
+-            "sin", "cos", "tan", "newArray", "len", "stringToArray", "readf", "writef",
+-            "move", "copy", "del", "existsFile", "appendText", "input", "toNum", "addToArr"
+-        };
+-
+-        private const string ProjectFileName = ".stlproj";
++        private readonly Dictionary<ToolStripItem, string> labels = new Dictionary<ToolStripItem, string>();
++        private readonly List<ToolStripItem> idleCommands = new List<ToolStripItem>();
++        private readonly List<ToolStripItem> stopCommands = new List<ToolStripItem>();
++        private readonly List<Document> documents = new List<Document>();
++        private readonly MenuStrip menu = new MenuStrip();
++        private readonly ToolStrip toolbar = new ToolStrip();
++        private readonly StatusStrip status = new StatusStrip();
++        private readonly ToolStripStatusLabel state = new ToolStripStatusLabel { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
++        private readonly ToolStripStatusLabel caret = new ToolStripStatusLabel();
++        private readonly ToolStripComboBox compiler = new ToolStripComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AutoSize = false, Width = 160 };
++        private readonly TabControl tabs = new TabControl { Dock = DockStyle.Fill };
++        private readonly TabControl results = new TabControl { Dock = DockStyle.Fill };
++        private readonly TabPage outputPage = new TabPage(), errorsPage = new TabPage();
++        private readonly TextBox outputBox = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, MaxLength = 0, Font = new Font("Consolas", 10) };
++        private readonly ListBox errors = new ListBox { Dock = DockStyle.Fill, HorizontalScrollbar = true };
++        private readonly TreeView projectTree = new TreeView { Dock = DockStyle.Fill, HideSelection = false };
++        private readonly Label projectHeader = new Label { Dock = DockStyle.Top, Height = 25, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(8, 0, 0, 0) };
++        private readonly TextBox input = new TextBox { Dock = DockStyle.Fill, MaxLength = 4096, Enabled = false };
++        private readonly Button send = new Button { Dock = DockStyle.Right, Width = 90, Enabled = false };
++        private readonly SplitContainer mainSplit = new SplitContainer { Dock = DockStyle.Fill };
++        private readonly SplitContainer editorSplit = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal };
++        private string projectDirectory, language;
++        private bool darkTheme, busy, stopRequested;
++        private Process activeProcess;
++
++        private Document Active { get { return tabs.SelectedTab == null ? null : tabs.SelectedTab.Tag as Document; } }
++        private Scintilla codeBox { get { return Active == null ? null : Active.Code; } }
++        private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
++        private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
++        private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum getReg setReg mov regAdd regSub regAnd regOr regXor regShl regShr regNot ptr load store ld st band bor bxor bnot bshl bshr addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
++        // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
++        private static readonly Regex Tokens = new Regex(
++            @"(?<comment>//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))|(?<str>""(?:\\[\s\S]|[^""\\])*?(?:""|\z))|(?<reg>:[a-zA-Z][a-zA-Z0-9_]*)|(?<num>\#[0-9a-fA-F]+|\b\d+(?:\.\d*)?)|(?<word>\b[\p{L}_][\p{L}\p{Nd}_]*\b)|(?<op>[+\-*/=<>!&|^~\[\]{}(),.`])",
++            RegexOptions.Compiled);
++
++        private static HashSet<string> Words(string text)
++        { return new HashSet<string>(text.Split(' '), StringComparer.Ordinal); }
+ 
+         public Editor()
+         {
++            settings.Load();
++            language = Languages.Contains(settings.Language) ? settings.Language : "uk";
++            darkTheme = settings.DarkTheme;
+             Text = "STL Editor";
+             Icon = Resource.stl_black_pic;
+-            Width = 1000;
+-            Height = 700;
++            MinimumSize = new Size(700, 430);
++            Size = new Size(settings.WindowWidth, settings.WindowHeight);
+             StartPosition = FormStartPosition.CenterScreen;
+-            settings.Load();
+-            Width = settings.WindowWidth;
+-            Height = settings.WindowHeight;
+-            language = settings.Language;
+-
+-            var menu = new MenuStrip();
+-            menu.Dock = DockStyle.Top;
+-            var fileMenu = new ToolStripMenuItem("Файл");
+-            var openItem = new ToolStripMenuItem("Открыть", null, OpenFile);
+-            var saveItem = new ToolStripMenuItem("Сохранить", null, SaveFile);
+-            var saveAsItem = new ToolStripMenuItem("Сохранить как...", null, SaveFileAs);
+-            var newProjectItem = new ToolStripMenuItem("Создать проект...", null, CreateProject);
+-            var openProjectItem = new ToolStripMenuItem("Открыть проект...", null, OpenProject);
+-            var saveProjectItem = new ToolStripMenuItem("Сохранить проект", null, SaveProject);
+-            var buildProject = new ToolStripMenuItem("Сборка");
+-            var buildProjectItem = new ToolStripMenuItem("Собрать проект", null, BuildProject);
+-            var runProjectItem = new ToolStripMenuItem("Запустить проект", null, RunCode);
+-            var stopProjectItem = new ToolStripMenuItem("Остановить выполнение", null, StopExecution);
+-            var importProjectItem = new ToolStripMenuItem("Импорт проекта...", null, ImportProject);
+-            var exportProjectItem = new ToolStripMenuItem("Экспорт проекта...", null, ExportProject);
+-            var exitItem = new ToolStripMenuItem("Выход", null, (s, e) => Close());
+-            fileMenu.DropDownItems.Add(openItem);
+-            fileMenu.DropDownItems.Add(saveItem);
+-            fileMenu.DropDownItems.Add(saveAsItem);
+-            fileMenu.DropDownItems.Add(new ToolStripSeparator());
+-            fileMenu.DropDownItems.Add(newProjectItem);
+-            fileMenu.DropDownItems.Add(openProjectItem);
+-            fileMenu.DropDownItems.Add(saveProjectItem);
+-            fileMenu.DropDownItems.Add(new ToolStripSeparator());
+-            fileMenu.DropDownItems.Add(buildProject);
+-            buildProject.DropDownItems.Add(buildProjectItem);
+-            fileMenu.DropDownItems.Add(runProjectItem);
+-            fileMenu.DropDownItems.Add(stopProjectItem);
+-            fileMenu.DropDownItems.Add(new ToolStripSeparator());
+-            fileMenu.DropDownItems.Add(importProjectItem);
+-            fileMenu.DropDownItems.Add(exportProjectItem);
+-            fileMenu.DropDownItems.Add(new ToolStripSeparator());
+-            fileMenu.DropDownItems.Add(exitItem);
+-
+-            var runItem = new ToolStripMenuItem("Запуск", null, RunCode);
+-            buildProject.DropDownItems.Add(new ToolStripMenuItem("Native EXE (STL x64, experimental)...", null, CompileToOwnNative));
+-            buildProject.DropDownItems.Add(new ToolStripMenuItem("Компилировать в LLVM IR...", null, CompileToLlvm));
+-            buildProject.DropDownItems.Add(new ToolStripMenuItem("Собрать native EXE через Clang...", null, CompileToNative));
+-            var editMenu = new ToolStripMenuItem("Редактирование");
+-            editMenu.DropDownItems.Add(new ToolStripMenuItem("Отменить", null, (s, e) => codeBox.Undo())
+-            {
+-                ShortcutKeys = Keys.Control | Keys.Z
+-            });
+-            editMenu.DropDownItems.Add(new ToolStripMenuItem("Повторить", null, (s, e) => codeBox.Redo())
+-            {
+-                ShortcutKeys = Keys.Control | Keys.Y
+-            });
+-            editMenu.DropDownItems.Add(new ToolStripSeparator());
+-            editMenu.DropDownItems.Add(new ToolStripMenuItem("Вырезать", null, (s, e) => codeBox.Cut())
+-            {
+-                ShortcutKeys = Keys.Control | Keys.X
+-            });
+-            editMenu.DropDownItems.Add(new ToolStripMenuItem("Копировать", null, (s, e) => codeBox.Copy())
+-            {
+-                ShortcutKeys = Keys.Control | Keys.C
+-            });
+-            editMenu.DropDownItems.Add(new ToolStripMenuItem("Вставить", null, (s, e) => codeBox.Paste())
+-            {
+-                ShortcutKeys = Keys.Control | Keys.V
+-            });
+-            editMenu.DropDownItems.Add(new ToolStripSeparator());
+-            editMenu.DropDownItems.Add(new ToolStripMenuItem("Выделить всё", null, (s, e) => codeBox.SelectAll())
+-            {
+-                ShortcutKeys = Keys.Control | Keys.A
+-            });
+-            editMenu.DropDownItems.Add(new ToolStripSeparator());
+-            editMenu.DropDownItems.Add(new ToolStripMenuItem("Поиск...", null, FindInCode)
+-            {
+-                ShortcutKeys = Keys.Control | Keys.F
+-            });
+-            editMenu.DropDownItems.Add(new ToolStripMenuItem("Заменить...", null, ReplaceInCode)
+-            {
+-                ShortcutKeys = Keys.Control | Keys.H
+-            });
+-
+-            var settingsMenu = new ToolStripMenuItem("Настройки");
+-            settingsMenu.DropDownItems.Add(new ToolStripMenuItem("Форматировать код", null, FormatCode)
+-            {
+-                ShortcutKeys = Keys.Control | Keys.K
+-            });
+-            settingsMenu.DropDownItems.Add(new ToolStripMenuItem("Проверить синтаксис", null, CheckSyntax)
+-            {
+-                ShortcutKeys = Keys.F7
+-            });
+-
+-            var themeMenu = new ToolStripMenuItem("Theme");
+-            themeMenu.DropDownItems.Add(new ToolStripMenuItem("Светлая", null, (s, e) => SetTheme(false)));
+-            themeMenu.DropDownItems.Add(new ToolStripMenuItem("Тёмная", null, (s, e) => SetTheme(true)));
+-            var languageMenu = new ToolStripMenuItem("Language");
+-            languageMenu.DropDownItems.Add(new ToolStripMenuItem("English", null, (s, e) => SetLanguage("en")));
+-            languageMenu.DropDownItems.Add(new ToolStripMenuItem("Русский", null, (s, e) => SetLanguage("ru")));
+-            languageMenu.DropDownItems.Add(new ToolStripMenuItem("Українська", null, (s, e) => SetLanguage("uk")));
+-            languageMenu.DropDownItems.Add(new ToolStripMenuItem("Deutsch", null, (s, e) => SetLanguage("de")));
+-            languageMenu.DropDownItems.Add(new ToolStripMenuItem("Español", null, (s, e) => SetLanguage("es")));
+-            languageMenu.DropDownItems.Add(new ToolStripMenuItem("Français", null, (s, e) => SetLanguage("fr")));
+-            settingsMenu.DropDownItems.Add(themeMenu);
+-            settingsMenu.DropDownItems.Add(languageMenu);
+-
+-            menu.Items.Add(fileMenu);
+-            menu.Items.Add(editMenu);
+-            menu.Items.Add(settingsMenu);
+-            menu.Items.Add(runItem);
++            BuildMenus();
++
++            // Menu and toolbar occupy their own rows; no artificial top padding.
++            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Margin = Padding.Empty, Padding = Padding.Empty };
++            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
++            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
++            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
++            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
++            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
++            menu.Dock = toolbar.Dock = status.Dock = DockStyle.Fill;
++            menu.Margin = toolbar.Margin = status.Margin = mainSplit.Margin = Padding.Empty;
+             MainMenuStrip = menu;
++            status.Items.AddRange(new ToolStripItem[] { state, caret });
++            layout.Controls.Add(menu, 0, 0);
++            layout.Controls.Add(toolbar, 0, 1);
++            layout.Controls.Add(mainSplit, 0, 2);
++            layout.Controls.Add(status, 0, 3);
++            Controls.Add(layout);
+ 
+-            projectTree = new TreeView
+-            {
+-                Width = 100,
+-                Dock = DockStyle.Fill,
+-                HideSelection = false,
+-                LabelEdit = false
+-            };
+-            projectTree.NodeMouseDoubleClick += ProjectTreeNodeDoubleClick;
+-            projectTree.MouseUp += ProjectTreeMouseUp;
+-
+-            editorSplit = new SplitContainer
+-            {
+-                Dock = DockStyle.Fill,
+-                Orientation = Orientation.Horizontal,
+-                SplitterDistance = settings.EditorHeight
+-            };
+-
+-            codeBox = new Scintilla
+-            {
+-                Dock = DockStyle.Fill,
+-                Font = new Font("Consolas", 11),
+-                TabWidth = 4,
+-                UseTabs = true,
+-                WrapMode = WrapMode.None,
+-                Text = "write \"Hello from STL\"\r\n"
+-            };
+-            codeBox.Margins[0].Type = MarginType.Number;
+-            codeBox.Margins[0].Width = 48;
+-            codeBox.Margins[0].Sensitive = false;
+-            codeBox.Lexer = ScintillaNET.Lexer.Null;
+-            codeBox.TextChanged += (s, e) => HighlightSyntax();
+-            codeBox.CharAdded += CodeBoxCharAdded;
+-            codeBox.KeyDown += CodeBoxKeyDown;
+-            codeBox.AutoCIgnoreCase = true;
+-            codeBox.AutoCMaxHeight = 12;
+-
+-            outputBox = new TextBox
+-            {
+-                Dock = DockStyle.Fill,
+-                Multiline = true,
+-                ReadOnly = true,
+-                ScrollBars = ScrollBars.Both,
+-                Font = new Font("Consolas", 10),
+-                BackColor = Color.White,
+-                WordWrap = false
+-            };
+-
+-            editorSplit.Panel1.Controls.Add(codeBox);
+-            editorSplit.Panel2.Controls.Add(outputBox);
+-
+-            mainSplit = new SplitContainer
+-            {
+-                Dock = DockStyle.Fill,
+-                Orientation = Orientation.Vertical,
+-                SplitterDistance = settings.ProjectWidth
+-            };
+             mainSplit.Panel1.Controls.Add(projectTree);
++            mainSplit.Panel1.Controls.Add(projectHeader);
++            projectHeader.BringToFront();
+             mainSplit.Panel2.Controls.Add(editorSplit);
+-
+-            var contentPanel = new Panel
+-            {
+-                Dock = DockStyle.Fill,
+-                Padding = new Padding(0, 20, 0, 0)
+-            };
+-            contentPanel.Controls.Add(mainSplit);
+-            Controls.Add(contentPanel);
+-            Controls.Add(menu);
+-            menu.BringToFront();
+-
+-            Load += (s, e) =>
+-            {
+-                TryLoadDefaultFile();
+-                ApplySavedSplitters();
++            editorSplit.Panel1.Controls.Add(tabs);
++            editorSplit.Panel2.Controls.Add(results);
++            var inputRow = new Panel { Dock = DockStyle.Bottom, Height = 27 };
++            inputRow.Controls.Add(input); inputRow.Controls.Add(send);
++            outputPage.Controls.Add(outputBox); outputPage.Controls.Add(inputRow);
++            inputRow.BringToFront();
++            errorsPage.Controls.Add(errors);
++            results.TabPages.AddRange(new[] { outputPage, errorsPage });
++            tabs.ShowToolTips = true;
++            tabs.Padding = new Point(18, 4);
++            tabs.DrawMode = results.DrawMode = TabDrawMode.OwnerDrawFixed;
++            tabs.DrawItem += DrawTab; results.DrawItem += DrawTab;
++            tabs.SelectedIndexChanged += (s, e) => UpdateTitle();
++            tabs.MouseUp += (s, e) =>
++            {
++                for (int i = 0; i < tabs.TabCount; i++)
++                {
++                    Rectangle bounds = tabs.GetTabRect(i);
++                    if (!bounds.Contains(e.Location)) continue;
++                    if (e.Button == MouseButtons.Middle || (e.Button == MouseButtons.Left && e.X >= bounds.Right - 20))
++                    {
++                        Document d = (Document)tabs.TabPages[i].Tag;
++                        Guard(() => CloseDocument(d));
++                    }
++                    break;
++                }
+             };
+-            FormClosing += (s, e) => SaveSettings();
+-            SetTheme(settings.DarkTheme);
++            projectTree.NodeMouseDoubleClick += (s, e) => { string p = e.Node.Tag as string; if (IsTextFile(p)) Guard(() => OpenDocument(p)); };
++            projectTree.MouseUp += ProjectTreeMenu;
++            errors.DoubleClick += (s, e) => NavigateDiagnostic();
++            send.Click += async (s, e) => await SendInput();
++            input.KeyDown += async (s, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; await SendInput(); } };
++            Load += (s, e) => { RestoreSplitters(); LoadDefault(); };
++            FormClosing += ClosingEditor;
+             ApplyLanguage();
++            SetTheme(darkTheme);
++            SetBusy(false);
++        }
++
++        // All menu/toolbar labels are keyed by action, not menu position.
++        // For non-Ukrainian/Russian languages technical dialogs use English.
++        private string L(string variants)
++        {
++            string[] parts = variants.Split('|');
++            int index = Array.IndexOf(Languages, language);
++            return parts.Length > index && index >= 0 ? parts[index] : parts.Length > 1 ? parts[1] : parts[0];
++        }
++        private string T(string uk, string en, string ru = null)
++        { return language == "uk" ? uk : language == "ru" && ru != null ? ru : en; }
++        private ToolStripMenuItem AddMenu(string names, ToolStripItemCollection parent)
++        {
++            var item = new ToolStripMenuItem();
++            labels[item] = names; parent.Add(item); return item;
++        }
++        private void Command(ToolStripItemCollection parent, string names, Action action, Keys shortcut = Keys.None, bool idle = false, bool stop = false)
++        {
++            var item = AddMenu(names, parent);
++            item.ShortcutKeys = shortcut;
++            item.Click += (s, e) => Guard(action);
++            if (idle) idleCommands.Add(item);
++            if (stop) stopCommands.Add(item);
++        }
++        private void Tool(string names, Action action, bool idle = false, bool stop = false)
++        {
++            var button = new ToolStripButton { DisplayStyle = ToolStripItemDisplayStyle.Text };
++            labels[button] = names;
++            button.Click += (s, e) => Guard(action);
++            toolbar.Items.Add(button);
++            if (idle) idleCommands.Add(button);
++            if (stop) stopCommands.Add(button);
++        }
++        private static void Sep(ToolStripItemCollection items) { items.Add(new ToolStripSeparator()); }
++        private void BuildMenus()
++        {
++            var f = AddMenu("Файл|File|Файл|Datei|Archivo|Fichier", menu.Items).DropDownItems;
++            Command(f, "Новий файл|New file|Новый файл|Neue Datei|Nuevo archivo|Nouveau fichier", () => NewDocument(), Keys.Control | Keys.N);
++            Command(f, "Відкрити…|Open…|Открыть…|Öffnen…|Abrir…|Ouvrir…", OpenFile, Keys.Control | Keys.O);
++            Command(f, "Зберегти|Save|Сохранить|Speichern|Guardar|Enregistrer", () => SaveDocument(Active), Keys.Control | Keys.S);
++            Command(f, "Зберегти як…|Save as…|Сохранить как…|Speichern unter…|Guardar como…|Enregistrer sous…", () => SaveDocument(Active, true), Keys.Control | Keys.Shift | Keys.S);
++            Command(f, "Зберегти все|Save all|Сохранить всё|Alles speichern|Guardar todo|Tout enregistrer", () => SaveAll(), Keys.Control | Keys.Alt | Keys.S);
++            Command(f, "Закрити вкладку|Close tab|Закрыть вкладку|Tab schließen|Cerrar pestaña|Fermer l’onglet", () => CloseDocument(Active), Keys.Control | Keys.W);
++            Sep(f); Command(f, "Вихід|Exit|Выход|Beenden|Salir|Quitter", Close);
++            var e = AddMenu("Редагування|Edit|Редактирование|Bearbeiten|Editar|Édition", menu.Items).DropDownItems;
++            Command(e, "Скасувати|Undo|Отменить|Rückgängig|Deshacer|Annuler", () => { if (codeBox != null && codeBox.ContainsFocus) codeBox.Undo(); else if (input.Focused) input.Undo(); }, Keys.Control | Keys.Z);
++            Command(e, "Повторити|Redo|Повторить|Wiederholen|Rehacer|Rétablir", () => { if (codeBox != null && codeBox.ContainsFocus) codeBox.Redo(); }, Keys.Control | Keys.Y);
++            Sep(e);
++            Command(e, "Вирізати|Cut|Вырезать|Ausschneiden|Cortar|Couper", () => { if (input.Focused) input.Cut(); else if (codeBox != null) codeBox.Cut(); }, Keys.Control | Keys.X);
++            Command(e, "Копіювати|Copy|Копировать|Kopieren|Copiar|Copier", () => { if (input.Focused) input.Copy(); else if (outputBox.Focused) outputBox.Copy(); else if (codeBox != null) codeBox.Copy(); }, Keys.Control | Keys.C);
++            Command(e, "Вставити|Paste|Вставить|Einfügen|Pegar|Coller", () => { if (input.Focused) input.Paste(); else if (codeBox != null && !outputBox.Focused) codeBox.Paste(); }, Keys.Control | Keys.V);
++            Command(e, "Виділити все|Select all|Выделить всё|Alles auswählen|Seleccionar todo|Tout sélectionner", () => { if (input.Focused) input.SelectAll(); else if (outputBox.Focused) outputBox.SelectAll(); else if (codeBox != null) codeBox.SelectAll(); }, Keys.Control | Keys.A);
++            Sep(e);
++            Command(e, "Пошук…|Find…|Поиск…|Suchen…|Buscar…|Rechercher…", Find, Keys.Control | Keys.F);
++            Command(e, "Замінити…|Replace…|Заменить…|Ersetzen…|Reemplazar…|Remplacer…", Replace, Keys.Control | Keys.H);
++            Command(e, "Прибрати кінцеві пробіли|Trim trailing spaces|Удалить конечные пробелы|Zeilenenden bereinigen|Quitar espacios finales|Nettoyer les fins de ligne", FormatCode, Keys.Control | Keys.K);
++            var p = AddMenu("Проєкт|Project|Проект|Projekt|Proyecto|Projet", menu.Items).DropDownItems;
++            Command(p, "Створити…|Create…|Создать…|Erstellen…|Crear…|Créer…", CreateProject, idle: true);
++            Command(p, "Відкрити…|Open…|Открыть…|Öffnen…|Abrir…|Ouvrir…", OpenProject, idle: true);
++            Command(p, "Закрити|Close|Закрыть|Schließen|Cerrar|Fermer", CloseProject, idle: true);
++            Command(p, "Зберегти проєкт|Save project|Сохранить проект|Projekt speichern|Guardar proyecto|Enregistrer le projet", SaveProject);
++            Command(p, "Новий файл…|New file…|Новый файл…|Neue Datei…|Nuevo archivo…|Nouveau fichier…", () => WithNode(CreateProjectFile), idle: true);
++            Command(p, "Нова папка…|New folder…|Новая папка…|Neuer Ordner…|Nueva carpeta…|Nouveau dossier…", () => WithNode(CreateFolder), idle: true);
++            Command(p, "Зробити точкою входу|Set entry file|Назначить входной файл|Startdatei setzen|Definir entrada|Définir l’entrée", () => WithNode(SetEntry), idle: true);
++            Command(p, "Оновити дерево|Refresh tree|Обновить дерево|Baum aktualisieren|Actualizar árbol|Actualiser l’arbre", RefreshTree, idle: true);
++            Sep(p);
++            Command(p, "Імпорт…|Import…|Импорт…|Importieren…|Importar…|Importer…", () => TransferProject(true), idle: true);
++            Command(p, "Експорт…|Export…|Экспорт…|Exportieren…|Exportar…|Exporter…", () => TransferProject(false), idle: true);
++            var b = AddMenu("Збірка|Build|Сборка|Erstellen|Compilar|Compiler", menu.Items).DropDownItems;
++            Command(b, "Зібрати проєкт / файл…|Build project / file…|Собрать проект / файл…|Projekt / Datei erstellen…|Compilar proyecto / archivo…|Compiler projet / fichier…", () => Build(true, false), Keys.F6, true);
++            Command(b, "Зібрати поточний файл…|Build current file…|Собрать текущий файл…|Aktuelle Datei erstellen…|Compilar archivo actual…|Compiler le fichier actif…", () => Build(false, false), idle: true);
++            Command(b, "Перевірити синтаксис|Check syntax|Проверить синтаксис|Syntax prüfen|Comprobar sintaxis|Vérifier la syntaxe", CheckSyntax, Keys.F7, true);
++            var r = AddMenu("Запуск|Run|Запуск|Start|Ejecutar|Exécuter", menu.Items).DropDownItems;
++            Command(r, "Запустити проєкт / файл|Run project / file|Запустить проект / файл|Projekt / Datei starten|Ejecutar proyecto / archivo|Exécuter projet / fichier", () => RunInterpreter(true), Keys.F5, true);
++            Command(r, "Запустити поточний файл|Run current file|Запустить текущий файл|Aktuelle Datei starten|Ejecutar archivo actual|Exécuter le fichier actif", () => RunInterpreter(false), Keys.Control | Keys.F5, true);
++            Command(r, "Зібрати й запустити EXE…|Build and run EXE…|Собрать и запустить EXE…|EXE erstellen und starten…|Compilar y ejecutar EXE…|Compiler et lancer EXE…", () => Build(true, true), Keys.Shift | Keys.F5, true);
++            Command(r, "Зупинити|Stop|Остановить|Stopp|Detener|Arrêter", StopExecution, Keys.Control | Keys.Shift | Keys.F5, stop: true);
++            var v = AddMenu("Вигляд|View|Вид|Ansicht|Vista|Affichage", menu.Items).DropDownItems;
++            Command(v, "Світла тема|Light theme|Светлая тема|Helles Design|Tema claro|Thème clair", () => SetTheme(false));
++            Command(v, "Темна тема|Dark theme|Тёмная тема|Dunkles Design|Tema oscuro|Thème sombre", () => SetTheme(true));
++            Command(v, "Дерево проєкту|Project tree|Дерево проекта|Projektbaum|Árbol del proyecto|Arbre du projet", () => mainSplit.Panel1Collapsed = !mainSplit.Panel1Collapsed);
++            Command(v, "Панель результатів|Results panel|Панель результатов|Ergebnisfenster|Panel de resultados|Panneau des résultats", () => editorSplit.Panel2Collapsed = !editorSplit.Panel2Collapsed);
++            var lang = AddMenu("Мова|Language|Язык|Sprache|Idioma|Langue", v).DropDownItems;
++            string[] names = { "Українська", "English", "Русский", "Deutsch", "Español", "Français" };
++            for (int i = 0; i < Languages.Length; i++) { string choice = Languages[i]; Command(lang, names[i], () => { language = choice; ApplyLanguage(); }); }
++            var h = AddMenu("Довідка|Help|Справка|Hilfe|Ayuda|Aide", menu.Items).DropDownItems;
++            Command(h, "Про STL|About STL|О STL|Über STL|Acerca de STL|À propos de STL", () => { using (var about = new AboutBox()) about.ShowDialog(this); });
++            toolbar.GripStyle = ToolStripGripStyle.Hidden;
++            Tool("Новий|New|Новый|Neu|Nuevo|Nouveau", () => NewDocument());
++            Tool("Зберегти|Save|Сохранить|Speichern|Guardar|Enregistrer", () => SaveDocument(Active));
++            Sep(toolbar.Items);
++            Tool("▶ Запуск|▶ Run|▶ Запуск|▶ Start|▶ Ejecutar|▶ Exécuter", () => RunInterpreter(true), true);
++            Tool("■ Стоп|■ Stop|■ Стоп|■ Stopp|■ Detener|■ Arrêter", StopExecution, stop: true);
++            Tool("Збірка|Build|Сборка|Erstellen|Compilar|Compiler", () => Build(true, false), true);
++            compiler.Items.AddRange(new object[] { "STL Native x64", "LLVM IR", "Clang EXE" });
++            compiler.SelectedIndex = Math.Max(0, Math.Min(2, settings.CompilerIndex));
++            toolbar.Items.Add(compiler);
+         }
+ 
+-        private void ApplySavedSplitters()
++        private void ApplyLanguage()
+         {
+-            try
+-            {
+-                if (mainSplit.Width > mainSplit.Panel1MinSize + mainSplit.Panel2MinSize)
+-                    mainSplit.SplitterDistance = Math.Max(mainSplit.Panel1MinSize,
+-                        Math.Min(settings.ProjectWidth, mainSplit.Width - mainSplit.Panel2MinSize));
+-
+-                if (editorSplit.Height > editorSplit.Panel1MinSize + editorSplit.Panel2MinSize)
+-                    editorSplit.SplitterDistance = Math.Max(editorSplit.Panel1MinSize,
+-                        Math.Min(settings.EditorHeight, editorSplit.Height - editorSplit.Panel2MinSize));
+-            }
+-            catch (ArgumentException)
+-            {
+-                // Розмір буде збережено знову після ручного переміщення роздільника.
+-            }
++            foreach (var pair in labels) pair.Key.Text = L(pair.Value);
++            projectHeader.Text = L("ПРОЄКТ|PROJECT|ПРОЕКТ|PROJEKT|PROYECTO|PROJET");
++            outputPage.Text = L("Вивід / введення|Output / input|Вывод / ввод|Ausgabe / Eingabe|Salida / entrada|Sortie / entrée");
++            errorsPage.Text = L("Помилки|Errors|Ошибки|Fehler|Errores|Erreurs");
++            send.Text = L("Надіслати|Send|Отправить|Senden|Enviar|Envoyer");
++            foreach (Document d in documents) UpdateDocument(d);
++            UpdateTitle();
++            if (!busy) state.Text = T("Готово", "Ready", "Готово");
+         }
+ 
+-        private void CompileToNative(object sender, EventArgs e)
++        private void Guard(Action action)
+         {
+-            using (var dialog = new SaveFileDialog())
+-            {
+-                dialog.Filter = "Executable files (*.exe)|*.exe|All files (*.*)|*.*";
+-                dialog.DefaultExt = "exe";
+-                dialog.FileName = string.IsNullOrEmpty(currentFile)
+-                    ? "program.exe"
+-                    : Path.GetFileNameWithoutExtension(currentFile) + ".exe";
+-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+-
+-                LlvmCompilationResult result = llvmCompilationService.CompileToNative(codeBox.Text, dialog.FileName);
+-                outputBox.Text = result.IsSuccess
+-                    ? "Native EXE сохранён: " + result.OutputPath
+-                    : "Native compilation error" + Environment.NewLine + FormatCompilerError(result.Error);
+-            }
++            try { action(); }
++            catch (Exception ex) { MessageBox.Show(this, ex.Message, T("Помилка", "Error", "Ошибка"), MessageBoxButtons.OK, MessageBoxIcon.Error); }
+         }
+ 
+-        private void CompileToOwnNative(object sender, EventArgs e)
++        private void RestoreSplitters()
+         {
+-            using (var dialog = new SaveFileDialog())
+-            {
+-                dialog.Filter = "Executable files (*.exe)|*.exe";
+-                dialog.DefaultExt = "exe";
+-                dialog.FileName = string.IsNullOrEmpty(currentFile)
+-                    ? "program.exe"
+-                    : Path.GetFileNameWithoutExtension(currentFile) + ".exe";
+-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+-                try
+-                {
+-                    string baseDirectory = !string.IsNullOrEmpty(projectDirectory)
+-                        ? projectDirectory
+-                        : (!string.IsNullOrEmpty(currentFile)
+-                            ? Path.GetDirectoryName(currentFile)
+-                            : AppDomain.CurrentDomain.BaseDirectory);
+-                    STL.Compiler.Native.NativeCompiler.CompileToFileInProject(
+-                        codeBox.Text, dialog.FileName, baseDirectory, currentFile);
+-                    outputBox.Text = "STL native EXE: " + dialog.FileName;
+-                }
+-                catch (Exception exception)
+-                {
+-                    outputBox.Text = "STL native compilation error" + Environment.NewLine + exception.Message;
+-                }
+-            }
++            if (mainSplit.Width > 360) { mainSplit.Panel1MinSize = 120; mainSplit.Panel2MinSize = 220; mainSplit.SplitterDistance = Math.Max(120, Math.Min(settings.ProjectWidth, mainSplit.Width - 224)); }
++            if (editorSplit.Height > 260) { editorSplit.Panel1MinSize = 100; editorSplit.Panel2MinSize = 100; editorSplit.SplitterDistance = Math.Max(100, Math.Min(settings.EditorHeight, editorSplit.Height - 104)); }
+         }
+-
+-        private void TryLoadDefaultFile()
++        private void LoadDefault()
+         {
+-            string directory = AppDomain.CurrentDomain.BaseDirectory;
+-            if (File.Exists(Path.Combine(directory, ProjectFileName)))
+-            {
+-                LoadProject(directory);
+-                return;
+-            }
+-
+-            string path = Path.Combine(directory, "test.stl");
+-            if (!File.Exists(path))
+-                path = Path.Combine(directory, "test.txt");
+-
+-            if (File.Exists(path))
++            string root = AppDomain.CurrentDomain.BaseDirectory;
++            if (projectService.IsProject(root)) Guard(() => LoadProject(root));
++            if (documents.Count == 0)
+             {
+-                currentFile = path;
+-                codeBox.Text = sourceFileService.Read(path);
+-                UpdateTitle();
++                string path = Path.Combine(root, "test.stl");
++                if (File.Exists(path)) OpenDocument(path); else NewDocument();
+             }
+         }
+-
+-        private void CreateProject(object sender, EventArgs e)
++        private void ClosingEditor(object sender, FormClosingEventArgs e)
+         {
+-            using (var dialog = new FolderBrowserDialog())
+-            {
+-                dialog.Description = "Выберите папку для нового STL-проекта";
+-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
++            if (busy) { e.Cancel = true; MessageBox.Show(this, T("Спочатку зупини виконання або дочекайся завершення збірки.", "Stop execution or wait for the build to finish.")); return; }
++            try { if (!ConfirmDocuments(documents.ToArray())) { e.Cancel = true; return; } }
++            catch (Exception ex) { e.Cancel = true; MessageBox.Show(this, ex.Message); return; }
++            Rectangle bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
++            settings.WindowWidth = bounds.Width; settings.WindowHeight = bounds.Height;
++            if (!mainSplit.Panel1Collapsed) settings.ProjectWidth = mainSplit.SplitterDistance;
++            if (!editorSplit.Panel2Collapsed) settings.EditorHeight = editorSplit.SplitterDistance;
++            settings.DarkTheme = darkTheme; settings.Language = language; settings.CompilerIndex = compiler.SelectedIndex;
++            settings.Save();
++        }
+ 
+-                string directory = dialog.SelectedPath;
+-                if (projectService.IsProject(directory))
++        private void NewDocument() { AddDocument(null, ""); }
++        private Document AddDocument(string path, string text)
++        {
++            var d = new Document { Path = path, SavedText = text, Page = new TabPage() };
++            d.Code = new Scintilla { Dock = DockStyle.Fill, TabWidth = 4, UseTabs = true, WrapMode = WrapMode.None, Lexer = ScintillaNET.Lexer.Null, Text = text };
++            d.Code.Margins[0].Type = MarginType.Number;
++            d.Code.Margins[0].Width = 48;
++            d.Code.AutoCIgnoreCase = false; d.Code.AutoCMaxHeight = 12;
++            d.Page.Tag = d; d.Page.Controls.Add(d.Code);
++            documents.Add(d); tabs.TabPages.Add(d.Page);
++            ConfigureStyles(d.Code); Highlight(d.Code);
++            d.HighlightTimer = new Timer { Interval = 120 };
++            d.HighlightTimer.Tick += (s, e) => { d.HighlightTimer.Stop(); if (!d.Code.IsDisposed) Highlight(d.Code); };
++            d.Code.TextChanged += (s, e) => { d.HighlightTimer.Stop(); d.HighlightTimer.Start(); UpdateDocument(d); };
++            d.Page.Disposed += (s, e) => { d.HighlightTimer.Stop(); d.HighlightTimer.Dispose(); };
++            d.Code.UpdateUI += (s, e) => { if (Active == d) UpdateCaret(); };
++            d.Code.CharAdded += (s, e) => { if (char.IsLetterOrDigit((char)e.Char) || e.Char == '_') Complete(d.Code, false); };
++            d.Code.KeyDown += (s, e) => { if (e.Control && e.KeyCode == Keys.Space) { Complete(d.Code, true); e.SuppressKeyPress = true; } };
++            tabs.SelectedTab = d.Page; UpdateDocument(d); d.Code.Focus(); return d;
++        }
++        private Document OpenDocument(string path)
++        {
++            path = Path.GetFullPath(path);
++            Document d = documents.FirstOrDefault(x => SamePath(x.Path, path));
++            if (d != null) { tabs.SelectedTab = d.Page; return d; }
++            return AddDocument(path, sourceFileService.Read(path));
++        }
++        private void OpenFile()
++        {
++            using (var dialog = new OpenFileDialog { Filter = "STL / text (*.stl;*.txt)|*.stl;*.txt|All files (*.*)|*.*" })
++                if (dialog.ShowDialog(this) == DialogResult.OK) OpenDocument(dialog.FileName);
++        }
++        private static bool SamePath(string a, string b) { return a != null && b != null && string.Equals(a, b, StringComparison.OrdinalIgnoreCase); }
++        private static bool Within(string path, string root)
++        { return path != null && root != null && (SamePath(path, root) || path.StartsWith(root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)); }
++        private bool SaveDocument(Document d, bool saveAs = false)
++        {
++            if (d == null) return true;
++            string path = d.Path;
++            if (path == null || saveAs)
++            {
++                using (var dialog = new SaveFileDialog { Filter = "STL (*.stl)|*.stl|Text (*.txt)|*.txt|All files (*.*)|*.*", DefaultExt = "stl", FileName = path == null ? "main.stl" : Path.GetFileName(path) })
+                 {
+-                    MessageBox.Show(this, "В выбранной папке уже есть файл .stlproj.", "Проект", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+-                    LoadProject(directory);
+-                    return;
++                    if (projectDirectory != null) dialog.InitialDirectory = projectDirectory;
++                    if (dialog.ShowDialog(this) != DialogResult.OK) return false;
++                    path = Path.GetFullPath(dialog.FileName);
+                 }
+-
+-                projectService.Create(directory, Path.GetFileName(directory.TrimEnd(Path.DirectorySeparatorChar)));
+-                LoadProject(directory);
+             }
++            if (documents.Any(x => x != d && SamePath(x.Path, path))) { MessageBox.Show(this, T("Цей файл вже відкрито.", "This file is already open.")); return false; }
++            sourceFileService.Write(path, d.Code.Text); d.Path = path; d.SavedText = d.Code.Text;
++            UpdateDocument(d);
++            if (Within(path, projectDirectory)) RefreshTree();
++            return true;
+         }
+-
+-        private void OpenProject(object sender, EventArgs e)
++        private bool SaveAll() { foreach (Document d in documents.ToArray()) if (d.Dirty && !SaveDocument(d)) return false; return true; }
++        private bool ConfirmDocuments(IEnumerable<Document> list)
+         {
+-            using (var dialog = new FolderBrowserDialog())
++            foreach (Document d in list)
+             {
+-                dialog.Description = "Выберите папку STL-проекта с файлом .stlproj";
+-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+-                LoadProject(dialog.SelectedPath);
++                if (!d.Dirty) continue;
++                tabs.SelectedTab = d.Page;
++                DialogResult answer = MessageBox.Show(this, T("Зберегти зміни?", "Save changes?", "Сохранить изменения?") + "\n" + d.Page.Text, "STL", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
++                if (answer == DialogResult.Cancel || (answer == DialogResult.Yes && !SaveDocument(d))) return false;
+             }
++            return true;
+         }
+-
+-        private void LoadProject(string directory)
++        private void RemoveDocument(Document d) { documents.Remove(d); tabs.TabPages.Remove(d.Page); d.Page.Dispose(); UpdateTitle(); }
++        private void CloseDocument(Document d) { if (d != null && ConfirmDocuments(new[] { d })) RemoveDocument(d); }
++        private void UpdateDocument(Document d)
+         {
+-            if (!projectService.IsProject(directory))
+-            {
+-                MessageBox.Show(this, "В корне выбранной папки отсутствует обязательный файл .stlproj.", "Проект не найден", MessageBoxButtons.OK, MessageBoxIcon.Error);
+-                return;
+-            }
+-
+-            try
+-            {
+-                ProjectInfo project = projectService.Open(directory);
+-
+-                projectDirectory = project.Directory;
+-                RefreshProjectTree();
+-
+-                string entryPath = projectService.GetEntryPath(project);
+-                if (!string.IsNullOrEmpty(entryPath))
+-                {
+-                    if (File.Exists(entryPath)) OpenSourceFile(entryPath);
+-                }
+-                else
+-                {
+-                    UpdateTitle();
+-                }
+-            }
+-            catch (Exception exception)
+-            {
+-                MessageBox.Show(this, exception.Message, "Ошибка проекта", MessageBoxButtons.OK, MessageBoxIcon.Error);
+-            }
++            d.Page.Text = (d.Path == null ? T("Без назви", "Untitled", "Без имени") : Path.GetFileName(d.Path)) + (d.Dirty ? " *" : "");
++            d.Page.ToolTipText = d.Path ?? "";
++            UpdateTitle();
+         }
+-
+-        private void RefreshProjectTree()
++        private void UpdateTitle()
+         {
+-            projectTree.Nodes.Clear();
+-            if (string.IsNullOrEmpty(projectDirectory) || !Directory.Exists(projectDirectory)) return;
++            Text = "STL Editor" + (projectDirectory == null ? "" : " — " + Path.GetFileName(projectDirectory)) + (Active == null ? "" : " — " + Active.Page.Text);
++            UpdateCaret();
++        }
++        private void UpdateCaret()
++        {
++            Scintilla c = codeBox;
++            caret.Text = c == null ? "" : L("Рядок|Line|Строка|Zeile|Línea|Ligne") + " " + (c.LineFromPosition(c.CurrentPosition) + 1) + ", " + L("стовпець|column|столбец|Spalte|columna|colonne") + " " + (c.CurrentPosition - c.Lines[c.LineFromPosition(c.CurrentPosition)].Position + 1) + "   UTF-8";
++        }
+ 
+-            TreeNode root = new TreeNode(Path.GetFileName(projectDirectory)) { Tag = projectDirectory };
+-            projectTree.Nodes.Add(root);
+-            AddDirectoryNodes(root, projectDirectory);
+-            root.Expand();
++        private string PickFolder(string title)
++        {
++            using (var d = new FolderBrowserDialog { Description = title })
++                return d.ShowDialog(this) == DialogResult.OK ? Path.GetFullPath(d.SelectedPath) : null;
++        }
++        private void CreateProject()
++        {
++            string root = PickFolder(T("Папка нового проєкту", "New project folder"));
++            if (root == null) return;
++            if (!projectService.IsProject(root)) projectService.Create(root, Path.GetFileName(root));
++            LoadProject(root);
++        }
++        private void OpenProject()
++        {
++            string root = PickFolder(T("Папка з .stlproj", "Folder containing .stlproj"));
++            if (root != null) LoadProject(root);
++        }
++        private void LoadProject(string root)
++        {
++            ProjectInfo info = projectService.Open(root);
++            string entry = projectService.GetEntryPath(info);
++            if (entry != null && !Within(entry, info.Directory)) throw new InvalidDataException("Entry file is outside the project.");
++            if (projectDirectory != null && !SamePath(projectDirectory, info.Directory) && !TryCloseProject()) return;
++            projectDirectory = info.Directory;
++            RefreshTree();
++            if (entry != null && File.Exists(entry)) OpenDocument(entry);
+             UpdateTitle();
+         }
+-
+-        private void AddDirectoryNodes(TreeNode parent, string directory)
++        private bool TryCloseProject()
+         {
+-            foreach (string subdirectory in Directory.GetDirectories(directory))
+-            {
+-                TreeNode node = new TreeNode(Path.GetFileName(subdirectory)) { Tag = subdirectory };
+-                parent.Nodes.Add(node);
+-                AddDirectoryNodes(node, subdirectory);
+-            }
+-
+-            foreach (string file in Directory.GetFiles(directory))
+-            {
+-                parent.Nodes.Add(new TreeNode(Path.GetFileName(file)) { Tag = file });
+-            }
++            var closing = documents.Where(d => Within(d.Path, projectDirectory)).ToArray();
++            if (!ConfirmDocuments(closing)) return false;
++            foreach (var d in closing) RemoveDocument(d);
++            projectDirectory = null; RefreshTree(); UpdateTitle(); return true;
+         }
+-
+-        private void ProjectTreeNodeDoubleClick(object sender, TreeNodeMouseClickEventArgs e)
++        private void CloseProject() { TryCloseProject(); }
++        private void SaveProject()
+         {
+-            string path = e.Node.Tag as string;
+-            if (File.Exists(path)) OpenSourceFile(path);
++            if (projectDirectory == null) return;
++            foreach (Document d in documents.ToArray())
++                if (Within(d.Path, projectDirectory) && d.Dirty && !SaveDocument(d)) return;
++            state.Text = T("Проєкт збережено", "Project saved", "Проект сохранён");
+         }
+-
+-        private void OpenSourceFile(string path)
++        private void RefreshTree()
+         {
++            var expanded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
++            string selected = projectTree.SelectedNode == null ? null : projectTree.SelectedNode.Tag as string;
++            foreach (TreeNode existing in projectTree.Nodes) RememberExpanded(existing, expanded);
++            projectTree.BeginUpdate();
+             try
+             {
+-                currentFile = path;
+-                codeBox.Text = sourceFileService.Read(path);
+-                UpdateTitle();
+-            }
+-            catch (Exception exception)
+-            {
+-                MessageBox.Show(this, exception.Message, "File error", MessageBoxButtons.OK, MessageBoxIcon.Error);
++                projectTree.Nodes.Clear();
++                if (projectDirectory == null) return;
++                var root = new TreeNode(Path.GetFileName(projectDirectory)) { Tag = projectDirectory };
++                projectTree.Nodes.Add(root); AddNodes(root, projectDirectory); root.Expand(); RestoreNodes(root, expanded, selected);
+             }
++            finally { projectTree.EndUpdate(); }
+         }
+-
+-        private void ProjectTreeMouseUp(object sender, MouseEventArgs e)
++        private static void RememberExpanded(TreeNode node, HashSet<string> expanded)
+         {
+-            if (e.Button != MouseButtons.Right) return;
+-            TreeNode node = projectTree.GetNodeAt(e.Location);
+-            if (node == null) return;
+-            projectTree.SelectedNode = node;
+-
+-            var menu = new ContextMenuStrip();
+-            menu.Items.Add("Новый файл", null, (s, a) => CreateProjectFile(node));
+-            menu.Items.Add("Новая папка", null, (s, a) => CreateProjectDirectory(node));
+-            menu.Items.Add(new ToolStripSeparator());
+-            menu.Items.Add("Переименовать", null, (s, a) => RenameProjectItem(node));
+-            menu.Items.Add("Удалить", null, (s, a) => DeleteProjectItem(node));
+-            menu.Show(projectTree, e.Location);
++            if (node.IsExpanded) expanded.Add((string)node.Tag);
++            foreach (TreeNode child in node.Nodes) RememberExpanded(child, expanded);
+         }
+-
+-        private string GetDirectoryForNode(TreeNode node)
++        private void RestoreNodes(TreeNode node, HashSet<string> expanded, string selected)
+         {
+             string path = node.Tag as string;
+-            return Directory.Exists(path) ? path : Path.GetDirectoryName(path);
++            if (expanded.Contains(path)) node.Expand();
++            if (SamePath(path, selected)) projectTree.SelectedNode = node;
++            foreach (TreeNode child in node.Nodes) RestoreNodes(child, expanded, selected);
+         }
+-
+-        private void CreateProjectFile(TreeNode node)
++        private void AddNodes(TreeNode root, string directory)
+         {
+-            using (var dialog = new SaveFileDialog())
++            foreach (string sub in Directory.GetDirectories(directory).OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+             {
+-                dialog.InitialDirectory = GetDirectoryForNode(node);
+-                dialog.Filter = "STL files (*.stl)|*.stl|All files (*.*)|*.*";
+-                dialog.DefaultExt = "stl";
+-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+-                if (!File.Exists(dialog.FileName)) File.WriteAllText(dialog.FileName, "", Encoding.UTF8);
+-                RefreshProjectTree();
+-                OpenSourceFile(dialog.FileName);
++                // Avoid cycles and accidental traversal outside the project.
++                if ((File.GetAttributes(sub) & FileAttributes.ReparsePoint) != 0) continue;
++                if (new[] { ".git", ".vs", "bin", "obj" }.Contains(Path.GetFileName(sub))) continue;
++                var node = new TreeNode(Path.GetFileName(sub)) { Tag = sub };
++                root.Nodes.Add(node); AddNodes(node, sub);
+             }
++            foreach (string file in Directory.GetFiles(directory).OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
++                root.Nodes.Add(new TreeNode(Path.GetFileName(file)) { Tag = file });
+         }
+-
+-        private void CreateProjectDirectory(TreeNode node)
+-        {
+-            string name = PromptForName("Имя новой папки:", "Новая папка");
+-            if (string.IsNullOrWhiteSpace(name)) return;
+-            Directory.CreateDirectory(Path.Combine(GetDirectoryForNode(node), name));
+-            RefreshProjectTree();
+-        }
+-
+-        private void RenameProjectItem(TreeNode node)
+-        {
+-            if (node.Parent == null) return;
+-            string oldPath = node.Tag as string;
+-            string name = PromptForName("Новое имя:", Path.GetFileName(oldPath));
+-            if (string.IsNullOrWhiteSpace(name)) return;
+-            string newPath = Path.Combine(Path.GetDirectoryName(oldPath), name);
+-            if (Directory.Exists(oldPath)) Directory.Move(oldPath, newPath);
+-            else File.Move(oldPath, newPath);
+-            if (string.Equals(currentFile, oldPath, StringComparison.OrdinalIgnoreCase)) currentFile = newPath;
+-            RefreshProjectTree();
+-        }
+-
+-        private void DeleteProjectItem(TreeNode node)
++        private static bool IsTextFile(string p)
+         {
+-            if (node.Parent == null) return;
+-            string path = node.Tag as string;
+-            if (MessageBox.Show(this, "Удалить выбранный элемент?", "Подтверждение", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+-            if (Directory.Exists(path)) Directory.Delete(path, true);
+-            else File.Delete(path);
+-            RefreshProjectTree();
++            return p != null && File.Exists(p) && (new[] { ".stl", ".txt", ".md", ".json", ".xml", ".ll", ".stlproj" }.Contains(Path.GetExtension(p).ToLowerInvariant())
++                || Path.GetFileName(p) == ".stlproj");
+         }
+-
+-        private TreeNode GetSelectedProjectNode()
++        private void WithNode(Action<string> action)
+         {
+-            if (projectTree.SelectedNode != null)
+-                return projectTree.SelectedNode;
+-            return projectTree.Nodes.Count > 0 ? projectTree.Nodes[0] : null;
++            if (projectDirectory == null) { MessageBox.Show(this, T("Відкрий проєкт.", "Open a project first.")); return; }
++            action((projectTree.SelectedNode == null ? null : projectTree.SelectedNode.Tag as string) ?? projectDirectory);
+         }
+-
+-        private bool EnsureProjectOpened()
++        private void ProjectTreeMenu(object sender, MouseEventArgs e)
+         {
+-            if (!string.IsNullOrEmpty(projectDirectory) && Directory.Exists(projectDirectory))
+-                return true;
+-
+-            MessageBox.Show(this, "Сначала откройте или создайте проект.", "Проект", MessageBoxButtons.OK, MessageBoxIcon.Information);
+-            return false;
++            if (e.Button != MouseButtons.Right || busy) return;
++            TreeNode node = projectTree.GetNodeAt(e.Location);
++            if (node == null) return;
++            projectTree.SelectedNode = node; string path = node.Tag as string;
++            var popup = new ContextMenuStrip();
++            popup.Items.Add(L("Новий файл…|New file…|Новый файл…|Neue Datei…|Nuevo archivo…|Nouveau fichier…"), null, (s, a) => Guard(() => CreateProjectFile(path)));
++            popup.Items.Add(L("Нова папка…|New folder…|Новая папка…|Neuer Ordner…|Nueva carpeta…|Nouveau dossier…"), null, (s, a) => Guard(() => CreateFolder(path)));
++            popup.Items.Add(L("Зробити точкою входу|Set entry file|Назначить входной файл|Startdatei setzen|Definir entrada|Définir l’entrée"), null, (s, a) => Guard(() => SetEntry(path))).Enabled = sourceFileService.IsStlFile(path);
++            popup.Items.Add(L("Перейменувати…|Rename…|Переименовать…|Umbenennen…|Renombrar…|Renommer…"), null, (s, a) => Guard(() => RenameItem(path))).Enabled = node.Parent != null;
++            popup.Items.Add(L("Видалити|Delete|Удалить|Löschen|Eliminar|Supprimer"), null, (s, a) => Guard(() => DeleteItem(path))).Enabled = node.Parent != null;
++            PaintStrip(popup);
++            popup.Closed += (s, a) => popup.Dispose();
++            popup.Show(projectTree, e.Location);
+         }
+-
+-        private void CreateProjectFileFromMenu(object sender, EventArgs e)
++        private static string ParentFolder(string p) { return Directory.Exists(p) ? p : Path.GetDirectoryName(p); }
++        private static string SafeName(string name)
+         {
+-            if (!EnsureProjectOpened()) return;
+-            TreeNode node = GetSelectedProjectNode();
+-            if (node != null) CreateProjectFile(node);
++            if (string.IsNullOrWhiteSpace(name) || name == "." || name == ".." || name.EndsWith(".") || name.EndsWith(" ") || name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
++                throw new ArgumentException("Invalid file or folder name.");
++            return name;
+         }
+-
+-        private void CreateProjectDirectoryFromMenu(object sender, EventArgs e)
++        private void CreateProjectFile(string path)
+         {
+-            if (!EnsureProjectOpened()) return;
+-            TreeNode node = GetSelectedProjectNode();
+-            if (node != null) CreateProjectDirectory(node);
++            string name = Prompt(T("Ім’я нового файлу", "New file name"), "module.stl");
++            if (name == null) return;
++            string file = Path.Combine(ParentFolder(path), SafeName(name));
++            using (new FileStream(file, FileMode.CreateNew, FileAccess.Write)) { }
++            RefreshTree(); OpenDocument(file);
+         }
+-
+-        private void RenameProjectItemFromMenu(object sender, EventArgs e)
++        private void CreateFolder(string path)
+         {
+-            if (!EnsureProjectOpened()) return;
+-            TreeNode node = GetSelectedProjectNode();
+-            if (node != null) RenameProjectItem(node);
++            string name = Prompt(T("Ім’я папки", "Folder name"), "module");
++            if (name != null) { Directory.CreateDirectory(Path.Combine(ParentFolder(path), SafeName(name))); RefreshTree(); }
+         }
+-
+-        private void DeleteProjectItemFromMenu(object sender, EventArgs e)
++        private void SetEntry(string path)
+         {
+-            if (!EnsureProjectOpened()) return;
+-            TreeNode node = GetSelectedProjectNode();
+-            if (node != null) DeleteProjectItem(node);
++            if (!sourceFileService.IsStlFile(path) || !File.Exists(path) || !Within(path, projectDirectory)) return;
++            string manifest = Path.Combine(projectDirectory, ".stlproj");
++            if (documents.Any(d => SamePath(d.Path, manifest))) { MessageBox.Show(this, T("Закрий вкладку .stlproj перед зміною точки входу.", "Close the .stlproj tab before changing the entry file.")); return; }
++            var xml = System.Xml.Linq.XDocument.Load(manifest);
++            xml.Root.SetElementValue("entryFile", path.Substring(projectDirectory.TrimEnd(Path.DirectorySeparatorChar).Length + 1));
++            xml.Save(manifest);
++            state.Text = T("Точка входу: ", "Entry file: ") + Path.GetFileName(path);
+         }
+-
+-        private void SaveProject(object sender, EventArgs e)
++        private bool ProtectedProjectItem(string path)
+         {
+-            if (!EnsureProjectOpened()) return;
+-
+-            SaveFile(sender, e);
+-            if (!projectService.IsProject(projectDirectory))
++            string entry = projectService.GetEntryPath(projectService.Open(projectDirectory));
++            if (Within(entry, path) || Within(Path.Combine(projectDirectory, ".stlproj"), path))
+             {
+-                string entryFile = "main.stl";
+-                if (!string.IsNullOrEmpty(currentFile))
+-                {
+-                    string root = Path.GetFullPath(projectDirectory).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+-                    string fullCurrentPath = Path.GetFullPath(currentFile);
+-                    if (fullCurrentPath.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+-                        entryFile = fullCurrentPath.Substring(root.Length);
+-                }
+-
+-                projectService.Create(projectDirectory, Path.GetFileName(projectDirectory.TrimEnd(Path.DirectorySeparatorChar)), entryFile);
++                MessageBox.Show(this, T("Не можна видалити чи перейменувати точку входу або .stlproj. Спочатку зміни точку входу.", "Cannot delete or rename the entry file or .stlproj. Change the entry file first."));
++                return true;
+             }
+-
+-            RefreshProjectTree();
+-            outputBox.Text = "Проект сохранён.";
++            return false;
+         }
+-
+-        private void BuildProject(object sender, EventArgs e)
++        private void RenameItem(string path)
++        {
++            if (ProtectedProjectItem(path)) return;
++            string name = Prompt(T("Нове ім’я", "New name"), Path.GetFileName(path));
++            if (name == null) return;
++            string next = Path.Combine(Path.GetDirectoryName(path), SafeName(name));
++            if (Directory.Exists(path)) Directory.Move(path, next); else File.Move(path, next);
++            foreach (Document d in documents.Where(d => Within(d.Path, path)).ToArray()) { d.Path = next + d.Path.Substring(path.Length); UpdateDocument(d); }
++            RefreshTree();
++        }
++        private void DeleteItem(string path)
++        {
++            if (ProtectedProjectItem(path)) return;
++            if (MessageBox.Show(this, T("Видалити назавжди?", "Permanently delete?") + "\n" + path, "STL", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
++            var closing = documents.Where(d => Within(d.Path, path)).ToArray();
++            if (!ConfirmDocuments(closing)) return;
++            if (Directory.Exists(path)) Directory.Delete(path, true); else File.Delete(path);
++            foreach (var d in closing) RemoveDocument(d);
++            RefreshTree();
++        }
++        private void TransferProject(bool import)
++        {
++            string source = import ? PickFolder(T("Папка проєкту для імпорту", "Project folder to import")) : projectDirectory;
++            if (source == null) return;
++            projectService.Open(source);
++            if (!import && !SaveAll()) return;
++            string target = PickFolder(T("Папка призначення", "Destination folder"));
++            if (target == null) return;
++            string destination = Path.Combine(target, Path.GetFileName(source));
++            if (Within(destination, source)) throw new IOException("Destination is inside the source project.");
++            string original = destination;
++            for (int i = 1; Directory.Exists(destination) || File.Exists(destination); i++) destination = original + "_" + i;
++            CopyDirectory(source, destination);
++            if (import) LoadProject(destination);
++            state.Text = destination;
++        }
++        private static void CopyDirectory(string source, string target)
++        {
++            Directory.CreateDirectory(target);
++            foreach (string file in Directory.GetFiles(source))
++                if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0) File.Copy(file, Path.Combine(target, Path.GetFileName(file)));
++            foreach (string dir in Directory.GetDirectories(source))
++                if ((File.GetAttributes(dir) & FileAttributes.ReparsePoint) == 0) CopyDirectory(dir, Path.Combine(target, Path.GetFileName(dir)));
++        }
++        private string Prompt(string title, string initial)
++        {
++            using (var form = new Form { Text = title, ClientSize = new Size(370, 90), StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false })
++            {
++                var field = new TextBox { Text = initial, Left = 12, Top = 12, Width = 346 };
++                var ok = new Button { Text = "OK", Left = 193, Top = 47, Width = 80, DialogResult = DialogResult.OK };
++                var cancel = new Button { Text = T("Скасувати", "Cancel", "Отмена"), Left = 279, Top = 47, Width = 80, DialogResult = DialogResult.Cancel };
++                form.Controls.AddRange(new Control[] { field, ok, cancel }); form.AcceptButton = ok; form.CancelButton = cancel;
++                return form.ShowDialog(this) == DialogResult.OK ? field.Text : null;
++            }
++        }
++        private void Find()
++        {
++            if (codeBox == null) return;
++            string query = Prompt(T("Пошук", "Find", "Поиск"), codeBox.SelectedText);
++            if (string.IsNullOrEmpty(query)) return;
++            int index = codeBox.Text.IndexOf(query, codeBox.SelectionEnd, StringComparison.OrdinalIgnoreCase);
++            if (index < 0) index = codeBox.Text.IndexOf(query, StringComparison.OrdinalIgnoreCase);
++            if (index < 0) { state.Text = T("Не знайдено", "Not found"); return; }
++            codeBox.SetSelection(index + query.Length, index); codeBox.ScrollCaret(); codeBox.Focus();
++        }
++        private void Replace()
++        {
++            if (codeBox == null) return;
++            string from = Prompt(T("Знайти", "Find"), codeBox.SelectedText);
++            if (string.IsNullOrEmpty(from)) return;
++            string to = Prompt(T("Замінити на", "Replace with"), "");
++            if (to == null) return;
++            string text = codeBox.Text;
++            int count = Regex.Matches(text, Regex.Escape(from)).Count;
++            if (count == 0) return;
++            if (MessageBox.Show(this, T("Замінити всі входження: ", "Replace all occurrences: ") + count + "?", "STL", MessageBoxButtons.YesNo) != DialogResult.Yes) return;
++            codeBox.BeginUndoAction(); try { codeBox.SelectAll(); codeBox.ReplaceSelection(text.Replace(from, to)); } finally { codeBox.EndUndoAction(); }
++        }
++        private void FormatCode()
++        {
++            if (codeBox == null) return;
++            // Preserve string and block-comment contents, including multiline literals.
++            string text = codeBox.Text;
++            var protectedRanges = Tokens.Matches(text).Cast<Match>().Where(m => m.Groups["str"].Success || m.Groups["comment"].Success && m.Value.StartsWith("/*", StringComparison.Ordinal)).ToArray();
++            string formatted = Regex.Replace(text, @"[ \t]+(?=\r?$)", m => protectedRanges.Any(r => m.Index >= r.Index && m.Index < r.Index + r.Length) ? m.Value : "", RegexOptions.Multiline);
++            if (formatted != text) { codeBox.BeginUndoAction(); try { codeBox.SelectAll(); codeBox.ReplaceSelection(formatted); } finally { codeBox.EndUndoAction(); } }
++        }
++
++        private Document Target(bool project)
++        {
++            if (!project || projectDirectory == null) return Active;
++            string entry = projectService.GetEntryPath(projectService.Open(projectDirectory));
++            if (entry == null || !Within(entry, projectDirectory) || !File.Exists(entry)) throw new IOException("Project entry file is missing or invalid.");
++            return OpenDocument(entry);
++        }
++        private string BaseDirectory(Document d)
++        { return Within(d.Path, projectDirectory) ? projectDirectory : d.Path == null ? AppDomain.CurrentDomain.BaseDirectory : Path.GetDirectoryName(d.Path); }
++        private bool SaveDependencies(Document active)
++        {
++            string root = BaseDirectory(active);
++            foreach (Document d in documents.ToArray())
++                if (d != active && d.Dirty && Within(d.Path, root) && !SaveDocument(d)) return false;
++            return true;
++        }
++        private void ResetResults()
++        { outputBox.Clear(); errors.Items.Clear(); editorSplit.Panel2Collapsed = false; results.SelectedTab = outputPage; }
++        private void Report(Exception ex, Document d)
++        {
++            var problem = new Diagnostic { Message = ex.Message, Path = d == null ? null : d.Path, Document = d };
++            var stl = ex as StlException;
++            if (stl != null) { problem.Path = stl.SourceFile ?? problem.Path; problem.Position = stl.Position; }
++            var compile = ex as CompilerException;
++            if (compile != null) problem.Line = compile.Line;
++            problem.Message = (problem.Path == null ? "" : Path.GetFileName(problem.Path) + ": ") + (problem.Line > 0 ? problem.Line + ": " : "") + ex.Message;
++            errors.Items.Add(problem); results.SelectedTab = errorsPage; outputBox.AppendText(ex + Environment.NewLine);
++        }
++        private void NavigateDiagnostic()
++        {
++            var error = errors.SelectedItem as Diagnostic;
++            if (error == null || (error.Position < 0 && error.Line <= 0)) return;
++            Guard(() =>
++            {
++                Document d = error.Document != null && documents.Contains(error.Document) && (error.Path == null || SamePath(error.Document.Path, error.Path)) ? error.Document : null;
++                if (d == null && error.Path != null && File.Exists(error.Path)) d = OpenDocument(error.Path);
++                if (d == null) return;
++                tabs.SelectedTab = d.Page;
++                int pos = error.Position >= 0 ? Math.Min(d.Code.TextLength, error.Position) : d.Code.Lines[Math.Min(d.Code.Lines.Count - 1, error.Line - 1)].Position;
++                d.Code.SetSelection(pos, pos); d.Code.ScrollCaret(); d.Code.Focus();
++            });
++        }
++        private void CheckSyntax()
+         {
+-            CheckSyntax(sender, e);
+-            if (!string.Equals(outputBox.Text, "Синтаксис: ошибок не найдено.", StringComparison.Ordinal))
+-                return;
+-
+-            string tempPath = Path.Combine(Path.GetTempPath(), "stl_build_" + Guid.NewGuid().ToString("N") + ".ll");
+-            LlvmCompilationResult result = llvmCompilationService.CompileToFile(codeBox.Text, tempPath);
+-            if (!result.IsSuccess)
++            if (busy || Active == null) return;
++            ResetResults();
++            try
+             {
+-                outputBox.Text = "Ошибка сборки" + Environment.NewLine + FormatCompilerError(result.Error);
+-                return;
++                new STL.Parser.Parser(new STL.Parser.Lexer(codeBox.Text, Active.Path).Tokenize(), Active.Path).Parse();
++                outputBox.Text = T("Синтаксис: помилок не знайдено.", "Syntax check passed.");
+             }
+-
+-            if (File.Exists(tempPath))
+-                File.Delete(tempPath);
+-            outputBox.Text = "Сборка проекта успешно завершена.";
++            catch (Exception ex) { Report(ex, Active); }
+         }
+-
+-        private void StopExecution(object sender, EventArgs e)
++        private async void Build(bool project, bool run)
+         {
+-            outputBox.Text = "Операция остановлена пользователем.";
+-        }
+-
+-        private void ImportProject(object sender, EventArgs e)
+-        {
+-            using (var sourceDialog = new FolderBrowserDialog())
++            if (busy) return;
++            Document d = null;
++            try
+             {
+-                sourceDialog.Description = "Выберите папку проекта для импорта";
+-                if (sourceDialog.ShowDialog(this) != DialogResult.OK) return;
+-
+-                if (!projectService.IsProject(sourceDialog.SelectedPath))
++                d = Target(project);
++                if (d == null || (d.Path == null && !SaveDocument(d)) || !SaveDependencies(d)) return;
++                int mode = compiler.SelectedIndex;
++                if (run && mode == 1) { MessageBox.Show(this, T("LLVM IR не є EXE. Обери STL Native або Clang.", "LLVM IR is not executable. Select STL Native or Clang.")); return; }
++                string destination;
++                using (var dialog = new SaveFileDialog { Filter = mode == 1 ? "LLVM IR (*.ll)|*.ll" : "Executable (*.exe)|*.exe", DefaultExt = mode == 1 ? "ll" : "exe", FileName = Path.GetFileNameWithoutExtension(d.Path) + (mode == 1 ? ".ll" : ".exe"), InitialDirectory = Path.GetDirectoryName(d.Path) })
+                 {
+-                    MessageBox.Show(this, "Выбранная папка не содержит .stlproj.", "Импорт", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+-                    return;
++                    if (dialog.ShowDialog(this) != DialogResult.OK) return;
++                    destination = dialog.FileName;
+                 }
+-
+-                using (var targetDialog = new FolderBrowserDialog())
++                if (!string.Equals(Path.GetExtension(destination), mode == 1 ? ".ll" : ".exe", StringComparison.OrdinalIgnoreCase)) throw new IOException("Use the selected output extension.");
++                if (SamePath(destination, d.Path) || SamePath(destination, Application.ExecutablePath) || documents.Any(x => SamePath(x.Path, destination))) throw new IOException("Choose a separate output file.");
++                string source = d.Code.Text, root = BaseDirectory(d), path = d.Path;
++                ResetResults(); SetBusy(true); state.Text = T("Збірка…", "Building…");
++                await Task.Run(() =>
+                 {
+-                    targetDialog.Description = "Выберите папку назначения для импорта";
+-                    if (targetDialog.ShowDialog(this) != DialogResult.OK) return;
+-
+-                    string projectName = Path.GetFileName(sourceDialog.SelectedPath.TrimEnd(Path.DirectorySeparatorChar));
+-                    string destinationPath = Path.Combine(targetDialog.SelectedPath, projectName);
+-                    int index = 1;
+-                    while (Directory.Exists(destinationPath))
++                    if (mode == 0) STL.Compiler.Native.NativeCompiler.CompileToFileInProject(source, destination, root, path);
++                    else
+                     {
+-                        destinationPath = Path.Combine(targetDialog.SelectedPath, projectName + "_" + index);
+-                        index++;
++                        var service = new LlvmCompilationService();
++                        LlvmCompilationResult result = mode == 1 ? service.CompileToFile(source, destination) : service.CompileToNative(source, destination);
++                        if (!result.IsSuccess) throw result.Error;
+                     }
+-
+-                    CopyDirectory(sourceDialog.SelectedPath, destinationPath);
+-                    LoadProject(destinationPath);
+-                    outputBox.Text = "Проект импортирован: " + destinationPath;
+-                }
+-            }
+-        }
+-
+-        private void ExportProject(object sender, EventArgs e)
+-        {
+-            if (!EnsureProjectOpened()) return;
+-
+-            using (var targetDialog = new FolderBrowserDialog())
+-            {
+-                targetDialog.Description = "Выберите папку для экспорта проекта";
+-                if (targetDialog.ShowDialog(this) != DialogResult.OK) return;
+-
+-                string projectName = Path.GetFileName(projectDirectory.TrimEnd(Path.DirectorySeparatorChar));
+-                string destinationPath = Path.Combine(targetDialog.SelectedPath, projectName);
+-                int index = 1;
+-                while (Directory.Exists(destinationPath))
+-                {
+-                    destinationPath = Path.Combine(targetDialog.SelectedPath, projectName + "_" + index);
+-                    index++;
+-                }
+-
+-                CopyDirectory(projectDirectory, destinationPath);
+-                outputBox.Text = "Проект экспортирован: " + destinationPath;
+-            }
+-        }
+-
+-        private static void CopyDirectory(string sourceDirectory, string targetDirectory)
+-        {
+-            Directory.CreateDirectory(targetDirectory);
+-
+-            foreach (string file in Directory.GetFiles(sourceDirectory))
+-                File.Copy(file, Path.Combine(targetDirectory, Path.GetFileName(file)), false);
+-
+-            foreach (string directory in Directory.GetDirectories(sourceDirectory))
+-            {
+-                string subDirectory = Path.Combine(targetDirectory, Path.GetFileName(directory));
+-                CopyDirectory(directory, subDirectory);
+-            }
+-        }
+-
+-        private void FindInCode(object sender, EventArgs e)
+-        {
+-            string query = PromptForName("Поиск", string.Empty);
+-            if (string.IsNullOrEmpty(query)) return;
+-
+-            int startPosition = Math.Max(0, codeBox.SelectionEnd);
+-            int foundIndex = codeBox.Text.IndexOf(query, startPosition, StringComparison.OrdinalIgnoreCase);
+-            if (foundIndex < 0 && startPosition > 0)
+-                foundIndex = codeBox.Text.IndexOf(query, 0, StringComparison.OrdinalIgnoreCase);
+-
+-            if (foundIndex < 0)
+-            {
+-                MessageBox.Show(this, "Совпадения не найдены.", "Поиск", MessageBoxButtons.OK, MessageBoxIcon.Information);
+-                return;
+-            }
+-
+-            codeBox.SetSelection(foundIndex + query.Length, foundIndex);
+-            codeBox.ScrollCaret();
+-            codeBox.Focus();
+-        }
+-
+-        private void ReplaceInCode(object sender, EventArgs e)
+-        {
+-            string findText;
+-            string replaceText;
+-
+-            using (var dialog = new Form { Width = 420, Height = 180, Text = "Заменить", StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false })
+-            {
+-                var findLabel = new Label { Left = 12, Top = 15, Width = 120, Text = "Найти:" };
+-                var replaceLabel = new Label { Left = 12, Top = 50, Width = 120, Text = "Заменить на:" };
+-                var findInput = new TextBox { Left = 130, Top = 12, Width = 260 };
+-                var replaceInput = new TextBox { Left = 130, Top = 47, Width = 260 };
+-                var ok = new Button { Left = 234, Top = 86, Width = 75, Text = "ОК", DialogResult = DialogResult.OK };
+-                var cancel = new Button { Left = 315, Top = 86, Width = 75, Text = "Отмена", DialogResult = DialogResult.Cancel };
+-
+-                dialog.Controls.Add(findLabel);
+-                dialog.Controls.Add(replaceLabel);
+-                dialog.Controls.Add(findInput);
+-                dialog.Controls.Add(replaceInput);
+-                dialog.Controls.Add(ok);
+-                dialog.Controls.Add(cancel);
+-                dialog.AcceptButton = ok;
+-                dialog.CancelButton = cancel;
+-
+-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+-                findText = findInput.Text;
+-                replaceText = replaceInput.Text;
+-            }
+-
+-            if (string.IsNullOrEmpty(findText))
+-                return;
+-
+-            int count = Regex.Matches(codeBox.Text, Regex.Escape(findText)).Count;
+-            if (count == 0)
+-            {
+-                MessageBox.Show(this, "Совпадения не найдены.", "Замена", MessageBoxButtons.OK, MessageBoxIcon.Information);
+-                return;
++                });
++                outputBox.AppendText(T("Збірка успішна: ", "Build succeeded: ") + destination + Environment.NewLine);
++                if (run) await RunProcess(destination, "", root, d);
++                else state.Text = T("Збірку завершено", "Build completed");
+             }
+-
+-            codeBox.Text = codeBox.Text.Replace(findText, replaceText);
+-            outputBox.Text = "Выполнено замен: " + count;
+-        }
+-
+-        private void FormatCode(object sender, EventArgs e)
+-        {
+-            string normalized = codeBox.Text.Replace("\r\n", "\n").Replace("\r", "\n");
+-            string[] lines = normalized.Split('\n');
+-            for (int i = 0; i < lines.Length; i++)
+-                lines[i] = lines[i].TrimEnd();
+-
+-            string formatted = string.Join(Environment.NewLine, lines);
+-            if (!formatted.EndsWith(Environment.NewLine, StringComparison.Ordinal))
+-                formatted += Environment.NewLine;
+-
+-            codeBox.Text = formatted;
+-            outputBox.Text = "Форматирование завершено.";
++            catch (Exception ex) { Report(ex, d); state.Text = T("Помилка збірки", "Build failed"); }
++            finally { SetBusy(false); }
+         }
+-
+-        private void CheckSyntax(object sender, EventArgs e)
++        private async void RunInterpreter(bool project)
+         {
++            if (busy) return;
++            Document d = null; string snapshot = null;
+             try
+             {
+-                var lexer = new STL.Parser.Lexer(codeBox.Text, currentFile);
+-                List<Token> tokens = lexer.Tokenize();
+-                var parser = new STL.Parser.Parser(tokens, currentFile);
+-                parser.Parse();
+-                outputBox.Text = "Синтаксис: ошибок не найдено.";
++                d = Target(project);
++                if (d == null) return;
++                // Save modified imported files; the active source is sent as a snapshot.
++                if (!SaveDependencies(d)) return;
++                snapshot = Path.Combine(Path.GetTempPath(), "stl-editor-" + Guid.NewGuid().ToString("N") + ".stl");
++                File.WriteAllText(snapshot, d.Code.Text, new UTF8Encoding(false));
++                string root = BaseDirectory(d);
++                string args = "--stl-editor-worker " + Encode(snapshot) + " " + Encode(root) + " " + Encode(d.Path ?? "");
++                ResetResults(); SetBusy(true);
++                await RunProcess(Application.ExecutablePath, args, root, d);
+             }
+-            catch (StlException exception)
++            catch (Exception ex) { Report(ex, d); state.Text = T("Помилка виконання", "Execution failed"); }
++            finally
+             {
+-                outputBox.Text = exception.ToString();
+-            }
+-            catch (Exception exception)
+-            {
+-                outputBox.Text = "Ошибка проверки синтаксиса" + Environment.NewLine + exception.Message;
++                if (snapshot != null) { try { File.Delete(snapshot); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
++                SetBusy(false);
+             }
+         }
+-
+-        private string PromptForName(string caption, string value)
++        private static string Encode(string value) { return Convert.ToBase64String(Encoding.UTF8.GetBytes(value.Length == 0 ? "\0" : value)); }
++        private async Task RunProcess(string executable, string arguments, string directory, Document document)
+         {
+-            using (var dialog = new Form { Width = 360, Height = 130, Text = caption, StartPosition = FormStartPosition.CenterParent })
++            stopRequested = false;
++            var info = new ProcessStartInfo
+             {
+-                var input = new TextBox { Left = 12, Top = 12, Width = 320, Text = value };
+-                var ok = new Button { Left = 176, Top = 48, Width = 75, Text = "ОК", DialogResult = DialogResult.OK };
+-                var cancel = new Button { Left = 257, Top = 48, Width = 75, Text = "Отмена", DialogResult = DialogResult.Cancel };
+-                dialog.Controls.Add(input);
+-                dialog.Controls.Add(ok);
+-                dialog.Controls.Add(cancel);
+-                dialog.AcceptButton = ok;
+-                dialog.CancelButton = cancel;
+-                return dialog.ShowDialog(this) == DialogResult.OK ? input.Text : null;
+-            }
+-        }
+-
+-        private void OpenFile(object sender, EventArgs e)
+-        {
+-            using (var dialog = new OpenFileDialog())
++                FileName = executable, Arguments = arguments, WorkingDirectory = directory,
++                UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true,
++                RedirectStandardError = true, RedirectStandardInput = true,
++                StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
++            };
++            using (var process = new Process { StartInfo = info })
+             {
+-                dialog.Filter = "STL files (*.stl)|*.stl|Text files (*.txt)|*.txt|All files (*.*)|*.*";
+-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+-                currentFile = dialog.FileName;
+-                codeBox.Text = sourceFileService.Read(currentFile);
+-                UpdateTitle();
++                if (!process.Start()) throw new InvalidOperationException("Process did not start.");
++                activeProcess = process; UpdateRunControls(); state.Text = T("Виконання…", "Running…");
++                try
++                {
++                    // Drain both pipes concurrently, including write() output without a newline.
++                    var stderr = new StringBuilder();
++                    Task stdoutTask = Pump(process.StandardOutput, null);
++                    Task stderrTask = Pump(process.StandardError, stderr);
++                    await Task.Run(() => process.WaitForExit());
++                    await Task.WhenAll(stdoutTask, stderrTask);
++                    string message = stopRequested ? T("Зупинено користувачем", "Stopped by user") : T("Код завершення: ", "Exit code: ") + process.ExitCode;
++                    outputBox.AppendText(Environment.NewLine + message + Environment.NewLine); state.Text = message;
++                    if (!stopRequested && process.ExitCode != 0)
++                    {
++                        string error = stderr.ToString().Trim();
++                        var diagnostic = new Diagnostic { Document = document, Path = document == null ? null : document.Path,
++                            Message = error.Length == 0 ? message : error.Replace("\r", " ").Replace("\n", " ") };
++                        Match location = Regex.Match(error, @"^(?:Lexical|Syntax|Runtime|File|Import|Access) error(?: \[(?<file>[^\r\n]*?)\])? at position (?<pos>\d+):", RegexOptions.Multiline);
++                        int position;
++                        if (location.Success && int.TryParse(location.Groups["pos"].Value, out position))
++                        {
++                            diagnostic.Position = position;
++                            if (location.Groups["file"].Success) diagnostic.Path = location.Groups["file"].Value;
++                        }
++                        errors.Items.Add(diagnostic);
++                        results.SelectedTab = errorsPage;
++                    }
++                }
++                finally { activeProcess = null; UpdateRunControls(); }
+             }
+         }
+-
+-        private void SaveFile(object sender, EventArgs e)
++        private async Task Pump(StreamReader reader, StringBuilder diagnostic)
+         {
+-            if (string.IsNullOrEmpty(currentFile))
++            var buffer = new char[4096];
++            int count;
++            while ((count = await reader.ReadAsync(buffer, 0, buffer.Length)) != 0)
+             {
+-                SaveFileAs(sender, e);
+-                return;
++                string chunk = new string(buffer, 0, count);
++                if (diagnostic != null && diagnostic.Length < 16000) diagnostic.Append(chunk);
++                // Bound retained output so an infinite printing loop cannot exhaust UI memory.
++                if (outputBox.TextLength > 500000) { outputBox.Text = outputBox.Text.Substring(100000); outputBox.SelectionStart = outputBox.TextLength; }
++                outputBox.AppendText(chunk);
++                await Task.Yield();
+             }
+-
+-            sourceFileService.Write(currentFile, codeBox.Text);
+-            UpdateTitle();
+         }
+-
+-        private void SaveFileAs(object sender, EventArgs e)
++        private void StopExecution()
+         {
+-            using (var dialog = new SaveFileDialog())
+-            {
+-                dialog.Filter = "STL files (*.stl)|*.stl|Text files (*.txt)|*.txt|All files (*.*)|*.*";
+-                dialog.DefaultExt = "stl";
+-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+-                currentFile = dialog.FileName;
+-                sourceFileService.Write(currentFile, codeBox.Text);
+-                UpdateTitle();
+-            }
++            Process process = activeProcess;
++            if (process == null || process.HasExited) return;
++            try { process.Kill(); stopRequested = true; state.Text = T("Зупинка…", "Stopping…"); }
++            catch (InvalidOperationException) { if (!process.HasExited) throw; }
+         }
+-
+-        private void RunCode(object sender, EventArgs e)
+-        {
+-            string baseDirectory = !string.IsNullOrEmpty(projectDirectory)
+-                ? projectDirectory
+-                : (!string.IsNullOrEmpty(currentFile)
+-                    ? Path.GetDirectoryName(currentFile)
+-                    : AppDomain.CurrentDomain.BaseDirectory);
+-            ExecutionResult result = executionService.Execute(codeBox.Text, baseDirectory, currentFile);
+-            outputBox.Text = result.Output ?? string.Empty;
+-            if (!result.IsSuccess)
+-                outputBox.Text += Environment.NewLine + result.Error;
+-        }
+-
+-        private void CompileToLlvm(object sender, EventArgs e)
++        private async Task SendInput()
+         {
+-            using (var dialog = new SaveFileDialog())
++            Process p = activeProcess;
++            if (p == null || p.HasExited || !send.Enabled) return;
++            string text = input.Text; input.Clear(); send.Enabled = false;
++            try
+             {
+-                dialog.Filter = "LLVM IR files (*.ll)|*.ll|All files (*.*)|*.*";
+-                dialog.DefaultExt = "ll";
+-                dialog.FileName = string.IsNullOrEmpty(currentFile)
+-                    ? "program.ll"
+-                    : Path.GetFileNameWithoutExtension(currentFile) + ".ll";
+-                if (dialog.ShowDialog(this) != DialogResult.OK) return;
+-
+-                LlvmCompilationResult result = llvmCompilationService.CompileToFile(codeBox.Text, dialog.FileName);
+-                if (!result.IsSuccess)
+-                {
+-                    outputBox.Text = "LLVM compilation error" + Environment.NewLine + FormatCompilerError(result.Error);
+-                    return;
+-                }
+-
+-                outputBox.Text = "LLVM IR сохранён: " + result.OutputPath;
++                byte[] bytes = Encoding.UTF8.GetBytes(text + Environment.NewLine);
++                await p.StandardInput.BaseStream.WriteAsync(bytes, 0, bytes.Length);
++                await p.StandardInput.BaseStream.FlushAsync();
+             }
++            catch (Exception ex) { state.Text = ex.Message; }
++            finally { UpdateRunControls(); }
+         }
+-
+-        private static string FormatCompilerError(CompilerException error)
++        private void SetBusy(bool value)
+         {
+-            return (error.Line > 0 ? "Line " + error.Line + ": " : string.Empty) + error.Message;
++            busy = value;
++            foreach (ToolStripItem item in idleCommands) item.Enabled = !busy;
++            compiler.Enabled = !busy;
++            UpdateRunControls();
+         }
+-
+-        private void CodeBoxCharAdded(object sender, CharAddedEventArgs e)
++        private void UpdateRunControls()
+         {
+-            char character = (char)e.Char;
+-
+-            if (char.IsLetterOrDigit(character) || character == '_')
+-            {
+-                ShowAutoCompletion(false);
+-                return;
+-            }
+-
+-            if (codeBox.AutoCActive)
+-                codeBox.AutoCCancel();
++            bool running = activeProcess != null;
++            foreach (ToolStripItem item in stopCommands) item.Enabled = running;
++            input.Enabled = send.Enabled = running;
+         }
+ 
+-        private void CodeBoxKeyDown(object sender, KeyEventArgs e)
++        private void Complete(Scintilla c, bool force)
+         {
+-            if (e.Control && e.KeyCode == Keys.Space)
+-            {
+-                ShowAutoCompletion(true);
+-                e.SuppressKeyPress = true;
+-                return;
+-            }
+-
+-            if ((e.KeyCode == Keys.Enter || e.KeyCode == Keys.Tab) && codeBox.AutoCActive)
+-            {
+-                codeBox.AutoCComplete();
+-                e.SuppressKeyPress = true;
+-            }
++            int end = c.CurrentPosition, start = c.WordStartPosition(end, true);
++            if (!force && end == start) return;
++            string source = c.Text;
++            if (!force && source.Length > 200000) return;
++            Match containing = Tokens.Matches(source).Cast<Match>().FirstOrDefault(m => m.Index < end && m.Index + m.Length >= end && (m.Groups["str"].Success || m.Groups["comment"].Success));
++            if (containing != null) return;
++            string prefix = c.GetTextRange(start, end - start);
++            var candidates = Words(Keywords + " " + Types + " " + Builtins + " AX BX CX DX pi e zero");
++            foreach (Match m in Tokens.Matches(source)) if (m.Groups["word"].Success) candidates.Add(m.Value);
++            var matches = candidates.Where(x => x.StartsWith(prefix, StringComparison.Ordinal) && x != prefix).OrderBy(x => x, StringComparer.Ordinal).Take(200).ToArray();
++            if (matches.Length > 0) c.AutoCShow(end - start, string.Join(" ", matches)); else c.AutoCCancel();
+         }
+-
+-        private void ShowAutoCompletion(bool force)
++        private void Highlight(Scintilla c)
+         {
+-            int currentPosition = codeBox.CurrentPosition;
+-            int wordStart = codeBox.WordStartPosition(currentPosition, true);
+-            int enteredLength = currentPosition - wordStart;
+-
+-            if (!force && enteredLength <= 0)
+-                return;
+-
+-            string prefix = enteredLength > 0
+-                ? codeBox.GetTextRange(wordStart, enteredLength)
+-                : string.Empty;
+-
+-            if (!force && string.IsNullOrWhiteSpace(prefix))
+-                return;
+-
+-            List<string> suggestions = BuildCompletionCandidates(prefix);
+-            if (suggestions.Count == 0)
++            c.StartStyling(0); c.SetStyling(c.TextLength, 0);
++            foreach (Match m in Tokens.Matches(c.Text))
+             {
+-                if (codeBox.AutoCActive)
+-                    codeBox.AutoCCancel();
+-                return;
++                int style = m.Groups["comment"].Success ? 4 : m.Groups["str"].Success ? 3 : m.Groups["reg"].Success ? 8 : m.Groups["num"].Success ? 2 :
++                    m.Groups["op"].Success ? 5 : TypeSet.Contains(m.Value) ? 6 : KeywordSet.Contains(m.Value) ? 1 : BuiltinSet.Contains(m.Value) ? 7 : 0;
++                if (style != 0) { c.StartStyling(m.Index); c.SetStyling(m.Length, style); }
+             }
+-
+-            codeBox.AutoCShow(enteredLength, string.Join(" ", suggestions));
+-        }
+-
+-        private List<string> BuildCompletionCandidates(string prefix)
+-        {
+-            var comparer = StringComparer.OrdinalIgnoreCase;
+-            var candidates = new HashSet<string>(CompletionItems, comparer);
+-
+-            foreach (Match match in Regex.Matches(codeBox.Text, @"\b[_\p{L}][_\p{L}\p{Nd}]*\b"))
+-                candidates.Add(match.Value);
+-
+-            return candidates
+-                .Where(candidate => prefix.Length == 0 || candidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+-                .OrderBy(candidate => candidate, comparer)
+-                .Take(200)
+-                .ToList();
+-        }
+-
+-        private void UpdateTitle()
+-        {
+-            Text = string.IsNullOrEmpty(currentFile)
+-                ? "STL Editor"
+-                : "STL Editor — " + Path.GetFileName(currentFile);
+-        }
+-
+-        private void HighlightSyntax()
+-        {
+-            int length = codeBox.TextLength;
+-            codeBox.StartStyling(0);
+-            codeBox.SetStyling(length, 0);
+-
+-            Highlight(@"\b(write|writeln|if|else|while|for|foreach|do|break|continue|function|return|import|struct|enum|null)\b", 1);
+-            Highlight(@"\b(?:\d+(?:[\.,]\d+)?|#[0-9A-Fa-f]+)\b", 2);
+-            Highlight("\\\"(?:\\\\.|[^\"\\\\])*\\\"", 3);
+-            Highlight(@"//[^\r\n]*", 4);
+-            Highlight(@"(==|!=|<=|>=|&&|\|\||[+\-*/=<>\[\]{}(),.`])", 5);
+         }
+-
+         private void SetTheme(bool dark)
+         {
+             darkTheme = dark;
+-            Color background = dark ? Color.FromArgb(30, 30, 30) : Color.White;
+-            Color foreground = dark ? Color.Gainsboro : Color.Black;
+-
+-            codeBox.BackColor = background;
+-            codeBox.ForeColor = foreground;
+-            outputBox.BackColor = background;
+-            outputBox.ForeColor = foreground;
+-            projectTree.BackColor = background;
+-            projectTree.ForeColor = foreground;
+-            BackColor = dark ? Color.FromArgb(45, 45, 48) : SystemColors.Control;
+-
+-            ConfigureStyles();
+-            HighlightSyntax();
+-        }
+-
+-        private void SetLanguage(string value)
+-        {
+-            language = value;
+-            settings.Language = value;
+-            ApplyLanguage();
+-            SaveSettings();
+-        }
+-
+-        private void ApplyLanguage()
+-        {
+-            if (MainMenuStrip == null || MainMenuStrip.Items.Count < 5) return;
+-
+-            string[] labels = localizationService.GetMainMenuLabels(language);
+-
+-            for (int i = 0; i < labels.Length; i++)
+-                MainMenuStrip.Items[i].Text = labels[i];
+-        }
+-
+-        private void SaveSettings()
+-        {
+-            settings.WindowWidth = Width;
+-            settings.WindowHeight = Height;
+-            settings.ProjectWidth = mainSplit == null ? settings.ProjectWidth : mainSplit.SplitterDistance;
+-            settings.EditorHeight = editorSplit == null ? settings.EditorHeight : editorSplit.SplitterDistance;
+-            settings.DarkTheme = darkTheme;
+-            settings.Language = language;
+-            settings.Save();
+-        }
+-
+-        private void ConfigureStyles()
+-        {
+-            Color background = darkTheme ? Color.FromArgb(30, 30, 30) : Color.White;
+-            Color foreground = darkTheme ? Color.Gainsboro : Color.Black;
+-
+-            codeBox.Styles[Style.Default].BackColor = background;
+-            codeBox.Styles[Style.Default].ForeColor = foreground;
+-            codeBox.Styles[Style.Default].Font = "Consolas";
+-            codeBox.Styles[Style.Default].Size = 11;
+-            codeBox.StyleClearAll();
+-
+-            codeBox.Styles[0].ForeColor = foreground;
+-            codeBox.Styles[1].ForeColor = darkTheme ? Color.LightBlue : Color.Blue;
+-            codeBox.Styles[2].ForeColor = darkTheme ? Color.LightCyan : Color.DarkCyan;
+-            codeBox.Styles[3].ForeColor = darkTheme ? Color.Khaki : Color.Brown;
+-            codeBox.Styles[4].ForeColor = darkTheme ? Color.LightGreen : Color.Green;
+-            codeBox.Styles[5].ForeColor = darkTheme ? Color.Orange : Color.DarkRed;
+-
+-            for (int style = 0; style <= 5; style++)
+-                codeBox.Styles[style].BackColor = background;
+-
+-            codeBox.CaretForeColor = darkTheme ? Color.White : Color.Black;
+-            codeBox.SetSelectionBackColor(true, darkTheme ? Color.FromArgb(70, 70, 70) : Color.LightBlue);
+-            codeBox.Margins[0].BackColor = darkTheme ? Color.FromArgb(45, 45, 48) : Color.WhiteSmoke;
+-            codeBox.Styles[Style.LineNumber].ForeColor = darkTheme ? Color.Gainsboro : Color.Gray;
+-            codeBox.Styles[Style.LineNumber].BackColor = darkTheme ? Color.FromArgb(45, 45, 48) : Color.WhiteSmoke;
+-        }
+-
+-        private void Highlight(string pattern, int style)
+-        {
+-            foreach (Match match in Regex.Matches(codeBox.Text, pattern, RegexOptions.Multiline))
+-            {
+-                codeBox.StartStyling(match.Index);
+-                codeBox.SetStyling(match.Length, style);
+-            }
++            Color bg = dark ? Color.FromArgb(31, 34, 41) : Color.White;
++            Color panel = dark ? Color.FromArgb(42, 46, 55) : Color.FromArgb(242, 245, 249);
++            Color fg = dark ? Color.Gainsboro : Color.FromArgb(25, 34, 46);
++            BackColor = panel;
++            foreach (Control c in new Control[] { projectTree, outputBox, errors, input, send, projectHeader, tabs, results, outputPage, errorsPage, mainSplit, editorSplit })
++            { c.BackColor = c == projectTree || c == outputBox || c == errors || c == input ? bg : panel; c.ForeColor = fg; }
++            PaintStrip(menu); PaintStrip(toolbar); PaintStrip(status);
++            foreach (Document d in documents) { d.Page.BackColor = panel; d.Page.ForeColor = fg; ConfigureStyles(d.Code); Highlight(d.Code); }
++            tabs.Invalidate(); results.Invalidate();
++        }
++        private void DrawTab(object sender, DrawItemEventArgs e)
++        {
++            var control = (TabControl)sender;
++            if (e.Index < 0 || e.Index >= control.TabCount) return;
++            bool selected = e.Index == control.SelectedIndex;
++            Color background = darkTheme ? (selected ? Color.FromArgb(31, 34, 41) : Color.FromArgb(42, 46, 55)) :
++                (selected ? Color.White : Color.FromArgb(231, 236, 243));
++            using (var brush = new SolidBrush(background)) e.Graphics.FillRectangle(brush, e.Bounds);
++            if (selected)
++                using (var brush = new SolidBrush(Color.FromArgb(39, 135, 190))) e.Graphics.FillRectangle(brush, e.Bounds.X, e.Bounds.Y, e.Bounds.Width, 2);
++            Rectangle textBounds = e.Bounds;
++            if (control == tabs)
++            {
++                textBounds.Width = Math.Max(1, textBounds.Width - 20);
++                var closeBounds = new Rectangle(e.Bounds.Right - 20, e.Bounds.Y, 20, e.Bounds.Height);
++                TextRenderer.DrawText(e.Graphics, "×", control.Font, closeBounds, darkTheme ? Color.Gainsboro : Color.FromArgb(70, 80, 95),
++                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
++            }
++            TextRenderer.DrawText(e.Graphics, control.TabPages[e.Index].Text, control.Font, textBounds,
++                darkTheme ? Color.Gainsboro : Color.FromArgb(25, 34, 46),
++                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
++        }
++
++        private sealed class DarkColors : ProfessionalColorTable
++        {
++            private static readonly Color bg = Color.FromArgb(42, 46, 55), hover = Color.FromArgb(60, 73, 94), edge = Color.FromArgb(78, 89, 105);
++            public override Color ToolStripDropDownBackground { get { return bg; } }
++            public override Color MenuStripGradientBegin { get { return bg; } }
++            public override Color MenuStripGradientEnd { get { return bg; } }
++            public override Color ToolStripGradientBegin { get { return bg; } }
++            public override Color ToolStripGradientMiddle { get { return bg; } }
++            public override Color ToolStripGradientEnd { get { return bg; } }
++            public override Color StatusStripGradientBegin { get { return bg; } }
++            public override Color StatusStripGradientEnd { get { return bg; } }
++            public override Color ImageMarginGradientBegin { get { return bg; } }
++            public override Color ImageMarginGradientMiddle { get { return bg; } }
++            public override Color ImageMarginGradientEnd { get { return bg; } }
++            public override Color MenuItemSelected { get { return hover; } }
++            public override Color MenuItemBorder { get { return edge; } }
++            public override Color MenuBorder { get { return edge; } }
++            public override Color MenuItemSelectedGradientBegin { get { return hover; } }
++            public override Color MenuItemSelectedGradientEnd { get { return hover; } }
++            public override Color MenuItemPressedGradientBegin { get { return hover; } }
++            public override Color MenuItemPressedGradientMiddle { get { return hover; } }
++            public override Color MenuItemPressedGradientEnd { get { return hover; } }
++            public override Color ButtonSelectedGradientBegin { get { return hover; } }
++            public override Color ButtonSelectedGradientMiddle { get { return hover; } }
++            public override Color ButtonSelectedGradientEnd { get { return hover; } }
++            public override Color ButtonSelectedBorder { get { return edge; } }
++        }
++
++        private void PaintStrip(ToolStrip strip)
++        {
++            if (darkTheme) strip.Renderer = new ToolStripProfessionalRenderer(new DarkColors()) { RoundedEdges = false };
++            else strip.RenderMode = ToolStripRenderMode.System;
++            strip.BackColor = darkTheme ? Color.FromArgb(42, 46, 55) : SystemColors.Control;
++            strip.ForeColor = darkTheme ? Color.Gainsboro : SystemColors.ControlText;
++            foreach (ToolStripItem item in strip.Items)
++            {
++                item.BackColor = strip.BackColor; item.ForeColor = strip.ForeColor;
++                var drop = item as ToolStripDropDownItem;
++                if (drop != null) PaintStrip(drop.DropDown);
++                var combo = item as ToolStripComboBox;
++                if (combo != null) { combo.ComboBox.BackColor = strip.BackColor; combo.ComboBox.ForeColor = strip.ForeColor; }
++            }
++        }
++        private void ConfigureStyles(Scintilla c)
++        {
++            Color bg = darkTheme ? Color.FromArgb(31, 34, 41) : Color.White;
++            Color fg = darkTheme ? Color.Gainsboro : Color.FromArgb(25, 34, 46);
++            c.Styles[Style.Default].BackColor = bg; c.Styles[Style.Default].ForeColor = fg;
++            c.Styles[Style.Default].Font = "Consolas"; c.Styles[Style.Default].Size = 11; c.StyleClearAll();
++            Color[] colors = darkTheme ? new[] { fg, Color.LightSkyBlue, Color.PaleGreen, Color.Khaki, Color.LightGreen, Color.SandyBrown, Color.Turquoise, Color.Plum, Color.Orange } :
++                new[] { fg, Color.Navy, Color.DarkCyan, Color.Brown, Color.ForestGreen, Color.Maroon, Color.Teal, Color.DarkMagenta, Color.DarkOrange };
++            for (int i = 0; i < colors.Length; i++) { c.Styles[i].ForeColor = colors[i]; c.Styles[i].BackColor = bg; }
++            c.CaretForeColor = fg;
++            c.SetSelectionBackColor(true, darkTheme ? Color.FromArgb(62, 78, 104) : Color.LightBlue);
++            c.Styles[Style.LineNumber].BackColor = darkTheme ? Color.FromArgb(42, 46, 55) : Color.WhiteSmoke;
++            c.Styles[Style.LineNumber].ForeColor = darkTheme ? Color.Gainsboro : Color.Gray;
+         }
+     }
+ }
+diff --git a/STL/Editor/EditorSettings.cs b/STL/Editor/EditorSettings.cs
+index 7b4ad4ea114cf4d14375cfc8d7fb7936c5a8943c..c56154fc0eb61b9a803efa67c5c3e2e05052097b 100644
+--- a/STL/Editor/EditorSettings.cs
++++ b/STL/Editor/EditorSettings.cs
+@@ -13,7 +13,8 @@ namespace STL.Editor
+         public int ProjectWidth { get; set; } = 180;
+         public int EditorHeight { get; set; } = 470;
+         public bool DarkTheme { get; set; }
+-        public string Language { get; set; } = "ru";
++        public string Language { get; set; } = "uk";
++        public int CompilerIndex { get; set; }
+ 
+         public EditorSettings()
+         {
+@@ -38,6 +39,7 @@ namespace STL.Editor
+                 DarkTheme = ReadBool(root, "darkTheme", DarkTheme);
+                 Language = (string)root.Element("language") ?? Language;
+ 
++                CompilerIndex = ReadInt(root, "compiler", CompilerIndex);
+                 Normalize();
+             }
+             catch
+@@ -59,7 +61,8 @@ namespace STL.Editor
+                         new XElement("projectWidth", ProjectWidth),
+                         new XElement("editorHeight", EditorHeight),
+                         new XElement("darkTheme", DarkTheme),
+-                        new XElement("language", Language)))
++                        new XElement("language", Language),
++                        new XElement("compiler", CompilerIndex)))
+                     .Save(filePath);
+             }
+             catch
+@@ -74,7 +77,8 @@ namespace STL.Editor
+             if (WindowHeight < 400) WindowHeight = 700;
+             if (ProjectWidth < 120) ProjectWidth = 180;
+             if (EditorHeight < 150) EditorHeight = 470;
+-            if (string.IsNullOrEmpty(Language)) Language = "ru";
++            if (string.IsNullOrEmpty(Language)) Language = "uk";
++            if (CompilerIndex < 0 || CompilerIndex > 2) CompilerIndex = 0;
+         }
+ 
+         private void Reset()
+@@ -84,7 +88,8 @@ namespace STL.Editor
+             ProjectWidth = 180;
+             EditorHeight = 470;
+             DarkTheme = false;
+-            Language = "ru";
++            Language = "uk";
++            CompilerIndex = 0;
+         }
+ 
+         private static int ReadInt(XElement root, string name, int fallback)
+diff --git a/STL/Editor/StlExecutionService.cs b/STL/Editor/StlExecutionService.cs
+index 7679f6e6e151ebad7f6f701c28d08728b5d6f769..0dd5f8e712e9d72c8dc7d31cce5c99ef224d6694 100644
+--- a/STL/Editor/StlExecutionService.cs
++++ b/STL/Editor/StlExecutionService.cs
+@@ -19,7 +19,7 @@ namespace STL.Editor
+         // dialogs may pump the editor's UI messages and attempt a second Run.
+         private static int running;
+ 
+-        public ExecutionResult Execute(string source, string baseDirectory, string currentFile)
++        public ExecutionResult Execute(string source, string baseDirectory, string currentFile, bool streamOutput = false)
+         {
+             var result = new ExecutionResult();
+             if (System.Threading.Interlocked.CompareExchange(ref running, 1, 0) != 0)
+@@ -35,8 +35,11 @@ namespace STL.Editor
+             try
+             {
+                 TryCloseGraphicsWindow();
+-                Console.SetOut(output);
+-                Console.SetError(output);
++                if (!streamOutput)
++                {
++                    Console.SetOut(output);
++                    Console.SetError(output);
++                }
+                 STL.Compiler.Native.ForeignInterpreter.Reset();
+                 ImportStatement.ResetModules();
+                 AccessControl.Reset();
+@@ -60,6 +63,7 @@ namespace STL.Editor
+                 if (!string.IsNullOrEmpty(result.Output) && !result.Output.EndsWith(Environment.NewLine))
+                     result.Output += Environment.NewLine;
+                 result.Output += "=== Runtime exception details ===" + Environment.NewLine + exception + Environment.NewLine;
++                if (streamOutput) Console.Error.WriteLine(exception);
+                 result.Error = exception as StlException
+                     ?? new StlException(
+                         StlErrorKind.Runtime,
+diff --git a/STL/Program.cs b/STL/Program.cs
+index eb81526a84dd20898ac359d001c99a4f9223f594..00b1f39b191cd780667665e5eeafc9801b011a61 100644
+--- a/STL/Program.cs
++++ b/STL/Program.cs
+@@ -8,12 +8,47 @@ namespace STL
+     internal class Program
+     {
+         [STAThread]
+-        static void Main(string[] args)
++        static int Main(string[] args)
+         {
+-            //AppDomain.CurrentDomain.AssemblyResolve += ResolveAssembly;
+             Application.EnableVisualStyles();
+             Application.SetCompatibleTextRenderingDefault(false);
++            if (args.Length > 0 && args[0] == "--stl-editor-worker")
++                return ExecuteEditorWorker(args);
++
+             Application.Run(new Editor.Editor());
++            return 0;
++        }
++
++        // The editor launches this mode in the same STL.exe with redirected
++        // standard streams. No extra executable or shared interpreter globals.
++        private static int ExecuteEditorWorker(string[] args)
++        {
++            try
++            {
++                var utf8 = new System.Text.UTF8Encoding(false);
++                Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = true });
++                Console.SetError(new StreamWriter(Console.OpenStandardError(), utf8) { AutoFlush = true });
++                Console.SetIn(new StreamReader(Console.OpenStandardInput(), utf8));
++                if (args.Length != 4) throw new ArgumentException("Invalid editor worker arguments.");
++                string snapshot = Decode(args[1]);
++                string directory = Decode(args[2]);
++                string currentFile = Decode(args[3]);
++                var result = new Editor.StlExecutionService().Execute(
++                    File.ReadAllText(snapshot, utf8), directory,
++                    currentFile.Length == 0 ? null : currentFile, true);
++                return result.IsSuccess ? 0 : 1;
++            }
++            catch (Exception ex)
++            {
++                Console.Error.WriteLine(ex);
++                return 1;
++            }
++        }
++
++        private static string Decode(string value)
++        {
++            string decoded = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(value));
++            return decoded == "\0" ? string.Empty : decoded;
+         }
+         /*
+         private static Assembly ResolveAssembly(object sender, ResolveEventArgs args)
+diff --git a/docs/STL-EDITOR-MODERNIZATION.md b/docs/STL-EDITOR-MODERNIZATION.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..f88d3bdebb9c89cb3c9831e361c482d5efa53de4
+--- /dev/null
++++ b/docs/STL-EDITOR-MODERNIZATION.md
+@@ -0,0 +1,54 @@
++# STL Editor modernization
++
++Target: native-compiler-mvp, .NET Framework 4.7.2, C# 7.3, ScintillaNET 4.2.
++No new NuGet packages or changes to STL syntax, native code generation, or the
++existing LLVM/Clang service. The executable also supports an internal worker
++mode, invoked by the editor with redirected standard streams.
++
++## Workspace
++
++- Seven menus, command toolbar, collapsible project tree and results panes.
++- Independent source tabs, dirty markers, save all, close confirmation.
++- Project and current-file entry points; existing project manifest format.
++- Native x64, LLVM IR and Clang EXE output selection.
++- F5 interprets the project entry (or current file without a project); Ctrl+F5
++  interprets the active tab. F6 builds the project; F7 parses the current tab.
++  Shift+F5 builds and runs an EXE. Ctrl+Shift+F5 stops the running process.
++- Output/input is a redirected program console, not a shell.
++- Double-click diagnostics with a known location to navigate.
++- Dark/light appearance, menu translations, syntax styling, keyword completion.
++  Technical dialogs may fall back to English. Completion is lexical, not semantic.
++
++The active document runs from an in-memory snapshot; other changed documents in
++its source directory/project must be saved before build/run. Stop terminates
++the direct worker or launched EXE, not its descendants. Compilation itself is
++not cancellable. External graphics, imports, FFI and generated executables
++retain the existing runtime/compiler limitations.
++
++## Windows verification
++
++Build STL in Visual Studio with the existing project configuration. From the
++repository root, run (adjust the EXE path to your configuration):
++
++    powershell -ExecutionPolicy Bypass -File tests/EditorWorkerSmoke.ps1 -Exe STL/bin/Debug/STL.exe
++
++Manual checks:
++
++1. Open two STL files; edit both, switch tabs, then close a dirty tab. Verify
++   Save, Discard and Cancel, plus Ctrl+S and Save All.
++2. Create/open a project, add a folder and source file, rename the source, set
++   the entry point, refresh, and reopen the project.
++3. Run a program printing a line then calling input(); verify output appears
++   before entry, enter text, and check the result. Run an infinite loop and
++   stop it; confirm the editor remains responsive.
++4. Build a known native test and execute its EXE. Try LLVM IR; verify the .ll
++   remains on disk and cannot be launched as an EXE. Test Clang if installed.
++5. Check invalid syntax and native diagnostic handling; double-click a
++   diagnostic that contains a source location.
++6. Toggle both themes, hide/reopen both panes, resize the window, change
++   language, close and relaunch to check persisted settings.
++7. Check imports from a nested project source and the existing graphics
++   examples on Windows.
++
++The patch was checked against the GitHub source blobs; a Windows build and
++runtime/visual validation still need to be performed.
+diff --git a/tests/EditorWorkerSmoke.ps1 b/tests/EditorWorkerSmoke.ps1
+new file mode 100644
+index 0000000000000000000000000000000000000000..04d1a7e1c96ecbe86fdd4dab872c5f10709155b7
+--- /dev/null
++++ b/tests/EditorWorkerSmoke.ps1
+@@ -0,0 +1,62 @@
++param([Parameter(Mandatory=$true)][string]$Exe)
++$ErrorActionPreference = 'Stop'
++$Exe = (Resolve-Path -LiteralPath $Exe).Path
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-editor-smoke-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++$utf8 = New-Object System.Text.UTF8Encoding($false)
++function Encode([string]$s) { [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($s)) }
++function Start-Worker([string]$source) {
++    $file = Join-Path $root 'main.stl'
++    [IO.File]::WriteAllText($file, $source, $utf8)
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $Exe
++    $info.Arguments = '--stl-editor-worker ' + (Encode $file) + ' ' + (Encode $root) + ' ' + (Encode $file)
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardInput = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = $utf8
++    $info.StandardErrorEncoding = $utf8
++    [Diagnostics.Process]::Start($info)
++}
++$p = $null
++try {
++    $p = Start-Worker "writeln `"ready`"`nwriteln input()"
++    $err = $p.StandardError.ReadToEndAsync()
++    $line = $p.StandardOutput.ReadLineAsync()
++    if (!$line.Wait(15000) -or $line.Result -ne 'ready') { throw 'No live output before input.' }
++    $p.StandardInput.WriteLine('hello')
++    $p.StandardInput.Flush()
++    $rest = $p.StandardOutput.ReadToEndAsync()
++    if (!$p.WaitForExit(15000)) { throw 'Worker did not exit after input.' }
++    if (!$rest.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++    if ($p.ExitCode -ne 0 -or $rest.Result.Trim() -ne 'hello') { throw ('Input/output failed: ' + $err.Result) }
++    $p.Dispose(); $p = $null
++    Write-Host 'PASS: streaming output and input'
++
++    $p = Start-Worker "writeln `"running`"`nwhile 1 == 1 { x = 1 }"
++    $line = $p.StandardOutput.ReadLineAsync()
++    if (!$line.Wait(15000) -or $line.Result -ne 'running') { throw 'Loop worker did not start.' }
++    if ($p.WaitForExit(500)) { throw 'Loop worker exited unexpectedly.' }
++    $p.Kill()
++    if (!$p.WaitForExit(5000)) { throw 'Worker did not stop.' }
++    Write-Host 'PASS: worker termination'
++    $p.Dispose(); $p = $null
++
++    $p = Start-Worker 'if {'
++    $err = $p.StandardError.ReadToEndAsync()
++    $out = $p.StandardOutput.ReadToEndAsync()
++    if (!$p.WaitForExit(15000)) { throw 'Invalid syntax worker timed out.' }
++    if (!$err.Wait(5000) -or !$out.Wait(5000)) { throw 'Pipe drain timeout.' }
++    if ($p.ExitCode -eq 0 -or [string]::IsNullOrWhiteSpace($err.Result)) { throw 'Failure was not reported.' }
++    Write-Host 'PASS: syntax error and nonzero exit code'
++}
++finally {
++    if ($null -ne $p) {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++    Remove-Item -LiteralPath $root -Recurse -Force
++}

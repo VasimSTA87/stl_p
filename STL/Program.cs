@@ -8,12 +8,47 @@ namespace STL
     internal class Program
     {
         [STAThread]
-        static void Main(string[] args)
+        static int Main(string[] args)
         {
-            //AppDomain.CurrentDomain.AssemblyResolve += ResolveAssembly;
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            if (args.Length > 0 && args[0] == "--stl-editor-worker")
+                return ExecuteEditorWorker(args);
+
             Application.Run(new Editor.Editor());
+            return 0;
+        }
+
+        // The editor launches this mode in the same STL.exe with redirected
+        // standard streams. No extra executable or shared interpreter globals.
+        private static int ExecuteEditorWorker(string[] args)
+        {
+            try
+            {
+                var utf8 = new System.Text.UTF8Encoding(false);
+                Console.SetOut(new StreamWriter(Console.OpenStandardOutput(), utf8) { AutoFlush = true });
+                Console.SetError(new StreamWriter(Console.OpenStandardError(), utf8) { AutoFlush = true });
+                Console.SetIn(new StreamReader(Console.OpenStandardInput(), utf8));
+                if (args.Length != 4) throw new ArgumentException("Invalid editor worker arguments.");
+                string snapshot = Decode(args[1]);
+                string directory = Decode(args[2]);
+                string currentFile = Decode(args[3]);
+                var result = new Editor.StlExecutionService().Execute(
+                    File.ReadAllText(snapshot, utf8), directory,
+                    currentFile.Length == 0 ? null : currentFile, true);
+                return result.IsSuccess ? 0 : 1;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine(ex);
+                return 1;
+            }
+        }
+
+        private static string Decode(string value)
+        {
+            string decoded = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(value));
+            return decoded == "\0" ? string.Empty : decoded;
         }
         /*
         private static Assembly ResolveAssembly(object sender, ResolveEventArgs args)

@@ -19,7 +19,7 @@ namespace STL.Editor
         // dialogs may pump the editor's UI messages and attempt a second Run.
         private static int running;
 
-        public ExecutionResult Execute(string source, string baseDirectory, string currentFile)
+        public ExecutionResult Execute(string source, string baseDirectory, string currentFile, bool streamOutput = false)
         {
             var result = new ExecutionResult();
             if (System.Threading.Interlocked.CompareExchange(ref running, 1, 0) != 0)
@@ -35,8 +35,11 @@ namespace STL.Editor
             try
             {
                 TryCloseGraphicsWindow();
-                Console.SetOut(output);
-                Console.SetError(output);
+                if (!streamOutput)
+                {
+                    Console.SetOut(output);
+                    Console.SetError(output);
+                }
                 STL.Compiler.Native.ForeignInterpreter.Reset();
                 ImportStatement.ResetModules();
                 AccessControl.Reset();
@@ -60,6 +63,7 @@ namespace STL.Editor
                 if (!string.IsNullOrEmpty(result.Output) && !result.Output.EndsWith(Environment.NewLine))
                     result.Output += Environment.NewLine;
                 result.Output += "=== Runtime exception details ===" + Environment.NewLine + exception + Environment.NewLine;
+                if (streamOutput) Console.Error.WriteLine(exception);
                 result.Error = exception as StlException
                     ?? new StlException(
                         StlErrorKind.Runtime,
