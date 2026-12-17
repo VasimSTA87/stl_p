@@ -13,7 +13,7 @@ namespace STL.Editor
         public int ProjectWidth { get; set; } = 180;
         public int EditorHeight { get; set; } = 470;
         public bool DarkTheme { get; set; }
-        public string Language { get; set; } = "ru";
+        public string Language { get; set; } = "uk";
 
         public EditorSettings()
         {
@@ -74,7 +74,7 @@ namespace STL.Editor
             if (WindowHeight < 400) WindowHeight = 700;
             if (ProjectWidth < 120) ProjectWidth = 180;
             if (EditorHeight < 150) EditorHeight = 470;
-            if (string.IsNullOrEmpty(Language)) Language = "ru";
+            if (string.IsNullOrEmpty(Language)) Language = "uk";
         }
 
         private void Reset()
@@ -84,7 +84,7 @@ namespace STL.Editor
             ProjectWidth = 180;
             EditorHeight = 470;
             DarkTheme = false;
-            Language = "ru";
+            Language = "uk";
         }
 
         private static int ReadInt(XElement root, string name, int fallback)

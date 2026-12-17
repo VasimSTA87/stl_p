@@ -5,6 +5,8 @@ namespace STL.Expressions
     {
         private readonly string structureName;
         private readonly string valueName;
+        internal string NativeStructureName { get { return structureName; } }
+        internal string NativeFieldName { get { return valueName; } }
 
         public StructureExpression(string name, string variable)
         {

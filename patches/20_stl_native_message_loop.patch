@@ -1,0 +1,303 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 06ad181..c5cf916 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -655,7 +655,8 @@ namespace STL.Compiler.Native
+                     else if (foreign.Parameters[i].IsBuffer())
+                     {
+                         bufferIndex = i;
+-                        slots[i] = emitter.PrepareForeignBuffer(originals[i], foreign.Parameters[i] == ForeignKind.InOutBytes);
++                        slots[i] = emitter.PrepareForeignBuffer(originals[i], foreign.Parameters[i] == ForeignKind.InOutBytes,
++                            foreign.MinimumBufferLength);
+                     }
+                     else
+                     {
+@@ -1372,6 +1373,50 @@ namespace STL.Compiler.Native
+         internal ForeignKind[] Parameters;
+         internal int IatOffset;
+ 
++        // MSG is 48 bytes on Windows x64 (including lPrivate). These APIs
++        // dereference the entire struct, irrespective of the STL array size.
++        internal int MinimumBufferLength
++        {
++            get
++            {
++                if (!string.Equals(Library, "user32.dll", StringComparison.OrdinalIgnoreCase)) return 1;
++                switch (Export)
++                {
++                    case "PeekMessageW": case "PeekMessageA":
++                    case "GetMessageW": case "GetMessageA":
++                    case "TranslateMessage": case "DispatchMessageW": case "DispatchMessageA":
++                        return 48;
++                    default: return 1;
++                }
++            }
++        }
++
++        private void ValidateMessageSignature()
++        {
++            if (MinimumBufferLength == 1) return;
++            ForeignKind[] required;
++            ForeignKind result;
++            switch (Export)
++            {
++                case "PeekMessageW": case "PeekMessageA":
++                    required = new[] { ForeignKind.OutBytes, ForeignKind.Handle, ForeignKind.U32, ForeignKind.U32, ForeignKind.U32 };
++                    result = ForeignKind.I32; break;
++                case "GetMessageW": case "GetMessageA":
++                    required = new[] { ForeignKind.OutBytes, ForeignKind.Handle, ForeignKind.U32, ForeignKind.U32 };
++                    result = ForeignKind.I32; break;
++                case "TranslateMessage":
++                    required = new[] { ForeignKind.InOutBytes };
++                    result = ForeignKind.I32; break;
++                default: // DispatchMessage returns pointer-sized LRESULT.
++                    required = new[] { ForeignKind.InOutBytes };
++                    result = ForeignKind.I64; break;
++            }
++            bool valid = Result == result && Parameters.Length == required.Length;
++            if (valid)
++                for (int i = 0; i < required.Length; i++) valid &= Parameters[i] == required[i];
++            if (!valid) throw Invalid("incorrect MSG signature for " + Export + ".");
++        }
++
+         private static readonly HashSet<string> Reserved = new HashSet<string>(
+             ("extern write writeln if else while for foreach do break continue function return import struct enum public private null true false " +
+              "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrSet arrGetString arrGetArray " +
+@@ -1482,6 +1527,7 @@ namespace STL.Compiler.Native
+                     for (int i = 0; i < required.Length; i++) valid &= signature.Parameters[i] == required[i];
+                 if (!valid) throw Invalid("dialogcallback requires the exact DialogBoxIndirectParamW signature (no owner).");
+             }
++            signature.ValidateMessageSignature();
+             return signature;
+         }
+ 
+@@ -1710,6 +1756,8 @@ namespace STL.Compiler.Native
+                         int length = mutableArray.Length();
+                         if (length < 1 || length > 1048576)
+                             throw new Exception("STL extern: byte buffer size out of range (1..1048576).");
++                        if (length < binding.Signature.MinimumBufferLength)
++                            throw new Exception("STL extern: MSG buffer requires at least 48 bytes on Windows x64.");
+                         mutableBytes = new byte[length];
+                         if (types[i] == ForeignKind.InOutBytes)
+                         {
+diff --git a/STL/Compiler/Native/README.md b/STL/Compiler/Native/README.md
+index 69b65e2..d367b87 100644
+--- a/STL/Compiler/Native/README.md
++++ b/STL/Compiler/Native/README.md
+@@ -422,3 +422,42 @@ The smoke test compiles both samples and tests invalid declarations and
+ callback signatures by default. On an interactive desktop, opt in to executing
+ the auto-closing test in both modes with `STL_TEST_DESKTOP_DIALOGS=1`. Do not
+ run the interactive manual sample in an unattended test runner.
++
++### Nonmodal windows and a message pump (experimental)
++
++`tests/NativeFfiMessageLoop.stl` creates an overlapped, nonmodal window using
++Windows' built-in STATIC class. It polls the queue with `PeekMessageW`,
++translates and dispatches each retrieved message, and updates the window title
++once per second using `SetTimer` and WM_TIMER. Closing the window stops the
++loop. Run this **compiled EXE** on an interactive desktop; the manual example
++is not intended to pump the host editor's UI thread.
++
++`tests/NativeFfiMessageLoopAuto.stl` creates a hidden window, posts a WM_APP+1
++message with wParam=42, retrieves and dispatches it, and destroys the window.
++The smoke suite compiles both examples by default. Set
++`STL_TEST_DESKTOP_MESSAGE_LOOP=1` to run the hidden test in both modes on
++Windows x64. The polling loop is bounded in the automated sample.
++
++For the following user32.dll exports both FFI paths now enforce the listed
++signature and a minimum buffer length of 48 bytes (Windows x64 MSG size).
++This prevents undersized buffers before entering the external function.
++
++| Export | Result | Parameters |
++| --- | --- | --- |
++| PeekMessageW/A | i32 | outbytes, handle, u32, u32, u32 |
++| GetMessageW/A | i32 | outbytes, handle, u32, u32 |
++| TranslateMessage | i32 | inoutbytes |
++| DispatchMessageW/A | i64 | inoutbytes |
++
++Allocate `newArray(48)` for PeekMessage/GetMessage. Check the return before
++reading the MSG; GetMessage returns -1 on error, 0 on WM_QUIT, and positive
++for a message. PeekMessage returns zero if no matching message is available.
++The message ID is a little-endian UINT at offset 8, and wParam starts at 16.
++Only dispatch MSG buffers obtained from Windows, not manually forged pointers.
++This restriction does not validate arbitrary FFI buffers or pointer contents.
++
++This example handles queued messages in STL, not all messages sent directly
++to a window procedure. The system class still provides WndProc. A custom
++window class, synchronous WM_COMMAND/WM_PAINT handling and long-lived
++callbacks require separate lifetime and reentrancy support. The examples
++remain PE32+ console executables with GUI windows, not GUI-subsystem binaries.
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 443bec6..578d3eb 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -391,12 +391,17 @@ namespace STL.Compiler.Native
+ 
+         // A temporary contiguous byte buffer is distinct from the tagged array.
+         // Both pointers remain rooted until the DLL returns and copy-back completes.
+-        public int PrepareForeignBuffer(int arraySlot, bool copyIn)
++        public int PrepareForeignBuffer(int arraySlot, bool copyIn, int minimumLength = 1)
+         {
+             LoadPointerRdx(arraySlot);
+             Emit(0x48, 0x8B, 0x0A); // mov rcx,[rdx] (length)
+             Emit(0x48, 0x83, 0xF9, 0x01); RuntimeCheck(0x83, "extern byte buffer size out of range (1..1048576)");
+             Emit(0x48, 0x81, 0xF9); Int32(1048576); RuntimeCheck(0x86, "extern byte buffer size out of range (1..1048576)");
++            if (minimumLength > 1)
++            {
++                Emit(0x48, 0x81, 0xF9); Int32(minimumLength); // cmp rcx, minimumLength
++                RuntimeCheck(0x83, "extern MSG buffer requires at least 48 bytes on Windows x64"); // jae
++            }
+             CallRaw(heapAllocate); // calloc-backed, untagged GC object
+             Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "extern byte buffer allocation failed");
+             int buffer = SaveRax();
+diff --git a/tests/NativeCompilerSmoke.ps1 b/tests/NativeCompilerSmoke.ps1
+index 6cb178c..86024c6 100644
+--- a/tests/NativeCompilerSmoke.ps1
++++ b/tests/NativeCompilerSmoke.ps1
+@@ -424,6 +424,32 @@ try {
+     if ($env:STL_TEST_DESKTOP_DIALOGS -eq '1') {
+         Test-StructureParity 'ffi-dialog-auto' $dialogAuto "1`n272`n42`n77"
+     }
++    # MSG uses 48 bytes on Windows x64; reject bad signatures and undersized arrays.
++    Test-Rejected 'ffi-msg-wrong-type' 'extern("badMsg","user32.dll","PeekMessageW","i32","handle","handle","u32","u32","u32")'
++    Test-Rejected 'ffi-msg-wrong-result' 'extern("badDispatch","user32.dll","DispatchMessageW","i32","inoutbytes")'
++    Test-Rejected 'ffi-msg-wrong-direction' 'extern("badTranslate","user32.dll","TranslateMessage","i32","outbytes")'
++    Test-Program 'ffi-msg-short-peek' 'extern("shortPeek","user32.dll","PeekMessageW","i32","outbytes","handle","u32","u32","u32") buf = newArray(47) shortPeek(buf,0,0,0,1)' 'STL runtime error: extern MSG buffer requires at least 48 bytes on Windows x64' 2
++    Test-Program 'ffi-msg-short-dispatch' 'extern("shortDispatch","user32.dll","DispatchMessageW","i64","inoutbytes") buf = newArray(1) shortDispatch(buf)' 'STL runtime error: extern MSG buffer requires at least 48 bytes on Windows x64' 2
++    $msgServiceType = $assembly.GetType('STL.Editor.StlExecutionService', $true)
++    $msgService = [Activator]::CreateInstance($msgServiceType, $true)
++    $msgShortSource = 'extern("interpreterShortMsg","user32.dll","PeekMessageW","i32","outbytes","handle","u32","u32","u32") msgShortBuf = newArray(47) interpreterShortMsg(msgShortBuf,0,0,0,1)'
++    $msgShortResult = $msgServiceType.GetMethod('Execute').Invoke($msgService, [object[]] @($msgShortSource, $temp, '<main>'))
++    if ($null -eq $msgShortResult.GetType().GetProperty('Error').GetValue($msgShortResult, $null) -or
++        $msgShortResult.GetType().GetProperty('Output').GetValue($msgShortResult, $null) -notlike '*MSG buffer requires at least 48 bytes*') {
++        throw 'ffi-msg-short-interpreter : expected the MSG size diagnostic'
++    }
++    Write-Host 'PASS ffi-msg-short-interpreter (rejected)'
++    $loopManual = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'NativeFfiMessageLoop.stl') -Raw
++    $loopAuto = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'NativeFfiMessageLoopAuto.stl') -Raw
++    foreach ($sample in @(@{Name='loop-manual';Source=$loopManual},@{Name='loop-auto';Source=$loopAuto})) {
++        $loopExe = Join-Path $temp ($sample.Name + '.exe')
++        $compile.Invoke($null, [object[]] @($sample.Source, $loopExe, $temp, $null)) | Out-Null
++        if (-not (Test-Path $loopExe)) { throw "Missing $($sample.Name) EXE" }
++        Write-Host "PASS $($sample.Name) (compile only)"
++    }
++    if ($env:STL_TEST_DESKTOP_MESSAGE_LOOP -eq '1') {
++        Test-StructureParity 'ffi-loop-auto' $loopAuto "1`n1`n32769`n42`n1`n1"
++    }
+     Write-Host 'Native compiler smoke tests passed.'
+ }
+ finally { Remove-Item $temp -Recurse -Force }
+diff --git a/tests/NativeFfiMessageLoop.stl b/tests/NativeFfiMessageLoop.stl
+new file mode 100644
+index 0000000..dfe3559
+--- /dev/null
++++ b/tests/NativeFfiMessageLoop.stl
+@@ -0,0 +1,61 @@
++// Interactive desktop demo. Run the compiled EXE, not inside the STL editor.
++// Uses the system STATIC window class; this is not a custom WndProc.
++extern("loopModule", "kernel32.dll", "GetModuleHandleW", "handle", "nullptr")
++extern("loopCreate", "user32.dll", "CreateWindowExW", "handle", "u32", "utf16", "utf16", "u32", "i32", "i32", "i32", "i32", "handle", "handle", "handle", "nullptr")
++extern("loopShow", "user32.dll", "ShowWindow", "i32", "handle", "i32")
++extern("loopExists", "user32.dll", "IsWindow", "i32", "handle")
++extern("loopDestroy", "user32.dll", "DestroyWindow", "i32", "handle")
++extern("loopTitle", "user32.dll", "SetWindowTextW", "i32", "handle", "utf16")
++extern("loopTimer", "user32.dll", "SetTimer", "handle", "handle", "handle", "u32", "nullptr")
++extern("loopKillTimer", "user32.dll", "KillTimer", "i32", "handle", "handle")
++extern("loopPeek", "user32.dll", "PeekMessageW", "i32", "outbytes", "handle", "u32", "u32", "u32")
++extern("loopTranslate", "user32.dll", "TranslateMessage", "i32", "inoutbytes")
++extern("loopDispatch", "user32.dll", "DispatchMessageW", "i64", "inoutbytes")
++extern("loopSleep", "kernel32.dll", "Sleep", "void", "u32")
++extern("loopQuit", "user32.dll", "PostQuitMessage", "void", "i32")
++
++function loopReadU32(bytes offset) {
++    return bytes[offset] + bytes[offset + 1] * 256 + bytes[offset + 2] * 65536 + bytes[offset + 3] * 16777216
++}
++
++loopWnd = loopCreate(0, "STATIC", "STL window", 13565952, 100, 100, 500, 280, 0, 0, loopModule(0), 0)
++if loopWnd == 0 {
++    writeln "Window creation failed"
++} else {
++    loopId = loopTimer(loopWnd, 1, 1000, 0)
++    if loopId == 0 {
++        writeln "Timer creation failed"
++    } else {
++        loopShow(loopWnd, 5)
++        loopMsg = newArray(48)
++        loopCount = 0
++        // Poll the target window instead of blocking in GetMessage after it closes.
++        while loopExists(loopWnd) != 0 {
++            if loopPeek(loopMsg, loopWnd, 0, 0, 1) != 0 {
++                loopCode = loopReadU32(loopMsg, 8)
++                if loopCode == 18 {
++                    // WM_QUIT belongs to the thread, not the window. Preserve it.
++                    loopExitCode = loopReadU32(loopMsg, 16)
++                    if loopExitCode >= 2147483648 { loopExitCode -= 4294967296 }
++                    loopQuit(loopExitCode)
++                    break
++                }
++                if loopCode == 275 {
++                    loopCount++
++                    loopTitle(loopWnd, "STL timer: " + loopCount)
++                }
++                loopTranslate(loopMsg)
++                loopDispatch(loopMsg)
++            } else {
++                loopSleep(10)
++            }
++        }
++        if loopExists(loopWnd) != 0 {
++            loopKillTimer(loopWnd, loopId)
++        }
++        writeln loopCount
++    }
++    if loopExists(loopWnd) != 0 {
++        loopDestroy(loopWnd)
++    }
++}
+diff --git a/tests/NativeFfiMessageLoopAuto.stl b/tests/NativeFfiMessageLoopAuto.stl
+new file mode 100644
+index 0000000..d74d1d0
+--- /dev/null
++++ b/tests/NativeFfiMessageLoopAuto.stl
+@@ -0,0 +1,41 @@
++// Hidden window + posted message. No manual interaction; opt-in desktop test.
++extern("autoLoopModule", "kernel32.dll", "GetModuleHandleW", "handle", "nullptr")
++extern("autoLoopCreate", "user32.dll", "CreateWindowExW", "handle", "u32", "utf16", "utf16", "u32", "i32", "i32", "i32", "i32", "handle", "handle", "handle", "nullptr")
++extern("autoLoopPost", "user32.dll", "PostMessageW", "i32", "handle", "u32", "handle", "handle")
++extern("autoLoopPeek", "user32.dll", "PeekMessageW", "i32", "outbytes", "handle", "u32", "u32", "u32")
++extern("autoLoopDispatch", "user32.dll", "DispatchMessageW", "i64", "inoutbytes")
++extern("autoLoopDestroy", "user32.dll", "DestroyWindow", "i32", "handle")
++extern("autoLoopSleep", "kernel32.dll", "Sleep", "void", "u32")
++extern("autoLoopQuit", "user32.dll", "PostQuitMessage", "void", "i32")
++
++function autoLoopRead(bytes offset) {
++    return bytes[offset] + bytes[offset + 1] * 256 + bytes[offset + 2] * 65536 + bytes[offset + 3] * 16777216
++}
++autoLoopWnd = autoLoopCreate(0, "STATIC", "STL hidden test", 0, 0, 0, 100, 100, 0, 0, autoLoopModule(0), 0)
++writeln autoLoopWnd != 0
++if autoLoopWnd != 0 {
++    writeln autoLoopPost(autoLoopWnd, 32769, 42, 0)
++    autoLoopBuf = newArray(48)
++    autoLoopFound = 0
++    for autoLoopTry = 0 autoLoopTry < 200 autoLoopTry++ {
++        if autoLoopPeek(autoLoopBuf, autoLoopWnd, 32769, 32769, 1) != 0 {
++            autoLoopCode = autoLoopRead(autoLoopBuf, 8)
++            if autoLoopCode == 18 {
++                autoLoopExit = autoLoopRead(autoLoopBuf, 16)
++                if autoLoopExit >= 2147483648 { autoLoopExit -= 4294967296 }
++                autoLoopQuit(autoLoopExit)
++                break
++            }
++            if autoLoopCode == 32769 {
++                writeln autoLoopCode
++                writeln autoLoopRead(autoLoopBuf, 16)
++                autoLoopDispatch(autoLoopBuf)
++                autoLoopFound = 1
++                break
++            }
++        }
++        autoLoopSleep(5)
++    }
++    writeln autoLoopFound
++    writeln autoLoopDestroy(autoLoopWnd)
++}

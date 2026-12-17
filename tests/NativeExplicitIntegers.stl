@@ -1,0 +1,33 @@
+// Shared interpreter/native integer subset. No comma argument separators.
+a = int8 10
+a = 100
+writeln a
+a = int32 5000000
+a += int8 100
+writeln a
+a = int64 a
+writeln a
+b = uint64 18446744073709551615
+writeln b
+b -= uint8 1
+writeln b
+writeln int64 -9223372036854775808
+writeln int64 9007199254740993 > int64 9007199254740992
+flag = uint1 0
+flag = true
+writeln flag
+if int64 1 writeln "true"
+if int64 0 writeln "unexpected"
+function echo(n) {
+    return n
+}
+writeln echo(uint64 18446744073709551615)
+writeln "exact=" + int64 9007199254740993
+writeln (int64 -7) / (int8 3)
+writeln (uint64 4294967296) * (uint8 2)
+writeln uint64 (9223372036854775808)
+c = int8 2
+while c < int8 4 {
+    c += int8 1
+}
+writeln c

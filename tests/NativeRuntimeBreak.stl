@@ -1,0 +1,20 @@
+function chooseBreak(flag) {
+    a = int8 4
+    i = 0
+    while i < 1 {
+        i += 1
+        if flag == 1 {
+            a = uint64 18446744073709551615
+            break
+        }
+        if flag == 2 {
+            a = float32 1.5
+            break
+        }
+    }
+    writeln a
+    return int32 0
+}
+chooseBreak(0)
+chooseBreak(1)
+chooseBreak(2)

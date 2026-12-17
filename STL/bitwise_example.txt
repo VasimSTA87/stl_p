@@ -1,8 +1,8 @@
 // Example: bitwise operators and shifts in STL
 
 public function main() {
-	a = 12
-	b = 5
+	a = int8 12
+	b = int8 5
 
 	writeln "Initial values"
 	writeln a

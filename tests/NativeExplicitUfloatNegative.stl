@@ -1,0 +1,2 @@
+a = ufloat32 0.5
+a -= float32 1

@@ -1,0 +1,555 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 9e70fe3..d947f51 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -45,7 +45,7 @@ namespace STL.Compiler.Native
+ 
+         private void InitializeNumber(string name, double value)
+         {
+-            int slot = emitter.NewSlot();
++            int slot = emitter.NewVariableSlot();
+             variables.Add(name, slot);
+             kinds.Add(name, ValueKind.Number);
+             assigned.Add(name);
+@@ -98,6 +98,7 @@ namespace STL.Compiler.Native
+                 if (!(child is FunctionDefineStatement)) EmitStatement(child);
+             emitter.EndFrame(true);
+             foreach (FunctionInfo info in functionOrder) EmitFunction(info);
++            emitter.EmitHeapRuntime();
+         }
+ 
+         private void EmitFunction(FunctionInfo info)
+@@ -112,7 +113,7 @@ namespace STL.Compiler.Native
+             var parameters = info.Definition.NativeParameters;
+             for (int i = 0; i < parameters.Count; i++)
+             {
+-                int slot = emitter.NewSlot();
++                int slot = emitter.NewVariableSlot();
+                 variables.Add(parameters[i], slot);
+                 kinds.Add(parameters[i], info.ParameterKinds[i]);
+                 assigned.Add(parameters[i]);
+@@ -382,7 +383,8 @@ namespace STL.Compiler.Native
+                 switch (call.NativeName)
+                 {
+                     case "newArray": return ValueKind.Array;
+-                    case "len": case "arrGet": case "arrSet": return ValueKind.Number;
++                    case "len": case "arrGet": case "arrSet":
++                    case "gcCollect": case "gcLiveBytes": return ValueKind.Number;
+                     default: throw new CompilerException("Native: unknown or unsupported function '" + call.NativeName + "'.", 0);
+                 }
+             }
+@@ -422,6 +424,14 @@ namespace STL.Compiler.Native
+             var args = call.NativeArguments;
+             switch (call.NativeName)
+             {
++                case "gcCollect":
++                    if (args.Count != 0) throw BuiltinArity(call.NativeName, 0);
++                    emitter.GcCollect();
++                    return ValueKind.Number;
++                case "gcLiveBytes":
++                    if (args.Count != 0) throw BuiltinArity(call.NativeName, 0);
++                    emitter.GcLiveBytes();
++                    return ValueKind.Number;
+                 case "newArray":
+                     if (args.Count == 1)
+                     {
+@@ -522,6 +532,16 @@ namespace STL.Compiler.Native
+         }
+ 
+         private void EmitStatement(Statement statement)
++        {
++            int first = emitter.SlotCount;
++            EmitStatementCore(statement);
++            // Blocks already clear their individual statements. Control-flow
++            // exits can leave temporary roots until the next join or return;
++            // that only conservatively retains a bounded number of objects.
++            if (!(statement is BlockStatement)) emitter.ClearTemporariesSince(first);
++        }
++
++        private void EmitStatementCore(Statement statement)
+         {
+             var block = statement as BlockStatement;
+             if (block != null)
+@@ -567,7 +587,7 @@ namespace STL.Compiler.Native
+                 int offset;
+                 if (!variables.TryGetValue(name, out offset))
+                 {
+-                    offset = emitter.NewSlot();
++                    offset = emitter.NewVariableSlot();
+                     variables.Add(name, offset);
+                 }
+                 emitter.StoreSlot(offset);
+@@ -615,6 +635,7 @@ namespace STL.Compiler.Native
+             {
+                 if (breakTargets.Count == 0)
+                     throw new CompilerException("Native MVP: break/continue outside a loop.", 0);
++                emitter.ClearTemporariesSince(0);
+                 emitter.Jump(statement is BreakStatement ? breakTargets.Peek() : continueTargets.Peek());
+                 return;
+             }
+@@ -630,7 +651,9 @@ namespace STL.Compiler.Native
+         {
+             var otherwise = new X64Emitter.Label();
+             var end = new X64Emitter.Label();
++            int firstConditionSlot = emitter.SlotCount;
+             RequireNumber(conditional.NativeCondition);
++            emitter.ClearTemporariesSince(firstConditionSlot);
+             emitter.JumpIfFalse(otherwise);
+             var before = CopyAssigned();
+             controlDepth++;
+@@ -658,7 +681,9 @@ namespace STL.Compiler.Native
+             if (!postTest)
+             {
+                 emitter.Mark(test);
++                int firstConditionSlot = emitter.SlotCount;
+                 RequireNumber(condition);
++                emitter.ClearTemporariesSince(firstConditionSlot);
+                 emitter.JumpIfFalse(end);
+             }
+             emitter.Mark(start);
+@@ -670,7 +695,9 @@ namespace STL.Compiler.Native
+             if (increment != null) EmitStatement(increment);
+             if (postTest)
+             {
++                int firstConditionSlot = emitter.SlotCount;
+                 RequireNumber(condition);
++                emitter.ClearTemporariesSince(firstConditionSlot);
+                 emitter.JumpIfFalse(end);
+                 emitter.Jump(start);
+             }
+diff --git a/STL/Compiler/Native/PeWriter.cs b/STL/Compiler/Native/PeWriter.cs
+index 75816c9..6909fdf 100644
+--- a/STL/Compiler/Native/PeWriter.cs
++++ b/STL/Compiler/Native/PeWriter.cs
+@@ -11,27 +11,34 @@ namespace STL.Compiler.Native
+     {
+         internal const int TextRva = 0x1000;
+         private const int ImportLookup = 40;
+-        internal const int PrintfIat = 104;
+-        internal const int ExitIat = 112;
+-        internal const int CallocIat = 120;
+-        internal const int StrlenIat = 128;
+-        internal const int MemcpyIat = 136;
+-        internal const int StrcmpIat = 144;
+-        internal const int SprintfIat = 152;
+-        private const int IatSize = 64;
+-        private const int PrintfName = 168;
+-        private const int ExitName = 178;
+-        private const int CallocName = 186;
+-        private const int StrlenName = 196;
+-        private const int MemcpyName = 206;
+-        private const int StrcmpName = 216;
+-        private const int SprintfName = 226;
+-        private const int DllName = 236;
+-        internal const int Format = 248;
+-        internal const int NewLineFormat = 256;
+-        internal const int StringFormat = 264;
+-        internal const int StringNewLineFormat = 268;
+-        internal const int DataSize = 288;
++        internal const int PrintfIat = 112;
++        internal const int ExitIat = 120;
++        internal const int CallocIat = 128;
++        internal const int StrlenIat = 136;
++        internal const int MemcpyIat = 144;
++        internal const int StrcmpIat = 152;
++        internal const int SprintfIat = 160;
++        internal const int FreeIat = 168;
++        private const int IatSize = 72;
++        private const int PrintfName = 184;
++        private const int ExitName = 196;
++        private const int CallocName = 208;
++        private const int StrlenName = 220;
++        private const int MemcpyName = 232;
++        private const int StrcmpName = 244;
++        private const int SprintfName = 256;
++        private const int FreeName = 268;
++        private const int DllName = 280;
++        internal const int Format = 296;
++        internal const int NewLineFormat = 304;
++        internal const int StringFormat = 312;
++        internal const int StringNewLineFormat = 316;
++        // Zero-initialized, process-local GC state in the writable data section.
++        internal const int GcFrames = 328;
++        internal const int GcObjects = 336;
++        internal const int GcLive = 344;
++        internal const int GcBudget = 352;
++        internal const int DataSize = 360;
+         private const int FileAlignment = 0x200;
+         private const int SectionAlignment = 0x1000;
+         private const int HeadersSize = 0x200;
+@@ -124,11 +131,11 @@ namespace STL.Compiler.Native
+                 w.Write(rva + DllName); w.Write(rva + PrintfIat);
+                 // The second import descriptor is all zeros.
+                 stream.Position = ImportLookup;
+-                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName })
++                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName })
+                     w.Write((ulong)(rva + name));
+                 w.Write(0UL);
+                 stream.Position = PrintfIat;
+-                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName })
++                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName })
+                     w.Write((ulong)(rva + name));
+                 w.Write(0UL);
+                 stream.Position = PrintfName; w.Write((ushort)0); AsciiZ(w, "printf");
+@@ -138,6 +145,7 @@ namespace STL.Compiler.Native
+                 stream.Position = MemcpyName; w.Write((ushort)0); AsciiZ(w, "memcpy");
+                 stream.Position = StrcmpName; w.Write((ushort)0); AsciiZ(w, "strcmp");
+                 stream.Position = SprintfName; w.Write((ushort)0); AsciiZ(w, "sprintf");
++                stream.Position = FreeName; w.Write((ushort)0); AsciiZ(w, "free");
+                 stream.Position = DllName; AsciiZ(w, "msvcrt.dll");
+                 stream.Position = Format; AsciiZ(w, "%.15g");
+                 stream.Position = NewLineFormat; AsciiZ(w, "%.15g\n");
+diff --git a/STL/Compiler/Native/README.md b/STL/Compiler/Native/README.md
+index dffc816..6311652 100644
+--- a/STL/Compiler/Native/README.md
++++ b/STL/Compiler/Native/README.md
+@@ -20,8 +20,8 @@ writeln b
+ ```
+ 
+ Expected output: `3`. No assembler, linker, Clang, LLVM, STL interpreter or .NET
+-runtime is required by the generated executable itself. It imports `printf`, `calloc`, `strlen`, `memcpy`, `strcmp`, `sprintf` and
+-`exit` from the Windows system library `msvcrt.dll`.
++runtime is required by the generated executable itself. It imports `printf`, `calloc`, `strlen`, `memcpy`, `strcmp`, `sprintf`,
++`free` and `exit` from the Windows system library `msvcrt.dll`.
+ 
+ ## Tests
+ 
+@@ -51,8 +51,8 @@ been executed on Windows during preparation of this patch.
+   `len(s)` counts UTF-16 code units, and `s[i]` returns a single BMP character
+   as a string; indices truncate toward zero. Selecting either surrogate of a
+   supplementary character or an invalid index exits with code 2. A string may
+-  contain up to 64 MiB of UTF-8 bytes; dynamic strings remain allocated until
+-  process exit. `len(number)` uses the CRT-formatted number. Embedded NUL,
++  contain up to 64 MiB of UTF-8 bytes; dynamic strings are tracked by the
++  native garbage collector. `len(number)` uses the CRT-formatted number. Embedded NUL,
+   repetition, indexed string assignment, numeric-left/string-right comparison,
+   and exact .NET locale formatting are not supported.
+ - Numeric comparisons (`== != < <= > >=`), eager logical `&& ||`, unary `!`,
+@@ -93,7 +93,7 @@ been executed on Windows during preparation of this patch.
+   program). For example, `function id(x) { return x }` accepts numbers,
+   strings and numeric arrays at different call sites. Arrays are passed by
+   reference; strings are immutable pointers. Returning a local heap array or
+-  string is safe until process exit. Every return in a specialization must
++  string is safe while it is reachable from an active root slot. Every return in a specialization must
+   have the same type, including implicit numeric zero if the function may
+   fall through. Return inference is conservative for loops and recursive
+   cycles need a concrete inferred return type. Uncalled functions are not
+@@ -110,16 +110,34 @@ been executed on Windows during preparation of this patch.
+   interpreter's numeric conversion. Invalid size/index, reading an unset
+   element or allocation failure prints a runtime error and exits with code 2.
+   Length is limited to 10,000,000 elements per array for this MVP.
+-  Arrays are allocated using the system CRT `calloc` on the heap and remain
+-  allocated until process exit, when Windows reclaims them. No per-array free,
+-  garbage collection or memory reuse yet; repeated allocations can exhaust
+-  memory. Elements use 16 bytes each plus an 8-byte header per array.
++  Arrays are allocated using the tracked native allocator (`calloc`/`free`).
++  Elements use 16 bytes each plus an 8-byte array header and 16-byte GC header.
+   Mixed or string elements, direct array output, multidimensional arrays,
+   append and foreach are not supported.
++- **Native heap collector (experimental).** All dynamic strings and numeric
++  arrays are tracked by a linked list with a 16-byte allocation header. Each
++  active STL function links its zero-initialized stack slots into a root-frame
++  chain; caller arguments, local variables and intermediate results survive
++  collection. At allocation safe points, the collector compares payload
++  pointers against those slots and frees unreachable blocks using CRT `free`.
++  Allocation pressure triggers a collection before the cumulative budget
++  reaches 8 MiB (each allocation is charged at least 128 KiB, so small-object
++  workloads collect about every 64 allocations). Statement temporaries are
++  cleared after use. This is a conservative, nonmoving, single-threaded
++  collector: numeric bit patterns matching pointers or still-present local
++  slots can retain otherwise unused objects. The collector does not yet scan
++  references embedded in heap objects; adding arrays of references or structs
++  requires extending it first. No manual free, finalizers or compacting GC.
++  `gcLiveBytes()` reports tracked allocated bytes (including headers, excluding
++  static literals and CRT overhead). `gcCollect()` forces collection and
++  returns the same statistic afterward. These two zero-argument diagnostics
++  are native-only and do not change the interpreter. The statistic is not the
++  Windows working-set size. The CRT may retain freed pages for reuse.
+ - Modules, graphics, simulated registers and bitwise operations remain unsupported. Unsupported nodes produce an error,
+   rather than fallback execution.
+ - Each variable and binary expression uses a stack slot. The stack frame is
+-  limited to 4088 bytes to avoid the need for stack probing.
++  limited to 4088 bytes to avoid the need for stack probing (including 32 bytes
++  shadow space and 16 bytes root metadata).
+ - Fixed image base, NX enabled; relocations/ASLR and optimization are future work.
+ - Errors from the backend lack individual AST source locations for now.
+ - Existing parser limitations are inherited. This backend does not change its
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index db29707..f241655 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -14,6 +14,12 @@ namespace STL.Compiler.Native
+         private readonly List<BranchFixup> branches = new List<BranchFixup>();
+         private int slots;
+         private int frameStart = -1;
++        private int frameBoundFixup;
++        private bool registerFrame;
++        private readonly HashSet<int> persistentSlots = new HashSet<int>();
++        private readonly Label heapAllocate = new Label();
++        private readonly Label heapCollect = new Label();
++        private const int SlotBase = 48; // shadow space + 16-byte root frame header
+         private readonly List<Frame> frames = new List<Frame>();
+ 
+         internal sealed class Frame
+@@ -145,13 +151,34 @@ namespace STL.Compiler.Native
+ 
+         public X64Emitter() { BeginFrame(); }
+ 
+-        public void BeginFrame()
++        public void BeginFrame(bool roots = true)
+         {
+             if (frameStart >= 0) throw new InvalidOperationException("Previous frame is open.");
+             frameStart = code.Count;
+             slots = 0;
++            persistentSlots.Clear();
++            registerFrame = roots;
+             Emit(0x48, 0x81, 0xEC); // sub rsp, imm32
+             Int32(0);
++            if (roots)
++            {
++                // Root frame header: previous header, exclusive end of slots.
++                // Preserve RCX (private ABI argument pointer) and all nonvolatile registers.
++                Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcFrames);
++                Emit(0x48, 0x89, 0x44, 0x24, 0x20); // mov [rsp+32], rax
++                Emit(0x4C, 0x8D, 0x94, 0x24); // lea r10, [rsp+frameSize]
++                frameBoundFixup = code.Count; Int32(0);
++                Emit(0x4C, 0x89, 0x54, 0x24, 0x28); // mov [rsp+40], r10
++                Emit(0x48, 0x8D, 0x44, 0x24, 0x30); // lea rax, [rsp+48]
++                var clear = new Label(); var done = new Label();
++                Mark(clear);
++                Emit(0x4C, 0x39, 0xD0); JumpCondition(0x83, done); // cmp rax,r10; jae
++                Emit(0x48, 0xC7, 0x00); Int32(0); // mov qword [rax],0
++                Emit(0x48, 0x83, 0xC0, 0x08); Jump(clear);
++                Mark(done);
++                Emit(0x48, 0x8D, 0x44, 0x24, 0x20);
++                Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcFrames);
++            }
+         }
+ 
+         // Private STL ABI: RCX points to consecutive 64-bit argument words
+@@ -179,9 +206,16 @@ namespace STL.Compiler.Native
+         public void EndFrame(bool entryPoint)
+         {
+             if (frameStart < 0) throw new InvalidOperationException("No open frame.");
+-            int required = 32 + slots * 8;
++            int required = SlotBase + slots * 8;
+             int frameSize = ((required + 8 + 15) & ~15) - 8;
+             Patch32(frameStart + 3, frameSize);
++            if (registerFrame)
++            {
++                Patch32(frameBoundFixup, frameSize);
++                // Restore previous root frame without changing the XMM0 result.
++                Emit(0x48, 0x8B, 0x44, 0x24, 0x20);
++                Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcFrames);
++            }
+             if (entryPoint)
+             {
+                 Emit(0x31, 0xC9); // xor ecx, ecx
+@@ -201,14 +235,35 @@ namespace STL.Compiler.Native
+ 
+         public int NewSlot()
+         {
+-            // The first 32 bytes are the Windows x64 outgoing shadow space.
+-            int offset = 32 + slots * 8;
++            // Shadow space and GC root header are not expression slots.
++            int offset = SlotBase + slots * 8;
+             if (offset + 8 > 4088)
+                 throw new CompilerException("Native MVP: stack frame limit exceeded.", 0);
+             slots++;
+             return offset;
+         }
+ 
++        public int NewVariableSlot()
++        {
++            int offset = NewSlot();
++            persistentSlots.Add(offset);
++            return offset;
++        }
++
++        public int SlotCount { get { return slots; } }
++
++        // Release expression temporaries when their enclosing statement ends.
++        // MOV does not modify flags or the XMM0 expression result.
++        public void ClearTemporariesSince(int first)
++        {
++            for (int i = first; i < slots; i++)
++            {
++                int offset = SlotBase + i * 8;
++                if (persistentSlots.Contains(offset)) continue;
++                Emit(0x48, 0xC7, 0x84, 0x24); Int32(offset); Int32(0);
++            }
++        }
++
+         public void LoadNumber(double value)
+         {
+             Emit(0x48, 0xB8); // mov rax, imm64
+@@ -294,8 +349,7 @@ namespace STL.Compiler.Native
+             RuntimeCheck(0x86, "array size out of range (0..10000000)"); // jbe
+             Emit(0x48, 0xC1, 0xE0, 0x04); // shl rax, 4
+             Emit(0x48, 0x8D, 0x48, 0x08); // lea rcx, [rax+8]
+-            Emit(0xBA); Int32(1); // mov edx, 1
+-            Emit(0xFF, 0x15); DataReference(PeWriter.CallocIat);
++            CallRaw(heapAllocate);
+             Emit(0x48, 0x85, 0xC0); // test rax, rax
+             RuntimeCheck(0x85, "array allocation failed"); // jnz
+             Emit(0x48, 0x89, 0xC2); // mov rdx, rax
+@@ -367,15 +421,125 @@ namespace STL.Compiler.Native
+             Emit(0xFF, 0x15); DataReference(address);
+         }
+ 
+-        // RCX = byte count. calloc(count,1) returns an owned, zeroed buffer.
++        // RCX = byte count. The tracked allocator returns a zeroed buffer.
+         private void AllocateString()
+         {
+-            Emit(0xBA); Int32(1); // mov edx, 1
+-            CallImport(PeWriter.CallocIat);
++            CallRaw(heapAllocate);
+             Emit(0x48, 0x85, 0xC0); // test rax, rax
+             RuntimeCheck(0x85, "string allocation failed");
+         }
+ 
++        private void CallRaw(Label target)
++        {
++            Emit(0xE8); BranchReference(target);
++        }
++
++        private void RaxToNumber()
++        {
++            Emit(0xF2, 0x48, 0x0F, 0x2A, 0xC0); // cvtsi2sd xmm0, rax
++        }
++
++        public void GcLiveBytes()
++        {
++            Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcLive);
++            RaxToNumber();
++        }
++
++        public void GcCollect()
++        {
++            CallRaw(heapCollect);
++            RaxToNumber();
++        }
++
++        // Managed allocation header: next (8 bytes), total allocated size (8).
++        // Payload begins at +16. Literal strings are static and never tracked.
++        // Current heap objects contain no managed references: numeric arrays and
++        // immutable UTF-8 strings. Thus exact payload matches in root slots are
++        // sufficient for reachability. Numeric bits may conservatively keep an
++        // object alive; they are never dereferenced as a pointer.
++        public void EmitHeapRuntime()
++        {
++            EmitAllocator();
++            EmitCollector();
++        }
++
++        private void EmitAllocator()
++        {
++            Mark(heapAllocate);
++            BeginFrame(false); // helper locals are not STL roots
++            int size = NewSlot(); int charge = NewSlot();
++            var useSize = new Label(); var allocate = new Label(); var done = new Label();
++            Emit(0x48, 0x89, 0x8C, 0x24); Int32(size); // requested bytes
++            Emit(0x48, 0x89, 0xC8); // mov rax, rcx
++            Emit(0x48, 0x3D); Int32(131072); JumpCondition(0x83, useSize);
++            Emit(0xB8); Int32(131072); // at least one collection per 64 small allocations
++            Mark(useSize);
++            Emit(0x48, 0x89, 0x84, 0x24); Int32(charge);
++            Emit(0x48, 0x03, 0x05); DataReference(PeWriter.GcBudget);
++            Emit(0x48, 0x3D); Int32(8388608); JumpCondition(0x82, allocate);
++            CallRaw(heapCollect);
++            Mark(allocate);
++            LoadPointerRcx(size);
++            Emit(0x48, 0x83, 0xC1, 0x10); // add rcx,16
++            Emit(0xBA); Int32(1);
++            CallImport(PeWriter.CallocIat);
++            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, done);
++            Emit(0x48, 0x8B, 0x0D); DataReference(PeWriter.GcObjects);
++            Emit(0x48, 0x89, 0x08); // [rax] = previous allocation
++            LoadPointerRcx(size);
++            Emit(0x48, 0x83, 0xC1, 0x10);
++            Emit(0x48, 0x89, 0x48, 0x08); // [rax+8] = size + header
++            Emit(0x48, 0x01, 0x0D); DataReference(PeWriter.GcLive);
++            Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcObjects);
++            LoadPointerRcx(charge);
++            Emit(0x48, 0x01, 0x0D); DataReference(PeWriter.GcBudget);
++            Emit(0x48, 0x83, 0xC0, 0x10); // return payload, not allocation header
++            Mark(done);
++            EndFrame(false);
++        }
++
++        private void EmitCollector()
++        {
++            Mark(heapCollect);
++            BeginFrame(false);
++            int link = NewSlot();
++            var next = new Label(); var frame = new Label(); var scan = new Label();
++            var nextFrame = new Label(); var live = new Label(); var dead = new Label(); var done = new Label();
++            Emit(0x48, 0x8D, 0x05); DataReference(PeWriter.GcObjects);
++            Emit(0x48, 0x89, 0x84, 0x24); Int32(link); // pointer to link being examined
++            Mark(next);
++            Emit(0x48, 0x8B, 0x84, 0x24); Int32(link);
++            Emit(0x48, 0x8B, 0x08); // rcx = allocation header
++            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, done);
++            Emit(0x48, 0x8D, 0x51, 0x10); // rdx = payload
++            Emit(0x4C, 0x8B, 0x05); DataReference(PeWriter.GcFrames);
++            Mark(frame);
++            Emit(0x4D, 0x85, 0xC0); JumpCondition(0x84, dead);
++            Emit(0x4D, 0x8D, 0x48, 0x10); // r9 = first root slot
++            Emit(0x4D, 0x8B, 0x50, 0x08); // r10 = exclusive end
++            Mark(scan);
++            Emit(0x4D, 0x39, 0xD1); JumpCondition(0x83, nextFrame);
++            Emit(0x49, 0x39, 0x11); JumpCondition(0x84, live); // cmp [r9],rdx
++            Emit(0x49, 0x83, 0xC1, 0x08); Jump(scan);
++            Mark(nextFrame);
++            Emit(0x4D, 0x8B, 0x00); Jump(frame); // previous frame
++            Mark(live);
++            Emit(0x48, 0x89, 0x8C, 0x24); Int32(link); // next link is header->next
++            Jump(next);
++            Mark(dead);
++            Emit(0x48, 0x8B, 0x11); // rdx = header->next
++            Emit(0x48, 0x89, 0x10); // unlink before free
++            Emit(0x48, 0x8B, 0x51, 0x08);
++            Emit(0x48, 0x29, 0x15); DataReference(PeWriter.GcLive);
++            CallImport(PeWriter.FreeIat); // RCX = header; never free a literal
++            Jump(next);
++            Mark(done);
++            Emit(0x31, 0xC0);
++            Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcBudget);
++            Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcLive);
++            EndFrame(false);
++        }
++
+         public void NumberToString()
+         {
+             int number = NewSlot();
+diff --git a/tests/NativeCompilerSmoke.ps1 b/tests/NativeCompilerSmoke.ps1
+index 2abed74..e2b7326 100644
+--- a/tests/NativeCompilerSmoke.ps1
++++ b/tests/NativeCompilerSmoke.ps1
+@@ -172,6 +172,26 @@ try {
+     Test-Rejected 'typed-array-as-number' 'function f(x) { return x * 2 } a = f(newArray(2))'
+     Test-Rejected 'typed-unresolved-cycle' 'function f(x) { return f(x) } writeln f(1)'
+     Test-Rejected 'typed-global-read' 's = "global" function f() { return s } writeln f()'
++    Test-Program 'gc-empty' 'writeln gcLiveBytes() writeln gcCollect()' "0`n0"
++    Test-Program 'gc-static-literal' 's = "static" writeln gcCollect() writeln s' "0`nstatic"
++    Test-Program 'gc-array-release' 'a = newArray(3) writeln gcLiveBytes() a = 0 writeln gcCollect()' "72`n0"
++    Test-Program 'gc-array-alias' 'a = newArray(4, 5) b = a a = 0 writeln gcCollect() writeln b[1] b = 0 writeln gcCollect()' "56`n5`n0"
++    Test-Program 'gc-string-release' 's = "ab" + "cd" writeln gcLiveBytes() writeln s s = 0 writeln gcCollect()' "21`nabcd`n0"
++    Test-Program 'gc-discarded-result' 'writeln "a" + "b" writeln gcCollect()' "ab`n0"
++    Test-Program 'gc-live-array' 'a = newArray(2, 3) gcCollect() a[1] = 8 writeln a[1]' '8'
++    Test-Program 'gc-live-string' 's = "abc" + "def" gcCollect() writeln s[4] writeln s' "e`nabcdef"
++    Test-Program 'gc-caller-root' 'function collect() { gcCollect() return 1 } a = newArray(7, 8) writeln collect() writeln a[1]' "1`n8"
++    Test-Program 'gc-argument-root' 'function collect() { gcCollect() return 3 } function f(a n) { gcCollect() return a[0] + n } writeln f(newArray(4, 5), collect()) writeln gcCollect()' "7`n0"
++    Test-Program 'gc-intermediate-root' 'function f() { gcCollect() return "z" } writeln ("a" + "b") + f() writeln gcCollect()' "abz`n0"
++    Test-Program 'gc-return-root' 'function f() { return "x" + "y" } s = f() gcCollect() writeln s s = 0 writeln gcCollect()' "xy`n0"
++    Test-Program 'gc-return-array' 'function f() { return newArray(2, 6) } a = f() gcCollect() writeln a[1] a = 0 writeln gcCollect()' "6`n0"
++    Test-Program 'gc-recursive-root' 'function f(n) { a = newArray(n, n + 1) if n > 0 { x = f(n - 1) } else { x = 0 } gcCollect() return a[1] + x } writeln f(8) writeln gcCollect()' "45`n0"
++    Test-Program 'gc-auto-array-pressure' 'a = newArray(0) for i = 0 i < 100 i++ { a = newArray(100000) a[0] = i } writeln gcLiveBytes() < 10000000 writeln a[0] a = 0 writeln gcCollect()' "1`n99`n0"
++    Test-Program 'gc-auto-string-pressure' 's = "" for i = 0 i < 300 i++ { s += "x" } writeln len(s) writeln gcLiveBytes() < 100000 s = 0 writeln gcCollect()' "300`n1`n0"
++    Test-Program 'gc-continue-break' 's = "" for i = 0 i < 100 i++ { s += "x" if i < 50 { continue } break } writeln len(s) s = 0 writeln gcCollect()' "51`n0"
++    Test-Program 'gc-condition-temporary' 'if ("a" + "b") == "ab" { writeln gcCollect() }' '0'
++    Test-Rejected 'gc-invalid-arity' 'writeln gcCollect(1)'
++    Test-Rejected 'gc-live-invalid-arity' 'writeln gcLiveBytes(1)'
+     Write-Host 'Native compiler smoke tests passed.'
+ }
+ finally { Remove-Item $temp -Recurse -Force }

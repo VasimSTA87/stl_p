@@ -1,0 +1,4 @@
+a = int8 10
+b = 5000000
+a = b
+writeln "unexpected"

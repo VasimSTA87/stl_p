@@ -1,0 +1,9 @@
+// Uses the Windows system CRT, no custom DLL needed.
+extern("absExact" "msvcrt.dll" "abs" "int32" "int32")
+a = int8 -10
+flag = 1
+if flag {
+    a = int64 -5000000
+}
+writeln absExact(a)
+writeln absExact(a + int8 1)

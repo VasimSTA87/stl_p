@@ -1,0 +1,8 @@
+a = int8 120
+b = int8 10
+flag = 0
+if flag {
+    a = int64 5000000
+    b = int64 1000000
+}
+a += b

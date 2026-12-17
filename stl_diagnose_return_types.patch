@@ -1,0 +1,40 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 05726e5..fad76aa 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -668,7 +668,7 @@ namespace STL.Compiler.Native
+                         locals.Add(info.Definition.NativeParameters[j], info.ParameterKinds[j]);
+                     InferStatement(info.Definition.NativeBody, locals, info);
+                     if (CanFallThrough(info.Definition.NativeBody))
+-                        MergeReturn(info, ValueKind.Number);
++                        MergeReturn(info, ValueKind.Number, true);
+                 }
+             } while (inferenceChanged);
+             foreach (FunctionInfo info in functionOrder)
+@@ -712,7 +712,7 @@ namespace STL.Compiler.Native
+                 ParameterKinds = new[] { ValueKind.Number }
+             };
+             compiler.InferStatement(worker.NumericWorkerBody, locals, info);
+-            if (CanFallThrough(worker.NumericWorkerBody)) compiler.MergeReturn(info, ValueKind.Number);
++            if (CanFallThrough(worker.NumericWorkerBody)) compiler.MergeReturn(info, ValueKind.Number, true);
+             if (info.ReturnKind != ValueKind.Number)
+                 throw new CompilerException("STL parallel worker must return a number.", 0);
+             // Emission also catches unsupported operators, illegal break/continue
+@@ -774,12 +774,15 @@ namespace STL.Compiler.Native
+         private static ValueKind[] DialogParameterKinds()
+         { return new[] { ValueKind.Number, ValueKind.Number, ValueKind.Number, ValueKind.Number }; }
+ 
+-        private void MergeReturn(FunctionInfo info, ValueKind? kind)
++        private void MergeReturn(FunctionInfo info, ValueKind? kind, bool implicitZero = false)
+         {
+             if (!kind.HasValue) return;
+             if (info.ReturnKind.HasValue && info.ReturnKind.Value != kind.Value)
+                 throw new CompilerException("Native: inconsistent return types in '" +
+-                    info.Definition.NativeName + "' (including implicit zero).", 0);
++                    info.Definition.NativeName + "': inferred " + info.ReturnKind.Value +
++                    ", encountered " + kind.Value + (implicitZero ?
++                    " (implicit zero: execution may reach the end of the function)." :
++                    " (explicit return)."), 0);
+             if (!info.ReturnKind.HasValue)
+             {
+                 info.ReturnKind = kind;

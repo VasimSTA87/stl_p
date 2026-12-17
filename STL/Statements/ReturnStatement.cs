@@ -9,6 +9,8 @@ namespace STL.Statements
         private readonly Expression expression;
         private Value result;
 
+        internal Expression NativeExpression { get { return expression; } }
+
         public ReturnStatement(Expression expression)
         {
             this.expression = expression;

@@ -1,0 +1,2 @@
+a = float64 2
+if a writeln "failed"

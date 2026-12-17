@@ -1,0 +1,18 @@
+text = "keep" + " me"
+values = newArray(int8 10 20 30)
+flag = uint1 1
+small = float16 0.125
+struct Sample {
+    value = uint64 9007199254740993
+    name = "keep" + " field"
+}
+gcCollect()
+writeln text
+writeln values[2]
+writeln flag
+writeln small
+writeln Sample.value
+writeln Sample.name
+text = int8 12
+gcCollect()
+writeln text

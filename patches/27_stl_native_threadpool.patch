@@ -1,0 +1,290 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 03c9774..e301a97 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -42,7 +42,7 @@ namespace STL.Compiler.Native
+         private ForeignSignature windowModule, windowDefault;
+         private readonly Dictionary<string, X64Emitter.Label> parallelEntries =
+             new Dictionary<string, X64Emitter.Label>(StringComparer.Ordinal);
+-        private ForeignSignature createThread, waitThread, closeThread;
++        private ForeignSignature createWork, submitWork, waitWork, closeWork;
+         private readonly Dictionary<string, X64Emitter.Label> parallelMapEntries =
+             new Dictionary<string, X64Emitter.Label>(StringComparer.Ordinal);
+ 
+@@ -59,12 +59,14 @@ namespace STL.Compiler.Native
+         private void PrepareParallelImports()
+         {
+             if (parallelEntries.Count == 0) return;
+-            createThread = new ForeignSignature { Alias = "<parallel-create>", Library = "kernel32.dll", Export = "CreateThread" };
+-            waitThread = new ForeignSignature { Alias = "<parallel-wait>", Library = "kernel32.dll", Export = "WaitForSingleObject" };
+-            closeThread = new ForeignSignature { Alias = "<parallel-close>", Library = "kernel32.dll", Export = "CloseHandle" };
+-            foreignOrder.Add(createThread);
+-            foreignOrder.Add(waitThread);
+-            foreignOrder.Add(closeThread);
++            createWork = new ForeignSignature { Alias = "<parallel-create>", Library = "kernel32.dll", Export = "CreateThreadpoolWork" };
++            submitWork = new ForeignSignature { Alias = "<parallel-submit>", Library = "kernel32.dll", Export = "SubmitThreadpoolWork" };
++            waitWork = new ForeignSignature { Alias = "<parallel-wait>", Library = "kernel32.dll", Export = "WaitForThreadpoolWorkCallbacks" };
++            closeWork = new ForeignSignature { Alias = "<parallel-close>", Library = "kernel32.dll", Export = "CloseThreadpoolWork" };
++            foreignOrder.Add(createWork);
++            foreignOrder.Add(submitWork);
++            foreignOrder.Add(waitWork);
++            foreignOrder.Add(closeWork);
+         }
+ 
+         private void PrepareWindowImports()
+@@ -896,7 +898,7 @@ namespace STL.Compiler.Native
+                     int mapInput = emitter.NewSlot(); emitter.StoreSlot(mapInput);
+                     emitter.ArrayLength(); emitter.NewArray();
+                     int mapOutput = emitter.NewSlot(); emitter.StoreSlot(mapOutput);
+-                    emitter.ParallelMap(parallelMapEntries[mapWorker], createThread, waitThread, closeThread,
++                    emitter.ParallelMap(parallelMapEntries[mapWorker], createWork, submitWork, waitWork, closeWork,
+                         mapInput, mapOutput, workerCount);
+                     emitter.LoadSlot(mapOutput); return ValueKind.Array;
+                 case "parallelPair":
+@@ -909,7 +911,7 @@ namespace STL.Compiler.Native
+                     RequireNumber(args[1]); emitter.StoreSlot(firstInput);
+                     RequireNumber(args[2]); emitter.StoreSlot(secondInput);
+                     emitter.ParallelPair(parallelEntries[worker], specializations[Signature(worker, new[] { ValueKind.Number })].Entry,
+-                        createThread, waitThread, closeThread, firstInput, secondInput, secondResult);
++                        createWork, submitWork, waitWork, closeWork, firstInput, secondInput, secondResult);
+                     // The worker is joined. Only the original thread allocates the result.
+                     emitter.LoadNumber(2); emitter.NewArray();
+                     int pairArray = emitter.NewSlot(); emitter.StoreSlot(pairArray);
+diff --git a/STL/Compiler/Native/README.md b/STL/Compiler/Native/README.md
+index 8602a73..f23e183 100644
+--- a/STL/Compiler/Native/README.md
++++ b/STL/Compiler/Native/README.md
+@@ -639,8 +639,8 @@ selection is a manual test, not an unattended smoke test.
+ ### Experimental native parallel numeric computation
+ 
+ `parallelPair("worker", a, b)` calls a named one-argument numeric STL
+-function twice, once on a new Windows thread and once on the original
+-thread. It waits for the worker to finish, closes the thread handle, and
++function twice, once in the default Windows thread pool and once on the original
++thread. It waits for the callback to finish, releases the work object, and
+ returns a two-element array in input order. The function name must be a
+ literal. The worker may use only numeric literals, local variables,
+ arithmetic/comparisons, assignments, loops, branches and return; no calls
+@@ -649,12 +649,13 @@ The compiler checks this restriction and definite assignment before emission.
+ Only the verified numeric specialization omits GC root registration. Both
+ computations have separate stacks; the context is two words in the caller
+ frame and survives until join. Only the original thread allocates the result.
+-CreateThread/WaitForSingleObject/CloseHandle are imported only when needed.
+-Errors in these APIs terminate the process with the native runtime diagnostic.
++CreateThreadpoolWork/SubmitThreadpoolWork/WaitForThreadpoolWorkCallbacks/
++CloseThreadpoolWork are imported only when needed. Allocation failure terminates
++the process with the native runtime diagnostic; the other APIs return void.
+ 
+ This is fork/join, not general STL multithreading: no detached tasks, locks,
+ shared mutable values, cancellation, or parallel GC. A nonterminating worker
+-prevents completion. Small tasks may run slower because of OS thread overhead.
++prevents completion. Small tasks may run slower because of scheduling overhead.
+ The interpreter rejects this primitive explicitly. See
+ `tests/NativeParallelPair.stl` and `tests/NativeCompilerSmoke.ps1`.
+ 
+@@ -664,14 +665,17 @@ The interpreter rejects this primitive explicitly. See
+ order, preserving the input. The worker must meet the same numeric-only
+ restrictions as `parallelPair`. The third argument is a literal integer
+ 1..8, including the owner thread. All cells must be initialized numbers;
+-empty arrays return immediately. Before launching threads, the owner
++empty arrays return immediately. Before submitting work, the owner
+ allocates the output, roots both arrays, and validates every input tag.
+ Workers process disjoint index stripes (`i`, `i+count`, ...); they read the
+ input and write only their own output cells. No heap operations or GC
+-occur until every thread joins and its handle is closed. One worker runs
++occur until every callback finishes and its work object is closed. One worker runs
+ on the owner thread. A count of 1 runs serially without an OS thread.
+ 
+-This is a scoped worker team, not a persistent thread pool or shared-memory
+-API. Nonterminating functions block the entire operation. For small arrays,
+-thread overhead may exceed any gain. The interpreter explicitly rejects
++The default process thread pool is managed by Windows and can reuse threads
++across calls. Individual work objects and contexts remain scoped to each
++invocation. The count is a maximum number of logical worker stripes, not a
++guarantee of physical concurrency: Windows schedules the callbacks. No shared
++mutable STL state or asynchronous tasks are exposed. Nonterminating functions
++block the entire operation. Small arrays may not benefit from scheduling. The interpreter explicitly rejects
+ `parallelMap`. See `tests/NativeParallelMap.stl` and the smoke suite.
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 7d9be41..057c2d9 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -523,51 +523,62 @@ namespace STL.Compiler.Native
+             Mark(done);
+         }
+ 
+-        // One numeric-only worker runs on a fresh OS thread, the other on
+-        // the original thread. Context is two adjacent binary64 words in the
+-        // caller frame; it stays alive until the successful infinite wait.
+-        public void ParallelPair(Label thunk, Label target, ForeignSignature create, ForeignSignature wait,
+-            ForeignSignature close, int firstInput, int secondInput, int secondResult)
+-        {
+-            int thread = NewSlot();
+-            Emit(0x31, 0xC9); // lpThreadAttributes = NULL
+-            Emit(0x31, 0xD2); // dwStackSize = 0 (default)
+-            Emit(0x4C, 0x8D, 0x05); BranchReference(thunk); // lea r8,[rip+worker]
+-            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(firstInput); // lea r9,[rsp+context]
+-            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0); // dwCreationFlags
+-            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0); // lpThreadId = NULL
++        // Use the process's default Windows thread pool. The work object is
++        // scoped to this invocation; the OS owns and can reuse worker threads.
++        private void CreateParallelWork(Label thunk, ForeignSignature create, int context, int work)
++        {
++            Emit(0x48, 0x8D, 0x0D); BranchReference(thunk); // lea rcx,[rip+callback]
++            Emit(0x48, 0x8D, 0x94, 0x24); Int32(context); // lea rdx,[rsp+context]
++            Emit(0x45, 0x31, 0xC0); // xor r8d,r8d (default environment)
+             CallImport(create.IatOffset);
+-            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "parallelPair: CreateThread failed");
+-            RaxToValue(); StoreSlot(thread);
++            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "parallel: CreateThreadpoolWork failed");
++            RaxToValue(); StoreSlot(work); // preserve raw pointer bits, not a numeric handle
++        }
++
++        private void SubmitParallelWork(ForeignSignature submit, int work)
++        {
++            LoadPointerRcx(work); CallImport(submit.IatOffset);
++        }
++
++        private void JoinParallelWork(ForeignSignature wait, ForeignSignature close, int work)
++        {
++            LoadPointerRcx(work); Emit(0x31, 0xD2); // FALSE: never cancel queued work
++            CallImport(wait.IatOffset); // void return; do not inspect EAX
++            LoadPointerRcx(work); CallImport(close.IatOffset); // void return
++            Emit(0x48, 0xC7, 0x84, 0x24); Int32(work); Int32(0);
++        }
++
++        // One numeric-only worker runs in the OS pool, the other on the
++        // original thread. Context stays alive until all callbacks finish.
++        public void ParallelPair(Label thunk, Label target, ForeignSignature create, ForeignSignature submit,
++            ForeignSignature wait, ForeignSignature close, int firstInput, int secondInput, int secondResult)
++        {
++            int work = NewSlot();
++            CreateParallelWork(thunk, create, firstInput, work);
++            SubmitParallelWork(submit, work);
+             Call(target, secondInput); StoreSlot(secondResult);
+-            LoadPointerRcx(thread);
+-            Emit(0xBA); Int32(-1); // INFINITE
+-            CallImport(wait.IatOffset);
+-            Emit(0x85, 0xC0); RuntimeCheck(0x84, "parallelPair: WaitForSingleObject failed");
+-            LoadPointerRcx(thread);
+-            CallImport(close.IatOffset);
+-            Emit(0x85, 0xC0); RuntimeCheck(0x85, "parallelPair: CloseHandle failed");
++            JoinParallelWork(wait, close, work);
+         }
+ 
+-        // DWORD WINAPI worker(void* context). No root registration, no shared
+-        // heap, no CRT, no interpreter state: only the verified numeric body.
++        // VOID CALLBACK worker(PTP_CALLBACK_INSTANCE, void* context, PTP_WORK).
++        // No root registration, shared heap, CRT or interpreter state.
+         public void EmitParallelWorker(Label thunk, Label target)
+         {
+             Mark(thunk); BeginFrame(false);
+             int context = NewSlot();
+-            Emit(0x48, 0x89, 0x8C, 0x24); Int32(context); // save RCX across call
+-            CallRaw(target); // RCX already points to first argument word
++            Emit(0x48, 0x89, 0xD1); // mov rcx,rdx: private STL ABI argument pointer
++            Emit(0x48, 0x89, 0x8C, 0x24); Int32(context);
++            CallRaw(target);
+             Emit(0x48, 0x8B, 0x84, 0x24); Int32(context);
+             Emit(0xF2, 0x0F, 0x11, 0x40, 0x08); // movsd [rax+8],xmm0
+-            Emit(0x31, 0xC0); // DWORD thread exit code 0
+             EndFrame(false);
+         }
+ 
+         // Validate the entire input on the owner thread before publishing any
+         // context. No GC, allocation or STL state changes while workers run.
+         // Each context holds [input pointer, output pointer, index, stride].
+-        public void ParallelMap(Label thunk, ForeignSignature create, ForeignSignature wait,
+-            ForeignSignature close, int input, int output, int count)
++        public void ParallelMap(Label thunk, ForeignSignature create, ForeignSignature submit,
++            ForeignSignature wait, ForeignSignature close, int input, int output, int count)
+         {
+             var validate = new Label(); var done = new Label();
+             LoadPointerRdx(input);
+@@ -581,7 +592,7 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0xFF, 0xC9); JumpCondition(0x85, validate); // dec rcx; jnz
+ 
+             var contexts = new int[count];
+-            var threads = new int[count];
++            var works = new int[count];
+             for (int i = 0; i < count; i++)
+             {
+                 contexts[i] = NewSlot(); int outSlot = NewSlot();
+@@ -590,39 +601,32 @@ namespace STL.Compiler.Native
+                 LoadSlot(output); StoreSlot(outSlot);
+                 Emit(0x48, 0xC7, 0x84, 0x24); Int32(index); Int32(i);
+                 Emit(0x48, 0xC7, 0x84, 0x24); Int32(stride); Int32(count);
+-                if (i != 0) threads[i] = NewSlot();
++                if (i != 0) works[i] = NewSlot();
+             }
++            // Allocate all work objects before scheduling any callbacks.
+             for (int i = 1; i < count; i++)
+-            {
+-                Emit(0x31, 0xC9, 0x31, 0xD2); // attributes, stack size = 0
+-                Emit(0x4C, 0x8D, 0x05); BranchReference(thunk);
+-                Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(contexts[i]);
+-                Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0);
+-                Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0);
+-                CallImport(create.IatOffset);
+-                Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "parallelMap: CreateThread failed");
+-                RaxToValue(); StoreSlot(threads[i]);
+-            }
+-            Call(thunk, contexts[0]); // owner handles its own stripe
++                CreateParallelWork(thunk, create, contexts[i], works[i]);
+             for (int i = 1; i < count; i++)
+-            {
+-                LoadPointerRcx(threads[i]); Emit(0xBA); Int32(-1);
+-                CallImport(wait.IatOffset);
+-                Emit(0x85, 0xC0); RuntimeCheck(0x84, "parallelMap: WaitForSingleObject failed");
+-                LoadPointerRcx(threads[i]); CallImport(close.IatOffset);
+-                Emit(0x85, 0xC0); RuntimeCheck(0x85, "parallelMap: CloseHandle failed");
+-            }
++                SubmitParallelWork(submit, works[i]);
++            // Owner executes stripe zero using the same callback ABI, with
++            // unused instance/work arguments null and context in RDX.
++            Emit(0x31, 0xC9); // xor ecx,ecx
++            Emit(0x48, 0x8D, 0x94, 0x24); Int32(contexts[0]);
++            Emit(0x45, 0x31, 0xC0); // xor r8d,r8d
++            CallRaw(thunk);
++            for (int i = 1; i < count; i++)
++                JoinParallelWork(wait, close, works[i]);
+             Mark(done);
+         }
+ 
+-        // DWORD WINAPI thunk(context). Only volatile registers; the context
++        // VOID CALLBACK thunk(instance, context, work). Only volatile registers; the context
+         // stays in the owner's frame until join. The worker calls the same
+         // checked numeric specialization as parallelPair with no root frames.
+         public void EmitParallelMapWorker(Label thunk, Label target)
+         {
+             Mark(thunk); BeginFrame(false);
+             int context = NewSlot();
+-            Emit(0x48, 0x89, 0x8C, 0x24); Int32(context);
++            Emit(0x48, 0x89, 0x94, 0x24); Int32(context); // save RDX (callback context)
+             var loop = new Label(); var end = new Label();
+             Mark(loop);
+             LoadPointerRcx(context);
+@@ -642,7 +646,7 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0x8B, 0x51, 0x18); // rdx=stride
+             Emit(0x48, 0x01, 0x51, 0x10); // add [rcx+16],rdx
+             Jump(loop);
+-            Mark(end); Emit(0x31, 0xC0); EndFrame(false);
++            Mark(end); EndFrame(false);
+         }
+ 
+         // The pointer is RIP-relative, so ASLR does not require a relocation.
+diff --git a/tests/NativeCompilerSmoke.ps1 b/tests/NativeCompilerSmoke.ps1
+index 6aef52e..e32746a 100644
+--- a/tests/NativeCompilerSmoke.ps1
++++ b/tests/NativeCompilerSmoke.ps1
+@@ -598,6 +598,10 @@ try {
+     Test-Rejected 'parallel-map-unsafe' 'function work(x) { writeln x return x } a = newArray(1,2) parallelMap("work",a,2)'
+     Test-Rejected 'parallel-map-reserved-function' 'function parallelMap(x) { return x }'
+     Test-Rejected 'parallel-map-reserved-alias' 'extern("parallelMap","msvcrt.dll","abs","i32","i32")'
++    Test-Program 'parallel-pool-repeated-pair' 'function work(x) { return x*x } total = 0 for i = 1 i <= 20 i++ { b = parallelPair("work",i,i+1) total += b[0]+b[1] gcCollect() } writeln total' '6180'
++    Test-Program 'parallel-pool-interleaved' 'function work(x) { return x+1 } a = newArray(1,2,3) for i = 0 i < 10 i++ { a = parallelMap("work",a,8) b = parallelPair("work",a[0],a[2]) gcCollect() } writeln b[0] writeln b[1] writeln a[1]' "12`n14`n12"
++    Test-Program 'parallel-pool-count-one' 'function work(x) { return x*3 } a = newArray(2,4) b = parallelMap("work",a,1) writeln b[0] writeln b[1]' "6`n12"
++    Test-Program 'parallel-pool-two-functions' 'function plus(x) { return x+1 } function twice(x) { return x*2 } a = newArray(2,3) b = parallelMap("plus",a,2) c = parallelMap("twice",b,4) writeln c[0] writeln c[1]' "6`n8"
+     Write-Host 'Native compiler smoke tests passed.'
+ }
+ finally { Remove-Item $temp -Recurse -Force }

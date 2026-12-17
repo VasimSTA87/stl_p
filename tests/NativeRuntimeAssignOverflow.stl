@@ -1,0 +1,6 @@
+a = int8 1
+flag = 0
+if flag {
+    a = int64 5000000
+}
+a = 5000000 // runtime: actual target is int8

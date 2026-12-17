@@ -1,0 +1,9 @@
+function show(v) {
+    return v
+}
+a = int8 1
+flag = 1
+if flag {
+    a = int64 5000000
+}
+writeln show(a > int8 1)

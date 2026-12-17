@@ -12,6 +12,8 @@
     <Build Solution="Release|x64" Project="false" />
   </Project>
   <Project Path="STL/STL.csproj" Id="b57028aa-ac59-442d-9113-1846dddab8b6">
+    <BuildDependency Project="Game2D/STL Graphics.csproj" />
+    <BuildDependency Project="STD/STD.csproj" />
     <Platform Solution="*|x64" Project="x64" />
   </Project>
 </Solution>

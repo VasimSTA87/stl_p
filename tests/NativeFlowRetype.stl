@@ -1,0 +1,54 @@
+// Both branches converge to the same packed location, regardless of flag.
+function selectNumber(flag) {
+    value = int8 7
+    if flag {
+        value = int64 5000000
+    } else {
+        value = int64 6000000
+    }
+    value += int8 1
+    return value
+}
+writeln selectNumber(1)
+writeln selectNumber(0)
+
+// Divergent branches: use each type locally; explicitly reset at the join.
+function selectText(flag) {
+    value = int8 9
+    if flag {
+        value = "hello"
+        writeln value
+    } else {
+        value = uint64 18446744073709551615
+        writeln value
+    }
+    value = int16 123
+    return value
+}
+writeln selectText(1)
+writeln selectText(0)
+
+// A returning path does not poison the type of the live branch.
+function early(flag) {
+    value = int8 10
+    if flag {
+        value = int64 5000000
+        return value
+    }
+    value = int64 12
+    return value
+}
+writeln early(1)
+writeln early(0)
+
+// Fields follow the same rules.
+struct Point {
+    x = int8 1
+}
+flag = 0
+if flag {
+    Point.x = int32 123456
+} else {
+    Point.x = int32 654321
+}
+writeln Point.x

@@ -1,0 +1,43 @@
+import stlgui stl
+
+function onGui(hwnd message wParam lParam) {
+    if message == 273 && band(wParam, 65535) == 101 && bshr(wParam, 16) == 0 {
+        guiSetText(hwnd, "STL: button clicked!")
+        guiInvalidate(hwnd)
+        return 1
+    }
+    if message == 15 {
+        paint = newArray(72)
+        dc = guiBeginPaint(hwnd, paint)
+        if dc != 0 {
+            guiLine(dc, 25, 140, 290, 140)
+            guiRectangle(dc, 25, 160, 150, 225)
+            guiEllipse(dc, 175, 160, 290, 225)
+            guiTransparentText(dc)
+            guiTextColor(dc, guiRgb(20, 70, 150))
+            guiDrawText(dc, 25, 250, "STL native GDI")
+            guiEndPaint(hwnd, paint)
+            return 1
+        }
+    }
+    return 0
+}
+
+if guiRegister("onGui") == 0 {
+    writeln "Window registration failed"
+} else {
+    window = guiWindow("onGui", "STL GUI", 100, 100, 520, 380)
+    if window != 0 {
+        button = guiButton(window, 101, "Click me", 25, 25, 130, 34)
+        label = guiLabel(window, 102, "Enter text:", 25, 75, 100, 25)
+        edit = guiEdit(window, 103, "Hello STL", 130, 70, 210, 30)
+        if button == 0 || label == 0 || edit == 0 { writeln "Control creation failed" }
+        guiShow(window)
+        guiUpdate(window)
+        guiRun(window)
+        if guiExists(window) != 0 { guiClose(window) }
+    } else {
+        writeln "Window creation failed"
+    }
+    guiUnregister("onGui")
+}

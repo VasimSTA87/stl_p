@@ -23,6 +23,7 @@ namespace STL.Parser
 
             operators = new Dictionary<string, TokenType>()
             {
+                { ":", TokenType.Colon },
                 { "+", TokenType.Plus },
                 {"++", TokenType.PlusPlus },
                 {"+=", TokenType.PlusEQ },

@@ -1,0 +1,9 @@
+// Number retains its legacy implicit-assignment behavior.
+a = 2
+flag = 0
+if flag {
+    a = int8 1
+}
+if a writeln "legacy truth"
+a = 5000000
+writeln a

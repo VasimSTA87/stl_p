@@ -1,0 +1,11 @@
+// Run on an interactive Windows desktop in either STL mode.
+extern("enumTop", "user32.dll", "EnumWindows", "i32", "enumcallback", "handle")
+
+function onWindow(hwnd context) {
+    writeln hwnd > 0
+    writeln context
+    return 0
+}
+
+writeln enumTop("onWindow", 42)
+// Expected on a desktop with at least one top-level window: 1, 42, 0.

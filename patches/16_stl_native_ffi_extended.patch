@@ -1,0 +1,357 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 9db3348..5fb804f 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -1271,7 +1271,7 @@ namespace STL.Compiler.Native
+ 
+ namespace STL.Compiler.Native
+ {
+-    internal enum ForeignKind { I32, U32, F64, Utf8, Utf16, NullPointer, Void }
++    internal enum ForeignKind { I32, U32, F64, Utf8, Utf16, NullPointer, Void, I64, U64, F32, Handle }
+ 
+     internal static class ForeignKinds
+     {
+@@ -1310,6 +1310,10 @@ namespace STL.Compiler.Native
+                 case "i32": return ForeignKind.I32;
+                 case "u32": return ForeignKind.U32;
+                 case "f64": return ForeignKind.F64;
++                case "f32": return ForeignKind.F32;
++                case "i64": return ForeignKind.I64;
++                case "u64": return ForeignKind.U64;
++                case "handle": return ForeignKind.Handle;
+                 case "void": if (result) return ForeignKind.Void; break;
+                 case "utf8": if (!result) return ForeignKind.Utf8; break;
+                 case "utf16": if (!result) return ForeignKind.Utf16; break;
+@@ -1321,8 +1325,8 @@ namespace STL.Compiler.Native
+         internal static ForeignSignature Parse(FunctionalExpression call)
+         {
+             var args = call.NativeArguments;
+-            if (args.Count < 4 || args.Count > 8)
+-                throw Invalid("expected alias, DLL, export, return type and 0..4 parameter types.");
++            if (args.Count < 4 || args.Count > 16)
++                throw Invalid("expected alias, DLL, export, return type and 0..12 parameter types.");
+             var words = new string[args.Count];
+             for (int i = 0; i < args.Count; i++)
+             {
+@@ -1389,6 +1393,10 @@ namespace STL.Compiler.Native
+                 case ForeignKind.I32: return typeof(int);
+                 case ForeignKind.U32: return typeof(uint);
+                 case ForeignKind.F64: return typeof(double);
++                case ForeignKind.F32: return typeof(float);
++                case ForeignKind.I64: return typeof(long);
++                case ForeignKind.U64: return typeof(ulong);
++                case ForeignKind.Handle: return typeof(IntPtr);
+                 case ForeignKind.Void: return typeof(void);
+                 default: return typeof(IntPtr);
+             }
+@@ -1491,6 +1499,15 @@ namespace STL.Compiler.Native
+                     switch (types[i])
+                     {
+                         case ForeignKind.F64: values[i] = n; break;
++                        case ForeignKind.F32: values[i] = (float)n; break;
++                        case ForeignKind.I64: case ForeignKind.U64: case ForeignKind.Handle:
++                            if (double.IsNaN(n) || n != integer || n > 9007199254740991d ||
++                                n < (types[i] == ForeignKind.I64 ? -9007199254740991d : 0d))
++                                throw new Exception("STL extern: 64-bit argument out of exact range or not an integer.");
++                            if (types[i] == ForeignKind.I64) values[i] = (long)n;
++                            else if (types[i] == ForeignKind.U64) values[i] = (ulong)n;
++                            else values[i] = new IntPtr((long)n);
++                            break;
+                         case ForeignKind.I32:
+                             if (double.IsNaN(integer) || integer < int.MinValue || integer > int.MaxValue)
+                                 throw new Exception("STL extern: i32 argument out of range.");
+@@ -1505,7 +1522,28 @@ namespace STL.Compiler.Native
+                     }
+                 }
+                 object result = binding.Target.DynamicInvoke(values);
+-                value = new DoubleValue(result == null ? 0 : Convert.ToDouble(result));
++                double numeric;
++                const long maxExact = 9007199254740991L;
++                switch (binding.Signature.Result)
++                {
++                    case ForeignKind.I64:
++                        long signed = (long)result;
++                        if (signed < -maxExact || signed > maxExact)
++                            throw new Exception("STL extern: 64-bit result out of exact range.");
++                        numeric = signed; break;
++                    case ForeignKind.U64:
++                        ulong unsigned = (ulong)result;
++                        if (unsigned > (ulong)maxExact)
++                            throw new Exception("STL extern: 64-bit result out of exact range.");
++                        numeric = unsigned; break;
++                    case ForeignKind.Handle:
++                        long handle = ((IntPtr)result).ToInt64();
++                        if (handle < 0 || handle > maxExact)
++                            throw new Exception("STL extern: handle result out of exact range.");
++                        numeric = handle; break;
++                    default: numeric = result == null ? 0 : Convert.ToDouble(result); break;
++                }
++                value = new DoubleValue(numeric);
+                 return true;
+             }
+             finally
+diff --git a/STL/Compiler/Native/README.md b/STL/Compiler/Native/README.md
+index 646befc..557d9b7 100644
+--- a/STL/Compiler/Native/README.md
++++ b/STL/Compiler/Native/README.md
+@@ -224,7 +224,7 @@ showMessage(0, "Hello STL!", "STL", 0)
+ ```
+ 
+ The first four declaration strings are alias, DLL basename, exact exported
+-symbol, and result type. Up to four additional strings are parameter types.
++symbol, and result type. Up to twelve additional strings are parameter types.
+ All declaration fields must be literal strings. Supported types:
+ 
+ | Type | Native ABI | STL value |
+@@ -232,14 +232,20 @@ All declaration fields must be literal strings. Supported types:
+ | `i32` | signed 32-bit integer | number |
+ | `u32` | unsigned 32-bit integer | number |
+ | `f64` | IEEE 754 double | number |
++| `f32` | IEEE 754 float | number, rounded to binary32 for input |
++| `i64` | signed 64-bit integer | exact integer in −(2^53−1)..2^53−1 |
++| `u64` | unsigned 64-bit integer | exact integer in 0..2^53−1 |
++| `handle` | pointer-sized opaque Windows handle | exact nonnegative integer in 0..2^53−1 |
+ | `utf8` | borrowed `const char*`, UTF-8 with NUL terminator | string input |
+ | `utf16` | borrowed `const wchar_t*`, UTF-16LE with NUL terminator | string input |
+ | `nullptr` | null pointer | numeric zero only, input |
+ | `void` | no return value | STL numeric zero, return only |
+ 
+ Integer arguments truncate toward zero and are checked against the respective
+-32-bit range. Arguments are placed in positional registers (RCX/RDX/R8/R9 or
+-XMM0..3); the caller supplies Win64 shadow space. The native EXE uses normal
++32-bit range. 64-bit integer and handle arguments must be integral and in
++the exact range above; results are checked too. The first four arguments use
++positional registers (RCX/RDX/R8/R9 or XMM0..3); arguments 5–12 use the
++reserved outgoing stack area, separate from GC root metadata. The native EXE uses normal
+ PE imports, not a CLR bridge. The interpreter uses a typed unmanaged delegate;
+ run the editor as x64. It retains loaded modules until the editor exits and
+ clears alias bindings before each editor execution. Custom native DLLs must be
+@@ -253,10 +259,35 @@ start of an imported STL module. Declare at most 128 aliases per program.
+ against their headers. An incorrect signature can crash the process or corrupt
+ memory. String pointers are read-only, borrowed for the duration of the call;
+ DLLs must not modify, retain or free them. UTF-16 arguments are limited to 32767
+-code units. No raw non-null pointers, pointer/string returns, mutable buffers,
+-struct-by-value, callbacks, variadic calls, >4 arguments, x86 or managed .NET
+-DLLs yet. Ordinary DLL loading/search rules differ between the native EXE and
++code units. Handles are unmanaged: retain/release them as required by the DLL; the GC
++does not own them. Negative pseudo-handles and large pointer values are not
++supported. Do not use handles to retain borrowed STL strings. No general
++pointer dereferencing, string returns, mutable buffers, struct-by-value,
++callbacks, variadic calls, >12 arguments, x86 or managed .NET DLLs yet. Ordinary DLL loading/search rules differ between the native EXE and
+ interpreter. In the interpreter, dynamic foreign calls use Windows default
+ safe search directories. The native EXE uses the OS loader's normal import
+ resolution. Signature declaration order is enforced in the compiler; use the
+ same top-level declaration order when interpreting.
++
++### Example: query the Windows display
++
++```stl
++extern("getDC", "user32.dll", "GetDC", "handle", "handle")
++extern("getCaps", "gdi32.dll", "GetDeviceCaps", "i32", "handle", "i32")
++extern("releaseDC", "user32.dll", "ReleaseDC", "i32", "handle", "handle")
++
++dc = getDC(0)
++if dc != 0 {
++    writeln getCaps(dc, 8)
++    writeln getCaps(dc, 10)
++    releaseDC(0, dc)
++}
++```
++
++This queries display dimensions in device units and releases the acquired DC.
++It is not a window toolkit; callbacks and writable native buffers are future work.
++
++`tests/NativeFfiWindow.stl` is a manual desktop test of the 12-argument
++`CreateWindowExW` API with a built-in window class. Expected output on success
++is `1` then `1` (the window is hidden and immediately destroyed). It does not
++register a custom window class or provide a message loop.
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index d43b231..81e7304 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -20,7 +20,7 @@ namespace STL.Compiler.Native
+         private readonly Label heapAllocate = new Label();
+         private readonly Label heapCollect = new Label();
+         private readonly Label utf8Convert = new Label();
+-        private const int SlotBase = 48; // shadow space + 16-byte root frame header
++        private const int SlotBase = 112; // 12 outgoing ABI slots + 16-byte root frame header
+         private readonly List<Frame> frames = new List<Frame>();
+         internal int ForeignIatStart { get; private set; }
+         internal int ForeignIatSize { get; private set; }
+@@ -168,18 +168,18 @@ namespace STL.Compiler.Native
+                 // Root frame header: previous header, exclusive end of slots.
+                 // Preserve RCX (private ABI argument pointer) and all nonvolatile registers.
+                 Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcFrames);
+-                Emit(0x48, 0x89, 0x44, 0x24, 0x20); // mov [rsp+32], rax
++                Emit(0x48, 0x89, 0x44, 0x24, 0x60); // mov [rsp+96], rax
+                 Emit(0x4C, 0x8D, 0x94, 0x24); // lea r10, [rsp+frameSize]
+                 frameBoundFixup = code.Count; Int32(0);
+-                Emit(0x4C, 0x89, 0x54, 0x24, 0x28); // mov [rsp+40], r10
+-                Emit(0x48, 0x8D, 0x44, 0x24, 0x30); // lea rax, [rsp+48]
++                Emit(0x4C, 0x89, 0x54, 0x24, 0x68); // mov [rsp+104], r10
++                Emit(0x48, 0x8D, 0x44, 0x24, 0x70); // lea rax, [rsp+112]
+                 var clear = new Label(); var done = new Label();
+                 Mark(clear);
+                 Emit(0x4C, 0x39, 0xD0); JumpCondition(0x83, done); // cmp rax,r10; jae
+                 Emit(0x48, 0xC7, 0x00); Int32(0); // mov qword [rax],0
+                 Emit(0x48, 0x83, 0xC0, 0x08); Jump(clear);
+                 Mark(done);
+-                Emit(0x48, 0x8D, 0x44, 0x24, 0x20);
++                Emit(0x48, 0x8D, 0x44, 0x24, 0x60);
+                 Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcFrames);
+             }
+         }
+@@ -216,7 +216,7 @@ namespace STL.Compiler.Native
+             {
+                 Patch32(frameBoundFixup, frameSize);
+                 // Restore previous root frame without changing the XMM0 result.
+-                Emit(0x48, 0x8B, 0x44, 0x24, 0x20);
++                Emit(0x48, 0x8B, 0x44, 0x24, 0x60);
+                 Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcFrames);
+             }
+             if (entryPoint)
+@@ -351,6 +351,22 @@ namespace STL.Compiler.Native
+                 }
+                 RaxToValue();
+             }
++            else if (kind == ForeignKind.I64 || kind == ForeignKind.U64 || kind == ForeignKind.Handle)
++            {
++                // STL numbers are binary64. Reject values that cannot be round-tripped exactly.
++                Emit(0x66, 0x0F, 0x28, 0xC8); // movapd xmm1,xmm0
++                Emit(0xF2, 0x48, 0x0F, 0x2C, 0xC0); // cvttsd2si rax,xmm0
++                CheckForeignExactInteger(kind, "extern 64-bit argument out of exact range");
++                RaxToNumber();
++                Emit(0x66, 0x0F, 0x2E, 0xC1); // ucomisd xmm0,xmm1
++                RuntimeCheck(0x8B, "extern 64-bit argument must be an exact integer"); // jnp
++                RuntimeCheck(0x84, "extern 64-bit argument must be an exact integer"); // je
++                RaxToValue();
++            }
++            else if (kind == ForeignKind.F32)
++            {
++                Emit(0xF2, 0x0F, 0x5A, 0xC0); // cvtsd2ss xmm0,xmm0
++            }
+             else if (kind == ForeignKind.NullPointer)
+             {
+                 TruthToEax(); Emit(0x85, 0xC0); RuntimeCheck(0x84, "extern nullptr requires numeric zero");
+@@ -359,15 +375,36 @@ namespace STL.Compiler.Native
+             int slot = NewSlot(); StoreSlot(slot); return slot;
+         }
+ 
++        private void CheckForeignExactInteger(ForeignKind kind, string message)
++        {
++            const long maxExact = 9007199254740991L;
++            Emit(0x49, 0xBA); Int64(maxExact); // mov r10, maxExact
++            Emit(0x4C, 0x39, 0xD0); // cmp rax,r10
++            RuntimeCheck(kind == ForeignKind.I64 ? (byte)0x8E : (byte)0x86, message);
++            if (kind == ForeignKind.I64)
++            {
++                Emit(0x49, 0xBA); Int64(-maxExact);
++                Emit(0x4C, 0x39, 0xD0);
++                RuntimeCheck(0x8D, message);
++            }
++        }
++
+         public void ForeignCall(ForeignSignature signature, int[] slots)
+         {
+-            // Win64 uses positional registers: RCX/RDX/R8/R9 or XMM0..3.
+-            // Frames already reserve 32 bytes of shadow space and align RSP.
+-            for (int i = 0; i < slots.Length; i++)
++            // Win64 uses positional registers for the first four arguments.
++            // Stack arguments 5..12 use the reserved outgoing area [rsp+32..88].
++            // Copy them before loading any volatile argument registers.
++            for (int i = 4; i < slots.Length; i++)
++            {
++                Emit(0x48, 0x8B, 0x84, 0x24); Int32(slots[i]); // mov rax,[rsp+slot]
++                Emit(0x48, 0x89, 0x84, 0x24); Int32(i * 8); // mov [rsp+8*i],rax
++            }
++            for (int i = 0; i < Math.Min(4, slots.Length); i++)
+             {
+-                if (signature.Parameters[i] == ForeignKind.F64)
++                if (signature.Parameters[i] == ForeignKind.F64 || signature.Parameters[i] == ForeignKind.F32)
+                 {
+-                    Emit(0xF2, 0x0F, 0x10, (byte)(0x84 + i * 8), 0x24); Int32(slots[i]);
++                    Emit(signature.Parameters[i] == ForeignKind.F32 ? (byte)0xF3 : (byte)0xF2,
++                        0x0F, 0x10, (byte)(0x84 + i * 8), 0x24); Int32(slots[i]);
+                 }
+                 else
+                 {
+@@ -387,6 +424,10 @@ namespace STL.Compiler.Native
+                 case ForeignKind.U32: Emit(0x89, 0xC0); RaxToNumber(); break;
+                 case ForeignKind.Void: LoadNumber(0); break;
+                 case ForeignKind.F64: break;
++                case ForeignKind.F32: Emit(0xF3, 0x0F, 0x5A, 0xC0); break; // cvtss2sd xmm0,xmm0
++                case ForeignKind.I64: case ForeignKind.U64: case ForeignKind.Handle:
++                    CheckForeignExactInteger(signature.Result, "extern 64-bit result out of exact range");
++                    RaxToNumber(); break;
+                 default: throw new InvalidOperationException("Invalid extern return type.");
+             }
+         }
+@@ -701,8 +742,8 @@ namespace STL.Compiler.Native
+ 
+         // Private helper: RCX=UTF-8 source, RDX=UTF-16 destination or 0,
+         // R8D=destination capacity. Use a non-root frame for the fifth and
+-        // sixth Win64 arguments: [rsp+32] and [rsp+40] are root metadata
+-        // in ordinary STL frames. No allocation or GC occurs in this helper.
++        // sixth Win64 arguments: [rsp+32] and [rsp+40] are outgoing slots.
++        // No allocation or GC occurs in this helper.
+         private void EmitUtf8Converter()
+         {
+             Mark(utf8Convert);
+diff --git a/tests/NativeCompilerSmoke.ps1 b/tests/NativeCompilerSmoke.ps1
+index ed9ca1a..4417b63 100644
+--- a/tests/NativeCompilerSmoke.ps1
++++ b/tests/NativeCompilerSmoke.ps1
+@@ -352,18 +352,30 @@ try {
+     Test-Program 'ffi-unsigned-range' 'extern("badUnsigned","kernel32.dll","Sleep","void","u32") badUnsigned(-1)' 'STL runtime error: extern u32 argument out of range' 2
+     Test-Program 'ffi-nan' 'extern("badNan","msvcrt.dll","abs","i32","i32") writeln badNan(0/0)' 'STL runtime error: extern i32 argument out of range' 2
+     Test-Program 'ffi-nullptr-range' 'extern("checkWindow","user32.dll","IsWindow","i32","nullptr") writeln checkWindow(1)' 'STL runtime error: extern nullptr requires numeric zero' 2
+-    Test-Rejected 'ffi-bad-type' 'extern("badType","msvcrt.dll","abs","i32","i64")'
++    Test-Rejected 'ffi-bad-type' 'extern("badType","msvcrt.dll","abs","i32","i128")'
+     Test-Rejected 'ffi-bad-return' 'extern("badReturn","kernel32.dll","GetModuleHandleW","utf16","nullptr")'
+     Test-Rejected 'ffi-bad-path' 'extern("badPath","../x.dll","f","i32")'
+     Test-Rejected 'ffi-arity' 'extern("wrongArity","msvcrt.dll","abs","i32","i32") writeln wrongArity()'
+     Test-Rejected 'ffi-type-mismatch' 'extern("wrongArg","msvcrt.dll","abs","i32","i32") writeln wrongArg("1")'
+-    Test-Rejected 'ffi-too-many-args' 'extern("tooMany","x.dll","f","i32","i32","i32","i32","i32","i32")'
++    Test-Rejected 'ffi-too-many-args' 'extern("tooMany","x.dll","f","i32","i32","i32","i32","i32","i32","i32","i32","i32","i32","i32","i32","i32","i32")'
+     Test-Rejected 'ffi-nonliteral' 'extern("notLiteral","x.dll","f",42)'
+     Test-Rejected 'ffi-reserved-alias' 'extern("sin","msvcrt.dll","sin","f64","f64")'
+     Test-Rejected 'ffi-conflict' 'extern("aliasOne","msvcrt.dll","abs","i32","i32") extern("aliasOne","msvcrt.dll","pow","f64","f64","f64")'
+     Test-Rejected 'ffi-function-conflict' 'extern("aliasTwo","msvcrt.dll","abs","i32","i32") function aliasTwo(x) { return x }'
+     Test-Rejected 'ffi-late-declaration' 'writeln 1 extern("late","msvcrt.dll","abs","i32","i32")'
+     Test-Rejected 'ffi-nested-declaration' 'if 1 { extern("nestedExtern","msvcrt.dll","abs","i32","i32") }'
++    # Extended FFI: stack arguments, opaque numeric handles, exact integers.
++    Test-StructureParity 'ffi-five-arguments' 'extern("ordinal","kernel32.dll","CompareStringOrdinal","i32","utf16","i32","utf16","i32","i32") writeln ordinal("STL",3,"stl",3,1) writeln ordinal("STL",3,"stl",3,0) == 2' "2`n0"
++    Test-StructureParity 'ffi-six-arguments' 'extern("dateSize","kernel32.dll","GetDateFormatW","i32","u32","u32","nullptr","utf16","nullptr","i32") writeln dateSize(1033,0,0,"yyyy",0,0)' '5'
++    Test-StructureParity 'ffi-handle' 'extern("desktop","user32.dll","GetDesktopWindow","handle") extern("windowExists","user32.dll","IsWindow","i32","handle") h = desktop() writeln h > 0 writeln windowExists(h) writeln windowExists(0)' "1`n1`n0"
++    Test-StructureParity 'ffi-u64-result' 'extern("ticks64","kernel32.dll","GetTickCount64","u64") writeln ticks64() >= 0' '1'
++    Test-Program 'ffi-handle-fraction' 'extern("fractionHandle","user32.dll","IsWindow","i32","handle") writeln fractionHandle(1.5)' 'STL runtime error: extern 64-bit argument must be an exact integer' 2
++    Test-Program 'ffi-u64-range' 'extern("tickRange","kernel32.dll","SetThreadAffinityMask","u64","handle","u64") tickRange(0,9007199254740992)' 'STL runtime error: extern 64-bit argument out of exact range' 2
++    # UCRT is installed by default on Windows 10 and later.
++    if (Test-Path (Join-Path $env:SystemRoot "System32\ucrtbase.dll")) {
++        Test-StructureParity 'ffi-f32' 'extern("floatSine","ucrtbase.dll","sinf","f32","f32") extern("floatCosine","ucrtbase.dll","cosf","f32","f32") writeln floatSine(0) writeln floatCosine(0)' "0`n1"
++    }
++    Test-Program 'ffi-handle-negative' 'extern("badHandle","user32.dll","IsWindow","i32","handle") writeln badHandle(-1)' 'STL runtime error: extern 64-bit argument out of exact range' 2
+     Write-Host 'Native compiler smoke tests passed.'
+ }
+ finally { Remove-Item $temp -Recurse -Force }
+diff --git a/tests/NativeFfiWindow.stl b/tests/NativeFfiWindow.stl
+new file mode 100644
+index 0000000..846823f
+--- /dev/null
++++ b/tests/NativeFfiWindow.stl
+@@ -0,0 +1,15 @@
++// Run on a Windows desktop, not a headless test runner.
++// Creates a hidden native STATIC window (no custom message loop yet).
++extern("moduleHandle", "kernel32.dll", "GetModuleHandleW", "handle", "nullptr")
++extern("createWindow", "user32.dll", "CreateWindowExW", "handle", "u32", "utf16", "utf16", "u32", "i32", "i32", "i32", "i32", "handle", "handle", "handle", "nullptr")
++extern("windowExists", "user32.dll", "IsWindow", "i32", "handle")
++extern("destroyWindow", "user32.dll", "DestroyWindow", "i32", "handle")
++
++instance = moduleHandle(0)
++hwnd = createWindow(0, "STATIC", "STL native window", 0, 100, 100, 400, 200, 0, 0, instance, 0)
++if hwnd != 0 {
++    writeln windowExists(hwnd)
++    writeln destroyWindow(hwnd)
++} else {
++    writeln "Window creation failed"
++}

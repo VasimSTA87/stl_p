@@ -15,9 +15,19 @@ namespace STL.Editor
 
     internal sealed class StlExecutionService
     {
-        public ExecutionResult Execute(string source, string baseDirectory, string currentFile)
+        // Interpreter globals and Console redirection are process-wide. Modal
+        // dialogs may pump the editor's UI messages and attempt a second Run.
+        private static int running;
+
+        public ExecutionResult Execute(string source, string baseDirectory, string currentFile, bool streamOutput = false)
         {
             var result = new ExecutionResult();
+            if (System.Threading.Interlocked.CompareExchange(ref running, 1, 0) != 0)
+            {
+                result.Output = string.Empty;
+                result.Error = new StlException(StlErrorKind.Runtime, "An STL program is already running.");
+                return result;
+            }
             var output = new StringWriter();
             TextWriter oldOut = Console.Out;
             TextWriter oldError = Console.Error;
@@ -25,9 +35,16 @@ namespace STL.Editor
             try
             {
                 TryCloseGraphicsWindow();
-                Console.SetOut(output);
-                Console.SetError(output);
+                if (!streamOutput)
+                {
+                    Console.SetOut(output);
+                    Console.SetError(output);
+                }
+                STL.Compiler.Native.ForeignInterpreter.Reset();
                 ImportStatement.ResetModules();
+                AccessControl.Reset();
+                Variables.Reset();
+                Functions.Reset();
                 Structures.Reset();
                 ImportStatement.BaseDirectory = string.IsNullOrEmpty(baseDirectory)
                     ? AppDomain.CurrentDomain.BaseDirectory
@@ -45,6 +62,7 @@ namespace STL.Editor
                 if (!string.IsNullOrEmpty(result.Output) && !result.Output.EndsWith(Environment.NewLine))
                     result.Output += Environment.NewLine;
                 result.Output += "=== Runtime exception details ===" + Environment.NewLine + exception + Environment.NewLine;
+                if (streamOutput) Console.Error.WriteLine(exception);
                 result.Error = exception as StlException
                     ?? new StlException(
                         StlErrorKind.Runtime,
@@ -59,6 +77,7 @@ namespace STL.Editor
                 Console.SetOut(oldOut);
                 Console.SetError(oldError);
                 output.Dispose();
+                System.Threading.Interlocked.Exchange(ref running, 0);
             }
 
             return result;

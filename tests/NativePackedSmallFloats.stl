@@ -1,0 +1,11 @@
+a = newArray(float8 0.001953125 float8 -240 0.015625)
+b = newArray(float16 0.000000059604644775390625 float16 -65504 0.00006103515625)
+a[1] = float8 -1.5
+b[1] = float16 -2.25
+gcCollect()
+if a[0] == float8 0.001953125 writeln "float8 subnormal"
+if a[1] == float8 -1.5 writeln "float8 negative"
+if a[2] == float8 0.015625 writeln "float8 normal"
+if b[0] == float16 0.000000059604644775390625 writeln "float16 subnormal"
+if b[1] == float16 -2.25 writeln "float16 negative"
+if b[2] == float16 0.00006103515625 writeln "float16 normal"

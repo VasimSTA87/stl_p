@@ -1,0 +1,2 @@
+a = newArray(ufloat16 1.5 2.5)
+a[1] = -1

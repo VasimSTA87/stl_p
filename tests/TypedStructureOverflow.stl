@@ -1,0 +1,2 @@
+struct S { x = int8 10 }
+S.x = 1000

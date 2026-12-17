@@ -1,0 +1,7 @@
+a = int8 1
+flag = 1
+if flag {
+    a = int64 5000000
+}
+values = newArray(int8 1 2)
+values[0] = a

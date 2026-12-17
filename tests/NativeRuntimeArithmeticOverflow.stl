@@ -1,0 +1,7 @@
+a = int8 127
+flag = 0
+if flag {
+    a = int64 127
+}
+a += int16 1 // result 128 fits int16, but must not fit actual int8 destination
+writeln "unreachable"

@@ -1,0 +1,23 @@
+// Native-only. Manually owned memory, genuine x64 operations.
+p = memAlloc(32)
+memStore64(p uint64 18446744073709551615)
+writeln memLoad64(p)
+writeln memLoad8(p + uint64 7)
+
+memStore32(p uint32 305419896)
+writeln memLoad16(p)
+writeln memLoad8(p + uint64 3)
+
+q = memAlloc(32)
+memCopy(q p 8)
+writeln memLoad32(q)
+memFree(q)
+memFree(p)
+
+writeln asm64(0 ":rax = 100" ":rcx = 25" ":rax + :rcx")
+writeln asm64(7 ":r8 = 5" ":rax + :r8" ":rax << 1")
+writeln asm64(0 ":eax = #FFFFFFFF" ":eax + 1")
+writeln asm64(0 ":rax = 7" ":rcx = 7" ":rax cmp :rcx" ":rax = zf")
+writeln asm64(0 ":rax = 0" ":rax - 1" ":rax = cf")
+writeln asm64(0 ":rax = #FFFFFFFFFFFFFFFF")
+writeln nativeRdtsc() > uint64 0

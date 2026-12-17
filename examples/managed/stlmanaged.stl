@@ -1,0 +1,12 @@
+extern("stlManagedInvoke", "stlmanaged.dll", "StlManagedInvoke", "i32", "utf16", "utf16", "utf16", "utf16", "outbytes")
+
+// Return [HRESULT, signed Int32 result]. A failure leaves result zero.
+public function managedCall(assemblyPath typeName methodName argument) {
+    bytes = newArray(4)
+    status = stlManagedInvoke(assemblyPath, typeName, methodName, argument, bytes)
+    value = bytes[0] + bytes[1] * 256 + bytes[2] * 65536 + bytes[3] * 16777216
+    if value >= 2147483648 {
+        value = value - 4294967296
+    }
+    return newArray(status, value)
+}

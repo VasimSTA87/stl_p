@@ -1,0 +1,34 @@
+// Interpreter only; all arguments are separated by spaces.
+a = int8 10
+a = 100
+writeln a
+a = int64 5000000
+a += int8 100
+writeln a
+b = uint64 18446744073709551615
+writeln b
+b -= uint8 1
+writeln b
+c = int64 -9223372036854775808
+writeln c
+writeln int64 9007199254740993
+writeln int64 9007199254740993 > int64 9007199254740992
+flag = uint1 0
+flag = true
+writeln flag
+if int64 1 writeln "true"
+if int64 0 writeln "unexpected"
+f = float32 1.5
+f += float32 0.25
+writeln f
+u = ufloat64 2.5
+writeln u
+s = "STL"
+s = "new"
+writeln s
+s = int16 123
+writeln s
+function echo(n) {
+    return n
+}
+writeln echo(uint64 18446744073709551615)

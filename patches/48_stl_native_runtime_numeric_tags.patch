@@ -1,0 +1,798 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index bc51287..1386c09 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -18,7 +18,8 @@ namespace STL.Compiler.Native
+             uint1, int8, uint8, int16, uint16, int32, uint32, int64, uint64,
+             float8, ufloat8, float16, ufloat16, float32, ufloat32, float64, ufloat64,
+             Array_uint1, Array_int8, Array_uint8, Array_int16, Array_uint16, Array_int32, Array_uint32, Array_int64, Array_uint64,
+-            Array_float8, Array_ufloat8, Array_float16, Array_ufloat16, Array_float32, Array_ufloat32, Array_float64, Array_ufloat64 }
++            Array_float8, Array_ufloat8, Array_float16, Array_ufloat16, Array_float32, Array_ufloat32, Array_float64, Array_ufloat64,
++            RuntimeNumeric = 1000 }
+ 
+         private static bool IsSizedInteger(ValueKind kind) { return (int)kind >= (int)ValueKind.uint1 && (int)kind <= (int)ValueKind.uint64; }
+         private static bool IsSizedFloat(ValueKind kind) { return (int)kind >= (int)ValueKind.float8 && (int)kind <= (int)ValueKind.ufloat64; }
+@@ -104,14 +105,21 @@ namespace STL.Compiler.Native
+             }
+             else
+             {
+-                ValueKind source = EmitExpression(expression.NativeOperand);
+-                ConvertTyped(source, kind, true, "conversion to " + kind);
++                if (!EmitRuntimeRead(expression.NativeOperand, source => ConvertTyped(source, kind, true, "conversion to " + kind)))
++                {
++                    ValueKind source = EmitExpression(expression.NativeOperand);
++                    ConvertTyped(source, kind, true, "conversion to " + kind);
++                }
+             }
+             return kind;
+         }
+         private void RequireCondition(Expression expression)
+         {
+-            ValueKind kind = EmitExpression(expression);
++            if (EmitRuntimeRead(expression, EmitTruth)) return;
++            EmitTruth(EmitExpression(expression));
++        }
++        private void EmitTruth(ValueKind kind)
++        {
+             if (IsSizedInteger(kind)) emitter.SizedTruthToNumber();
+             else if (IsSizedFloat(kind)) emitter.CheckFloatTruth();
+             else if (!IsNumericKind(kind)) throw new CompilerException("Native: condition must be numeric.", 0);
+@@ -159,7 +167,9 @@ namespace STL.Compiler.Native
+         private static bool IsArrayKind(ValueKind kind)
+         { return kind == ValueKind.Array || kind == ValueKind.StringArray || IsTypedArray(kind); }
+         private static bool IsProtectedKind(ValueKind kind)
+-        { return IsSizedNumeric(kind) || kind == ValueKind.String; }
++        { return IsSizedNumeric(kind) || kind == ValueKind.String || kind == ValueKind.RuntimeNumeric; }
++        private static bool IsRuntimeNumericKind(ValueKind kind)
++        { return kind == ValueKind.Number || IsSizedNumeric(kind) || kind == ValueKind.RuntimeNumeric; }
+         private ValueKind PreserveAssignedKind(string name, ValueKind next, Expression expression)
+         {
+             if (uncertain.Contains(name) && !SizedTypes.AllowsTypeChange(expression))
+@@ -208,10 +218,23 @@ namespace STL.Compiler.Native
+             internal Dictionary<string, ValueKind> Kinds;
+             internal Dictionary<string, int> Slots;
+         }
++        private sealed class FlowExit
++        {
++            internal FlowState State;
++            internal X64Emitter.Label Label;
++        }
++        // Only names at heterogeneous numeric joins need a tagged cell.
++        // The raw payload and tag live outside traced roots in ordinary frames.
++        private sealed class RuntimeCell
++        {
++            internal int Payload, Tag;
++        }
++        private readonly Dictionary<string, RuntimeCell> runtimeCells =
++            new Dictionary<string, RuntimeCell>(StringComparer.Ordinal);
+         private sealed class LoopFlow
+         {
+             internal FlowState Entry;
+-            internal readonly List<FlowState> BreakExits = new List<FlowState>();
++            internal readonly List<FlowExit> BreakExits = new List<FlowExit>();
+             internal readonly Dictionary<string, HashSet<ValueKind>> FirstOrdinary =
+                 new Dictionary<string, HashSet<ValueKind>>(StringComparer.Ordinal);
+             internal readonly Dictionary<string, HashSet<ValueKind>> ProtectedWrites =
+@@ -553,7 +576,7 @@ namespace STL.Compiler.Native
+         private void EmitFunction(FunctionInfo info)
+         {
+             // Each invocation owns its local variables and temporary slots.
+-            variables.Clear(); kinds.Clear(); assigned.Clear(); uncertain.Clear(); namedSlots.Clear();
++            variables.Clear(); kinds.Clear(); assigned.Clear(); uncertain.Clear(); namedSlots.Clear(); runtimeCells.Clear();
+             controlDepth = 0;
+             returnTarget = new X64Emitter.Label();
+             activeReturnKind = info.ReturnKind.Value;
+@@ -903,7 +926,9 @@ namespace STL.Compiler.Native
+                     {
+                         ValueKind? other;
+                         if (right.TryGetValue(pair.Key, out other))
+-                            locals.Add(pair.Key, pair.Value == other ? pair.Value : null);
++                            locals.Add(pair.Key, pair.Value == other ? pair.Value :
++                                pair.Value.HasValue && other.HasValue && IsRuntimeNumericKind(pair.Value.Value) && IsRuntimeNumericKind(other.Value)
++                                    ? (ValueKind?)ValueKind.RuntimeNumeric : null);
+                     }
+                 }
+                 return;
+@@ -962,7 +987,7 @@ namespace STL.Compiler.Native
+                 ValueKind? kind;
+                 if (!locals.TryGetValue(key, out kind))
+                     throw StructureError("field '" + key + "' is not definitely assigned (global structures cannot be accessed inside functions yet).");
+-                return kind;
++                return kind == ValueKind.RuntimeNumeric ? null : kind;
+             }
+             var variable = expression as VariableExpression;
+             if (variable != null)
+@@ -970,7 +995,7 @@ namespace STL.Compiler.Native
+                 ValueKind? kind;
+                 if (!locals.TryGetValue(variable.NativeName, out kind))
+                     throw new CompilerException("Native: variable '" + variable.NativeName + "' is not definitely assigned.", 0);
+-                return kind;
++                return kind == ValueKind.RuntimeNumeric ? null : kind;
+             }
+             var index = expression as ArrayAccesExpression;
+             if (index != null)
+@@ -1650,7 +1675,12 @@ namespace STL.Compiler.Native
+ 
+         private void EmitWrite(Expression expression, bool newline)
+         {
+-            ValueKind kind = EmitExpression(expression);
++            if (EmitRuntimeRead(expression, kind => EmitWriteKind(kind, newline))) return;
++            EmitWriteKind(EmitExpression(expression), newline);
++        }
++
++        private void EmitWriteKind(ValueKind kind, bool newline)
++        {
+             if (IsArrayKind(kind))
+                 throw new CompilerException("Native: direct array output is not supported; output an element or len(array).", 0);
+             if (IsSizedInteger(kind)) { emitter.WriteSizedInteger(newline, UnsignedInteger(kind)); return; }
+@@ -1718,6 +1748,107 @@ namespace STL.Compiler.Native
+             uncertain.Remove(name);
+         }
+ 
++        private RuntimeCell GetRuntimeCell(string name)
++        {
++            RuntimeCell cell;
++            if (!runtimeCells.TryGetValue(name, out cell))
++            {
++                cell = new RuntimeCell
++                {
++                    Payload = emitter.NewPackedVariableSlot(TypedArrayTag(ValueKind.int64)),
++                    Tag = emitter.NewPackedVariableSlot(TypedArrayTag(ValueKind.uint8))
++                };
++                runtimeCells.Add(name, cell);
++            }
++            return cell;
++        }
++
++        private bool TryRuntimeName(Expression expression, out string name)
++        {
++            var variable = expression as VariableExpression;
++            var field = expression as StructureExpression;
++            name = variable != null ? variable.NativeName : field != null ? FieldKey(field.NativeStructureName, field.NativeFieldName) : null;
++            ValueKind kind;
++            return name != null && assigned.Contains(name) && kinds.TryGetValue(name, out kind) && kind == ValueKind.RuntimeNumeric;
++        }
++
++        // XMM0 contains the raw representation of the particular case on entry.
++        // Every emitted case reaches the common continuation or terminates.
++        private void EmitRuntimeCases(string name, Action<ValueKind> body)
++        {
++            RuntimeCell cell = GetRuntimeCell(name);
++            var end = new X64Emitter.Label();
++            for (int i = 0; i <= TypedKindCount; i++)
++            {
++                ValueKind kind = i == 0 ? ValueKind.Number : (ValueKind)((int)ValueKind.uint1 + i - 1);
++                var next = new X64Emitter.Label();
++                emitter.JumpIfTagDiffers(cell.Tag, (ulong)kind, next);
++                emitter.LoadSlot(cell.Payload);
++                body(kind);
++                emitter.Jump(end);
++                emitter.Mark(next);
++            }
++            emitter.RuntimeFailure("invalid runtime numeric tag for '" + name + "'");
++            emitter.Mark(end);
++        }
++
++        private bool EmitRuntimeRead(Expression expression, Action<ValueKind> body)
++        {
++            string name;
++            if (!TryRuntimeName(expression, out name)) return false;
++            EmitRuntimeCases(name, body);
++            return true;
++        }
++
++        private void StoreRuntimePayload(RuntimeCell cell, ValueKind kind)
++        {
++            emitter.StoreSlot(cell.Payload);
++            emitter.LoadInteger((ulong)kind);
++            emitter.StoreSlot(cell.Tag);
++        }
++
++        private void EmitNamedAssignment(string name, Expression expression)
++        {
++            bool explicitChange = SizedTypes.AllowsTypeChange(expression);
++            ValueKind previous;
++            bool existing = assigned.Contains(name) && kinds.TryGetValue(name, out previous);
++            // C# definite-assignment analysis does not correlate the boolean.
++            previous = existing ? kinds[name] : ValueKind.Number;
++            string sourceName;
++            if (TryRuntimeName(expression, out sourceName))
++            {
++                // Read the actual source type; preserve an existing sized target.
++                // Dynamic-to-dynamic transfers need a separate two-tag dispatch.
++                if (!existing || !IsSizedNumeric(previous) || explicitChange)
++                    throw new CompilerException("Native: use an explicit numeric conversion when copying runtime-typed '" + sourceName + "'.", 0);
++                EmitRuntimeCases(sourceName, source =>
++                {
++                    ConvertTyped(source, previous, false, "variable or field '" + name + "' (" + previous + ")");
++                    emitter.StoreSlot(variables[name]);
++                });
++                return;
++            }
++            ValueKind next = EmitExpression(expression);
++            if (existing && previous == ValueKind.RuntimeNumeric && !explicitChange)
++            {
++                if (!IsRuntimeNumericKind(next) || next == ValueKind.RuntimeNumeric)
++                    throw new CompilerException("Native: runtime numeric assignment requires a numeric value or an explicit type change.", 0);
++                int rhs = emitter.NewSlot();
++                emitter.StoreSlot(rhs); // evaluate RHS once before inspecting the target tag
++                RuntimeCell cell = GetRuntimeCell(name);
++                EmitRuntimeCases(name, target =>
++                {
++                    emitter.LoadSlot(rhs);
++                    if (target != ValueKind.Number)
++                        ConvertTyped(next, target, false, "variable or field '" + name + "' (" + target + ")");
++                    StoreRuntimePayload(cell, target == ValueKind.Number ? next : target);
++                });
++                return;
++            }
++            next = PreserveAssignedKind(name, next, expression);
++            StoreNamedValue(name, next, explicitChange);
++        }
++
+         private void EmitStructure(StructAssigmentStatement structure)
+         {
+             if (returnTarget != null || controlDepth != 0)
+@@ -1790,9 +1921,7 @@ namespace STL.Compiler.Native
+                 if (returnTarget != null || !assigned.Contains(StructureKey(fieldAssignment.NativeStructureName)))
+                     throw StructureError("structure '" + fieldAssignment.NativeStructureName + "' is not definitely declared in this scope.");
+                 string key = FieldKey(fieldAssignment.NativeStructureName, fieldAssignment.NativeFieldName);
+-                ValueKind fieldKind = EmitExpression(fieldAssignment.NativeExpression);
+-                fieldKind = PreserveAssignedKind(key, fieldKind, fieldAssignment.NativeExpression);
+-                StoreNamedValue(key, fieldKind, SizedTypes.AllowsTypeChange(fieldAssignment.NativeExpression));
++                EmitNamedAssignment(key, fieldAssignment.NativeExpression);
+                 return;
+             }
+             var assignment = statement as AssigmentStatement;
+@@ -1800,9 +1929,7 @@ namespace STL.Compiler.Native
+             {
+                 string name = assignment.NativeVariable;
+                 RejectRegister(name);
+-                ValueKind next = EmitExpression(assignment.NativeExpression);
+-                next = PreserveAssignedKind(name, next, assignment.NativeExpression);
+-                StoreNamedValue(name, next, SizedTypes.AllowsTypeChange(assignment.NativeExpression));
++                EmitNamedAssignment(name, assignment.NativeExpression);
+                 return;
+             }
+             var write = statement as WriteStatement;
+@@ -1846,10 +1973,19 @@ namespace STL.Compiler.Native
+             {
+                 if (breakTargets.Count == 0)
+                     throw new CompilerException("Native MVP: break/continue outside a loop.", 0);
+-                if (statement is BreakStatement) loopFlows.Peek().BreakExits.Add(CaptureFlow());
+-                else RequireLoopEdge(loopFlows.Peek(), "continue");
+-                emitter.ClearTemporariesSince(0);
+-                emitter.Jump(statement is BreakStatement ? breakTargets.Peek() : continueTargets.Peek());
++                if (statement is BreakStatement)
++                {
++                    var exit = new FlowExit { State = CaptureFlow(), Label = new X64Emitter.Label() };
++                    loopFlows.Peek().BreakExits.Add(exit);
++                    emitter.ClearTemporariesSince(0);
++                    emitter.Jump(exit.Label);
++                }
++                else
++                {
++                    RequireLoopEdge(loopFlows.Peek(), "continue");
++                    emitter.ClearTemporariesSince(0);
++                    emitter.Jump(continueTargets.Peek());
++                }
+                 return;
+             }
+             throw Unsupported(statement);
+@@ -1881,31 +2017,58 @@ namespace STL.Compiler.Native
+                 state.Kinds.TryGetValue(name, out kind) && IsProtectedKind(kind));
+         }
+ 
+-        private void JoinFlows(FlowState left, FlowState right)
++        private void JoinFlows(IList<FlowState> paths)
+         {
+             assigned.Clear(); uncertain.Clear(); kinds.Clear(); variables.Clear();
+-            var names = new HashSet<string>(left.Assigned, StringComparer.Ordinal);
+-            names.UnionWith(right.Assigned); names.UnionWith(left.Uncertain); names.UnionWith(right.Uncertain);
++            var names = new HashSet<string>(StringComparer.Ordinal);
++            foreach (FlowState path in paths) { names.UnionWith(path.Assigned); names.UnionWith(path.Uncertain); }
+             foreach (string name in names)
+             {
+-                ValueKind l, r;
+-                bool lk = left.Kinds.TryGetValue(name, out l), rk = right.Kinds.TryGetValue(name, out r);
+-                if (left.Assigned.Contains(name) && right.Assigned.Contains(name) && lk == rk && (!lk || l == r))
++                ValueKind first;
++                bool firstKind = paths[0].Kinds.TryGetValue(name, out first);
++                bool allAssigned = true, allSame = true, allNumeric = true, mayProtect = false;
++                foreach (FlowState path in paths)
++                {
++                    ValueKind kind;
++                    bool hasKind = path.Kinds.TryGetValue(name, out kind);
++                    allAssigned &= path.Assigned.Contains(name);
++                    allSame &= hasKind == firstKind && (!hasKind || kind == first);
++                    allNumeric &= hasKind && IsRuntimeNumericKind(kind);
++                    mayProtect |= MayBeProtected(path, name);
++                }
++                if (allAssigned && allSame)
+                 {
+                     assigned.Add(name);
+-                    if (lk)
+-                    {
+-                        // Both paths wrote the canonical slot for this encoding.
+-                        kinds.Add(name, l); variables.Add(name, left.Slots[name]);
+-                    }
++                    if (firstKind) { kinds.Add(name, first); variables.Add(name, paths[0].Slots[name]); }
++                }
++                else if (allAssigned && allNumeric)
++                {
++                    assigned.Add(name);
++                    kinds.Add(name, ValueKind.RuntimeNumeric);
++                    variables.Add(name, GetRuntimeCell(name).Payload);
+                 }
+-                else if (MayBeProtected(left, name) || MayBeProtected(right, name)) uncertain.Add(name);
++                else if (mayProtect) uncertain.Add(name);
++            }
++        }
++
++        // Must be emitted on the predecessor edge, not at the common label:
++        // only the slot belonging to the actually executed branch is valid.
++        private void MaterializeRuntimeJoin(FlowState predecessor)
++        {
++            foreach (var pair in kinds)
++            {
++                if (pair.Value != ValueKind.RuntimeNumeric) continue;
++                ValueKind from = predecessor.Kinds[pair.Key];
++                if (from == ValueKind.RuntimeNumeric) continue; // same canonical cell
++                emitter.LoadSlot(predecessor.Slots[pair.Key]);
++                StoreRuntimePayload(GetRuntimeCell(pair.Key), from);
+             }
+         }
+ 
+         private void EmitIf(IfStatement conditional)
+         {
+             var otherwise = new X64Emitter.Label();
++            var thenExit = new X64Emitter.Label();
+             var end = new X64Emitter.Label();
+             int firstConditionSlot = emitter.SlotCount;
+             RequireCondition(conditional.NativeCondition);
+@@ -1916,16 +2079,20 @@ namespace STL.Compiler.Native
+             EmitStatement(conditional.NativeThen);
+             var thenState = CaptureFlow();
+             bool thenLive = FlowFallsThrough(conditional.NativeThen);
+-            emitter.Jump(end);
++            emitter.Jump(thenExit);
+             emitter.Mark(otherwise);
+             RestoreFlow(before);
+             if (conditional.NativeElse != null) EmitStatement(conditional.NativeElse);
+             bool elseLive = conditional.NativeElse == null || FlowFallsThrough(conditional.NativeElse);
+             var elseState = CaptureFlow();
+-            if (thenLive && elseLive) JoinFlows(thenState, elseState);
++            if (thenLive && elseLive) JoinFlows(new[] { thenState, elseState });
+             else if (thenLive) RestoreFlow(thenState);
+             else if (elseLive) RestoreFlow(elseState);
+             else RestoreFlow(before); // no reachable continuation
++            if (elseLive) MaterializeRuntimeJoin(elseState);
++            emitter.Jump(end);
++            emitter.Mark(thenExit);
++            if (thenLive) MaterializeRuntimeJoin(thenState);
+             controlDepth--;
+             emitter.Mark(end);
+         }
+@@ -1947,6 +2114,7 @@ namespace STL.Compiler.Native
+             var test = new X64Emitter.Label();
+             var start = new X64Emitter.Label();
+             var next = new X64Emitter.Label();
++            var normalExit = new X64Emitter.Label();
+             var end = new X64Emitter.Label();
+             var loop = new LoopFlow { Entry = CaptureFlow() };
+             controlDepth++;
+@@ -1959,7 +2127,7 @@ namespace STL.Compiler.Native
+                 int firstConditionSlot = emitter.SlotCount;
+                 RequireCondition(condition);
+                 emitter.ClearTemporariesSince(firstConditionSlot);
+-                emitter.JumpIfFalse(end);
++                emitter.JumpIfFalse(normalExit);
+             }
+             emitter.Mark(start);
+             EmitStatement(body);
+@@ -1975,19 +2143,27 @@ namespace STL.Compiler.Native
+                 int firstConditionSlot = emitter.SlotCount;
+                 RequireCondition(condition);
+                 emitter.ClearTemporariesSince(firstConditionSlot);
+-                emitter.JumpIfFalse(end);
++                emitter.JumpIfFalse(normalExit);
+                 emitter.Jump(start);
+             }
+             else emitter.Jump(test);
+-            emitter.Mark(end);
+             continueTargets.Pop();
+             breakTargets.Pop();
+             loopFlows.Pop();
+             controlDepth--;
+-            RestoreFlow(loop.Entry);
+-            // Break may carry a different type to the exit (but never to the
+-            // next iteration). Merge each actual exit with the normal path.
+-            foreach (FlowState exit in loop.BreakExits) JoinFlows(CaptureFlow(), exit);
++            var paths = new List<FlowState> { loop.Entry };
++            foreach (FlowExit exit in loop.BreakExits) paths.Add(exit.State);
++            JoinFlows(paths);
++            emitter.Mark(normalExit);
++            MaterializeRuntimeJoin(loop.Entry);
++            emitter.Jump(end);
++            foreach (FlowExit exit in loop.BreakExits)
++            {
++                emitter.Mark(exit.Label);
++                MaterializeRuntimeJoin(exit.State);
++                emitter.Jump(end);
++            }
++            emitter.Mark(end);
+             // A new name can retain a protected type from an earlier iteration.
+             // Reject an implicit first write that could change that type.
+             foreach (var pair in loop.ProtectedWrites)
+@@ -2100,7 +2276,7 @@ namespace STL.Compiler.Native
+                 if (!assigned.Contains(name) || !variables.TryGetValue(name, out offset))
+                     throw new CompilerException("Native: variable '" + name + "' is not definitely assigned.", 0);
+                 ValueKind kind = kinds[name];
+-                if (IsNumericKind(kind) || IsSizedNumeric(kind))
++                if (IsNumericKind(kind) || IsSizedNumeric(kind) || kind == ValueKind.RuntimeNumeric)
+                     throw new CompilerException("Native: numeric/null indexing is not supported.", 0);
+                 emitter.LoadSlot(offset);
+                 int arraySlot = emitter.NewSlot();
+@@ -2155,6 +2331,8 @@ namespace STL.Compiler.Native
+                 int slot;
+                 if (!assigned.Contains(key) || !variables.TryGetValue(key, out slot))
+                     throw StructureError("field '" + key + "' is not definitely assigned.");
++                if (kinds[key] == ValueKind.RuntimeNumeric)
++                    throw new CompilerException("Native: use an explicit numeric conversion for runtime-typed field '" + key + "' in this expression.", 0);
+                 emitter.LoadSlot(slot);
+                 return kinds[key];
+             }
+@@ -2168,6 +2346,8 @@ namespace STL.Compiler.Native
+                 int offset;
+                 if (!assigned.Contains(name) || !variables.TryGetValue(name, out offset))
+                     throw new CompilerException("Native MVP: variable '" + name + "' is not definitely assigned.", 0);
++                if (kinds[name] == ValueKind.RuntimeNumeric)
++                    throw new CompilerException("Native: use an explicit numeric conversion for runtime-typed '" + name + "' in this expression.", 0);
+                 emitter.LoadSlot(offset);
+                 return kinds[name];
+             }
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 6974f64..3045ba8 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -348,6 +348,14 @@ namespace STL.Compiler.Native
+             Emit(0x4C, 0x39, 0xD0); // cmp rax,r10
+         }
+ 
++        public void JumpIfTagDiffers(int tagSlot, ulong tag, Label target)
++        {
++            LoadSlot(tagSlot);
++            ValueToRax();
++            CompareRaxConstant(tag);
++            JumpCondition(0x85, target); // jne
++        }
++
+         public void CheckSizedInteger(bool sourceUnsigned, bool targetUnsigned, int bits, string context)
+         {
+             ValueToRax();
+@@ -1404,12 +1412,17 @@ namespace STL.Compiler.Native
+             var ok = new Label();
+             Emit(0x0F, condition); // jcc rel32
+             BranchReference(ok);
++            RuntimeFailure(message);
++            Mark(ok);
++        }
++
++        public void RuntimeFailure(string message)
++        {
+             LoadString("STL runtime error: " + message);
+             Write(true, true);
+             Emit(0xB9); Int32(2); // mov ecx, 2
+             Emit(0xFF, 0x15); DataReference(PeWriter.ExitIat);
+             Emit(0x0F, 0x0B); // exit is noreturn
+-            Mark(ok);
+         }
+ 
+         public void CheckArraySize()
+diff --git a/docs/STL-NATIVE-FLOW-TYPES.md b/docs/STL-NATIVE-FLOW-TYPES.md
+index 7aafb7d..11f267e 100644
+--- a/docs/STL-NATIVE-FLOW-TYPES.md
++++ b/docs/STL-NATIVE-FLOW-TYPES.md
+@@ -11,3 +11,5 @@ Apply after `stl_typed_ffi.patch`. This is a compiler-only change; the interpret
+ ## Regression cases
+ 
+ Build STL in Visual Studio, then compile and run `NativeFlowRetype.stl` and `NativeFlowLoopRetype.stl` in native mode; compare with their `.expected.txt` files. `NativeFlowAmbiguousRead`, `NativeFlowAmbiguousAssign`, `NativeFlowContinueMismatch`, `NativeFlowBackEdgeMismatch`, `NativeFlowImplicitLoopRetype` and `NativeFlowBreakAmbiguous` must be rejected at compilation. `NativeFlowBranchOverflow.stl` must compile but terminate at runtime with an overflow error. Rerun the existing native smoke, typed scalar/array/FFI, GC and control flow cases. These files are regression inputs, not evidence that the Windows compiler has already passed them.
++
++**Superseded in part by the runtime numeric tag patch:** see `STL-NATIVE-RUNTIME-TYPES.md` for the changed numeric join behavior and updated regression expectations.
+diff --git a/docs/STL-NATIVE-RUNTIME-TYPES.md b/docs/STL-NATIVE-RUNTIME-TYPES.md
+new file mode 100644
+index 0000000..e991e70
+--- /dev/null
++++ b/docs/STL-NATIVE-RUNTIME-TYPES.md
+@@ -0,0 +1,11 @@
++# Native runtime numeric tags (first implementation)
++
++Apply after `stl_native_flow_types.patch`. Numeric names definitely assigned on every continuing predecessor can keep distinct actual numeric kinds across an if/else or a loop exit (including break). The compiler allocates a shared 8-byte raw payload and one byte tag for such names; the ordinary compact slots remain available for static paths. The payload is never converted to binary64 just to merge paths. Numeric tagged cells are outside traced roots in normal frames. Rootless frames use ordinary slots. The tag is local to each function frame. The dispatcher selects the actual numeric encoding, including the legacy Number kind and all 17 explicit numeric kinds.
++
++Supported for a tagged scalar or named field: direct write/writeln; direct logical condition; explicit numeric conversion (`int64 a`); ordinary assignment from a statically typed numeric expression (evaluate once, convert according to the actual target kind, or retain legacy Number's numeric assignment behavior); direct copying to an existing statically sized numeric target. Independent explicit retyping returns the name to a static kind. Mixed numeric/reference joins and possibly unassigned names retain the earlier conservative restrictions.
++
++This patch does not implement arbitrary tagged expressions, compound assignment on tagged names, implicit copying into a new name or another tagged name, dynamically typed function arguments or returns, or runtime-varying loop back edges. Use an explicit numeric conversion before arithmetic and calls. Existing loop-entry kinds still have to be restored on continue and back edges. `break` may carry a different numeric kind to the exit. Static compact slots are not reclaimed, and the 4088-byte frame limit remains. Runtime dispatch emits a case for each numeric kind, so heavy use can increase machine code and temporary stack size.
++
++## Windows regression procedure
++
++Compile and run `NativeRuntimeNumeric.stl`, `NativeRuntimeBreak.stl`, and `NativeRuntimeLegacy.stl`; compare to their corresponding `.expected.txt` files. `NativeRuntimeAssignOverflow.stl`, `NativeRuntimeCopyOverflow.stl`, and `NativeRuntimeTruthError.stl` must compile and terminate with a runtime error (exit code 2). `NativeRuntimeExpressionUnsupported.stl` must fail compilation with an explicit-conversion diagnostic. Rerun earlier flow/packed/FFI/GC tests. The former negative inputs `NativeFlowAmbiguousRead`, `NativeFlowAmbiguousAssign` (flag=1), and `NativeFlowBreakAmbiguous` should now compile and print 5000000, finish normally, and print 5000000 respectively. The earlier loop back-edge/continue mismatch cases remain negative. These are regression inputs and expected outputs, not a record of a Windows run.
+diff --git a/tests/NativeRuntimeAssignOverflow.stl b/tests/NativeRuntimeAssignOverflow.stl
+new file mode 100644
+index 0000000..93674f4
+--- /dev/null
++++ b/tests/NativeRuntimeAssignOverflow.stl
+@@ -0,0 +1,6 @@
++a = int8 1
++flag = 0
++if flag {
++    a = int64 5000000
++}
++a = 5000000 // runtime: actual target is int8
+diff --git a/tests/NativeRuntimeBreak.expected.txt b/tests/NativeRuntimeBreak.expected.txt
+new file mode 100644
+index 0000000..5a6ac0d
+--- /dev/null
++++ b/tests/NativeRuntimeBreak.expected.txt
+@@ -0,0 +1,3 @@
++4
++18446744073709551615
++1.5
+diff --git a/tests/NativeRuntimeBreak.stl b/tests/NativeRuntimeBreak.stl
+new file mode 100644
+index 0000000..52230c3
+--- /dev/null
++++ b/tests/NativeRuntimeBreak.stl
+@@ -0,0 +1,20 @@
++function chooseBreak(flag) {
++    a = int8 4
++    i = 0
++    while i < 1 {
++        i += 1
++        if flag == 1 {
++            a = uint64 18446744073709551615
++            break
++        }
++        if flag == 2 {
++            a = float32 1.5
++            break
++        }
++    }
++    writeln a
++    return int32 0
++}
++chooseBreak(0)
++chooseBreak(1)
++chooseBreak(2)
+diff --git a/tests/NativeRuntimeCopyOverflow.stl b/tests/NativeRuntimeCopyOverflow.stl
+new file mode 100644
+index 0000000..6074200
+--- /dev/null
++++ b/tests/NativeRuntimeCopyOverflow.stl
+@@ -0,0 +1,7 @@
++a = int8 1
++flag = 1
++if flag {
++    a = uint64 18446744073709551615
++}
++b = int8 0
++b = a // runtime: actual source is uint64, exceeds int8
+diff --git a/tests/NativeRuntimeExpressionUnsupported.stl b/tests/NativeRuntimeExpressionUnsupported.stl
+new file mode 100644
+index 0000000..61b9784
+--- /dev/null
++++ b/tests/NativeRuntimeExpressionUnsupported.stl
+@@ -0,0 +1,6 @@
++a = int8 1
++flag = 1
++if flag {
++    a = int64 5000000
++}
++writeln a + 1 // compile-time rejection: use int64 a + 1
+diff --git a/tests/NativeRuntimeLegacy.expected.txt b/tests/NativeRuntimeLegacy.expected.txt
+new file mode 100644
+index 0000000..1b0b3ad
+--- /dev/null
++++ b/tests/NativeRuntimeLegacy.expected.txt
+@@ -0,0 +1,2 @@
++legacy truth
++5000000
+diff --git a/tests/NativeRuntimeLegacy.stl b/tests/NativeRuntimeLegacy.stl
+new file mode 100644
+index 0000000..c4787f1
+--- /dev/null
++++ b/tests/NativeRuntimeLegacy.stl
+@@ -0,0 +1,9 @@
++// Number retains its legacy implicit-assignment behavior.
++a = 2
++flag = 0
++if flag {
++    a = int8 1
++}
++if a writeln "legacy truth"
++a = 5000000
++writeln a
+diff --git a/tests/NativeRuntimeNumeric.expected.txt b/tests/NativeRuntimeNumeric.expected.txt
+new file mode 100644
+index 0000000..ee55426
+--- /dev/null
++++ b/tests/NativeRuntimeNumeric.expected.txt
+@@ -0,0 +1,14 @@
++-10
++100
++100
++18446744073709551615
++100
++100
++18446744073709551615
++18446744073709551615
++18446744073709551615
++120
++true
++2.5
++3.5
++300
+diff --git a/tests/NativeRuntimeNumeric.stl b/tests/NativeRuntimeNumeric.stl
+new file mode 100644
+index 0000000..c7cd36b
+--- /dev/null
++++ b/tests/NativeRuntimeNumeric.stl
+@@ -0,0 +1,54 @@
++// Different numeric encodings at the same join, in a function frame.
++function choose(flag) {
++    a = int8 -10
++    if flag {
++        a = uint64 18446744073709551615
++    }
++    writeln a
++    a = 100
++    writeln a
++    return int64 a
++}
++writeln choose(0)
++writeln choose(1)
++
++// An exact unsigned payload is retained on the path that produced it.
++a = int8 1
++flag = 1
++if flag {
++    a = uint64 18446744073709551615
++}
++writeln a
++writeln uint64 a
++
++// Another numeric join can read an already-tagged predecessor.
++if flag == 0 {
++    a = float32 1.5
++}
++writeln a
++
++// The actual source tag controls checked conversion to a sized target.
++a = 120
++b = int8 0
++b = a
++writeln b
++
++// Typed truth uses the actual tag, not the compiler's last emitted branch.
++x = uint1 0
++if flag {
++    x = int64 1
++}
++if x writeln "true"
++
++// Fields use the same tagged cell machinery.
++struct Point {
++    x = int8 5
++}
++if flag {
++    Point.x = float32 2.5
++}
++writeln Point.x
++Point.x = 3.5
++writeln Point.x
++Point.x = int16 300
++writeln Point.x
+diff --git a/tests/NativeRuntimeTruthError.stl b/tests/NativeRuntimeTruthError.stl
+new file mode 100644
+index 0000000..953b35a
+--- /dev/null
++++ b/tests/NativeRuntimeTruthError.stl
+@@ -0,0 +1,6 @@
++a = uint1 0
++flag = 1
++if flag {
++    a = int64 2
++}
++if a writeln "must not print"
+diff --git a/tests/verify_runtime_numeric_tags_x64.py b/tests/verify_runtime_numeric_tags_x64.py
+new file mode 100644
+index 0000000..3b970f4
+--- /dev/null
++++ b/tests/verify_runtime_numeric_tags_x64.py
+@@ -0,0 +1,87 @@
++"""Component test for the tagged-cell machine instructions on Linux x86-64.
++Not a test of the C# compiler, branch inference, conversions, or Windows PE.
++Run from repository root: python3 tests/verify_runtime_numeric_tags_x64.py
++"""
++import ctypes
++import mmap
++import platform
++import random
++import re
++import struct
++from pathlib import Path
++
++assert platform.machine().lower() in ('x86_64', 'amd64')
++src = Path('STL/Compiler/Native/X64Emitter.cs').read_text()
++
++def method(name):
++    m = re.search(r'\b(?:void|int|PackedLocal) ' + name + r'\([^\n]*\)\s*\{', src)
++    assert m, name
++    depth = 1
++    for i in range(m.end(), len(src)):
++        depth += (src[i] == '{') - (src[i] == '}')
++        if depth == 0:
++            return src[m.end():i]
++    raise AssertionError(name)
++
++def instruction(fragment):
++    m = re.search(r'Emit\((0x[0-9A-Fa-f]+(?:\s*,\s*0x[0-9A-Fa-f]+)*)\)', fragment)
++    assert m, fragment
++    return bytes(int(x, 16) for x in m.group(1).split(','))
++
++# Extract the literal opcodes used by the current emitter, including the
++# packed int64 payload, packed uint8 tag, and raw integer tag comparison.
++lea = instruction(method('PackedLocalAddress'))
++assert lea == bytes.fromhex('48 8d 84 24')
++to_rax = instruction(method('ValueToRax'))
++to_value = instruction(method('RaxToValue'))
++read = method('ReadPackedElement')
++read_payload = instruction(read.split('case 11: case 12:')[1])
++read_tag = instruction(read.split('case 6:')[1])
++write = method('WritePackedElement')
++address_to_rdx = instruction(write)
++write_payload = instruction(write.split('case 8:')[1])
++write_tag = instruction(write.split('case 1:')[1])
++compare = method('CompareRaxConstant')
++move_r10 = instruction(compare)
++cmp_rax_r10 = instruction(compare.split('Int64(')[1])
++assert 'JumpCondition(0x85, target)' in method('JumpIfTagDiffers')
++
++# SysV test function(tag, raw_payload, &matched_tag). Adapt the stack and
++# argument locations, then run the emitter's raw read/write/compare opcodes.
++b = bytearray(bytes.fromhex('48 83 ec 18 49 89 d3')) # reserve stack, save output pointer in r11
++
++def add(x): b.extend(x)
++def addr(offset): add(lea + struct.pack('<I', offset))
++def store(offset, opcode):
++    addr(offset); add(address_to_rdx + to_rax + opcode)
++def load(offset, opcode):
++    addr(offset); add(opcode + to_value)
++
++add(bytes.fromhex('66 48 0f 6e c6')) # xmm0 = raw payload argument
++store(0, write_payload)
++add(bytes.fromhex('66 48 0f 6e c7')) # xmm0 = tag argument
++store(8, write_tag)
++# Number=0, the 17 explicit numeric kinds start at enum ordinal 5.
++tags = [0] + list(range(5, 22))
++for tag in tags:
++    load(8, read_tag)
++    add(to_rax + move_r10 + struct.pack('<Q', tag) + cmp_rax_r10)
++    add(b'\x0f\x85'); fix = len(b); add(b'\0' * 4)
++    load(0, read_payload); add(to_rax)
++    add(bytes.fromhex('41 c6 03') + bytes([tag])) # matched tag
++    add(bytes.fromhex('48 83 c4 18 c3'))
++    struct.pack_into('<i', b, fix, len(b) - fix - 4)
++add(bytes.fromhex('41 c6 03 ff 31 c0 48 83 c4 18 c3'))
++mem = mmap.mmap(-1, len(b), prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
++mem.write(b)
++fn = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_uint64, ctypes.c_uint64,
++                      ctypes.POINTER(ctypes.c_uint8))(ctypes.addressof(ctypes.c_char.from_buffer(mem)))
++rng = random.Random(87)
++count = 0
++for tag in range(256):
++    for value in [0, 1, 127, 255, 2**63, 2**64-1, 0x8000000000000000, 0x3ff8000000000000] + [rng.getrandbits(64) for _ in range(32)]:
++        matched = ctypes.c_uint8(254)
++        actual = fn(tag, value, ctypes.byref(matched))
++        assert (actual, matched.value) == ((value, tag) if tag in tags else (0, 255)), (tag, value)
++        count += 1
++print(f'{count} tagged-cell opcode checks passed')

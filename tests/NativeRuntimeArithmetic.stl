@@ -1,0 +1,63 @@
+// Run the same arithmetic against the actual kind of the selected branch.
+function exercise(flag) {
+    a = int8 10
+    if flag {
+        a = int64 5000000
+    }
+    a += int8 100
+    writeln a
+    writeln a + int16 2
+    writeln int64 6000000 - a
+    a -= int8 10
+    a /= int8 2
+    a *= int8 2
+    writeln a
+    target = int64 0
+    target = a + int8 1
+    writeln target
+    return int64 (a + int8 2)
+}
+writeln exercise(0)
+writeln exercise(1)
+
+// Exact unsigned arithmetic must not go through binary64.
+b = uint8 10
+flag = 1
+if flag {
+    b = uint64 18446744073709551615
+}
+b -= uint8 1
+writeln b
+writeln uint64 18446744073709551615 - b
+
+// A floating tag is preserved by ordinary assignment and compound assignment.
+f = int8 1
+if flag {
+    f = float16 1.5
+}
+f += float32 0.25
+writeln f
+writeln float64 (f * int8 2)
+
+// Right hand side must be evaluated once, not once per possible tag.
+function once() {
+    writeln "once"
+    return int8 1
+}
+x = int8 1
+if flag {
+    x = int32 10
+}
+x += once()
+writeln x
+if x - int8 10 writeln "true"
+
+// A tagged field uses the same arithmetic dispatch.
+struct Point {
+    x = int8 2
+}
+if flag {
+    Point.x = int64 5000000
+}
+Point.x = Point.x + int8 1
+writeln Point.x

@@ -1,0 +1,29 @@
+// Native regression: null is distinct from the string "null" and numeric zero.
+writeln "null=" + null
+n = null
+writeln n
+writeln n + 5
+writeln !n
+writeln len(n)
+function emptyValue() {
+    return null
+}
+writeln "return=" + emptyValue()
+
+text = "hello"
+chars = stringToArray(text)
+writeln len(chars)
+writeln "string array item=" + chars[0]
+writeln chars[4]
+chars[1] = "a"
+writeln chars[1]
+function firstCharacter(items) {
+    return items[0]
+}
+writeln firstCharacter(chars)
+empty = stringToArray("")
+writeln len(empty)
+ukrainian = stringToArray("СТЛ")
+writeln ukrainian[1]
+gcCollect()
+writeln chars[4]

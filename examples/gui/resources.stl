@@ -1,0 +1,62 @@
+// @stl subsystem=windows
+import stlgui stl
+
+function resourcesProc(hwnd message wParam lParam) {
+    if message == 273 {
+        id = guiCommandId(wParam)
+        if id == 201 {
+            path = guiOpenFile()
+            if path != "" {
+                guiSetText(guiControl(hwnd, 101), path)
+                guiInvalidate(hwnd)
+            }
+            return 1
+        }
+        if id == 202 {
+            path = guiSaveFile()
+            if path != "" { guiSetText(hwnd, "Selected: " + path) }
+            return 1
+        }
+    }
+    if message == 15 {
+        paint = newArray(72)
+        dc = guiBeginPaint(hwnd, paint)
+        if dc != 0 {
+            edit = guiControl(hwnd, 101)
+            if edit != 0 {
+                path = guiGetText(edit)
+                if path != "" {
+                    bitmap = guiLoadBitmap(path, 240, 150)
+                    if bitmap != 0 {
+                        guiDrawBitmap(dc, bitmap, 20, 100, 240, 150)
+                        guiDeleteGdiObject(bitmap)
+                    } else { guiDrawText(dc, 20, 100, "Select a valid BMP file.") }
+                }
+            }
+            guiEndPaint(hwnd, paint)
+            return 1
+        }
+    }
+    return 0
+}
+
+if guiRegister("resourcesProc") != 0 {
+    win = guiWindow("resourcesProc", "STL graphics resources", 100, 100, 550, 340)
+    if win != 0 {
+        edit = guiEdit(win, 101, "", 20, 15, 470, 30)
+        openButton = guiButton(win, 201, "Open BMP", 20, 55, 150, 30)
+        saveButton = guiButton(win, 202, "Choose save path", 180, 55, 170, 30)
+        font = guiCreateFont(18, 500, 0)
+        if font != 0 {
+            guiSetFont(edit, font)
+            guiSetFont(openButton, font)
+            guiSetFont(saveButton, font)
+        }
+        guiShow(win)
+        guiUpdate(win)
+        guiRun(win)
+        if guiExists(win) != 0 { guiClose(win) }
+        if font != 0 { guiDeleteGdiObject(font) }
+    }
+    guiUnregister("resourcesProc")
+}

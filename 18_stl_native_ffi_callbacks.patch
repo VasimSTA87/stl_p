@@ -1,0 +1,369 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 1c9740d..1a86832 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -31,6 +31,8 @@ namespace STL.Compiler.Native
+         private readonly Dictionary<string, ForeignSignature> foreignFunctions =
+             new Dictionary<string, ForeignSignature>(StringComparer.Ordinal);
+         private readonly List<ForeignSignature> foreignOrder = new List<ForeignSignature>();
++        private readonly Dictionary<string, X64Emitter.Label> callbackEntries =
++            new Dictionary<string, X64Emitter.Label>(StringComparer.Ordinal);
+ 
+         private static bool IsKernel32Function(string name)
+         {
+@@ -212,6 +214,11 @@ namespace STL.Compiler.Native
+                 if (!(child is FunctionDefineStatement)) EmitStatement(child);
+             emitter.EndFrame(true);
+             foreach (FunctionInfo info in functionOrder) EmitFunction(info);
++            foreach (var callback in callbackEntries)
++            {
++                var info = specializations[Signature(callback.Key, new[] { ValueKind.Number, ValueKind.Number })];
++                emitter.EmitEnumCallback(callback.Value, info.Entry);
++            }
+             emitter.EmitHeapRuntime();
+         }
+ 
+@@ -311,6 +318,9 @@ namespace STL.Compiler.Native
+                 if (!info.ReturnKind.HasValue)
+                     throw new CompilerException("Native: cannot infer return type of '" +
+                         info.Definition.NativeName + "'; a recursive function needs a concrete base return.", 0);
++            foreach (var callback in callbackEntries)
++                if (specializations[Signature(callback.Key, new[] { ValueKind.Number, ValueKind.Number })].ReturnKind != ValueKind.Number)
++                    throw new CompilerException("Native: callback must return a number: '" + callback.Key + "'.", 0);
+         }
+ 
+         private void MergeReturn(FunctionInfo info, ValueKind? kind)
+@@ -542,10 +552,20 @@ namespace STL.Compiler.Native
+                 if (foreignFunctions.TryGetValue(call.NativeName, out foreign))
+                 {
+                     if (args.Count != foreign.Parameters.Length) throw BuiltinArity(call.NativeName, foreign.Parameters.Length);
+-                    if (known)
+-                        for (int i = 0; i < types.Length; i++)
+-                            if (types[i] != ForeignArgumentKind(foreign.Parameters[i]))
+-                                throw new CompilerException("Native: incorrect extern argument type for '" + call.NativeName + "'.", 0);
++                    for (int i = 0; i < args.Count; i++)
++                    {
++                        if (foreign.Parameters[i] == ForeignKind.EnumCallback)
++                        {
++                            string name = ForeignSignature.CallbackName(args[i]);
++                            FunctionDefineStatement callback;
++                            if (!functions.TryGetValue(name, out callback) || callback.NativeParameters.Count != 2)
++                                throw new CompilerException("Native: callback must name a user function with two arguments: '" + name + "'.", 0);
++                            GetSpecialization(callback, new[] { ValueKind.Number, ValueKind.Number });
++                            if (!callbackEntries.ContainsKey(name)) callbackEntries.Add(name, new X64Emitter.Label());
++                        }
++                        if (known && types[i] != ForeignArgumentKind(foreign.Parameters[i]))
++                            throw new CompilerException("Native: incorrect extern argument type for '" + call.NativeName + "'.", 0);
++                    }
+                     return ValueKind.Number;
+                 }
+                 if (IsKernel32Function(call.NativeName))
+@@ -574,7 +594,7 @@ namespace STL.Compiler.Native
+         private static ValueKind ForeignArgumentKind(ForeignKind kind)
+         {
+             if (kind.IsBuffer()) return ValueKind.Array;
+-            return kind.IsText() ? ValueKind.String : ValueKind.Number;
++            return kind.IsText() || kind == ForeignKind.EnumCallback ? ValueKind.String : ValueKind.Number;
+         }
+ 
+         private ValueKind EmitCall(FunctionalExpression call, bool discardResult = false)
+@@ -600,7 +620,11 @@ namespace STL.Compiler.Native
+                 int bufferIndex = -1;
+                 for (int i = 0; i < arguments.Count; i++)
+                 {
+-                    if (foreign.Parameters[i].IsBuffer())
++                    if (foreign.Parameters[i] == ForeignKind.EnumCallback)
++                    {
++                        slots[i] = emitter.PrepareEnumCallback(callbackEntries[ForeignSignature.CallbackName(arguments[i])]);
++                    }
++                    else if (foreign.Parameters[i].IsBuffer())
+                     {
+                         bufferIndex = i;
+                         slots[i] = emitter.PrepareForeignBuffer(originals[i], foreign.Parameters[i] == ForeignKind.InOutBytes);
+@@ -1301,7 +1325,7 @@ namespace STL.Compiler.Native
+ 
+ namespace STL.Compiler.Native
+ {
+-    internal enum ForeignKind { I32, U32, F64, Utf8, Utf16, NullPointer, Void, I64, U64, F32, Handle, OutBytes, InOutBytes }
++    internal enum ForeignKind { I32, U32, F64, Utf8, Utf16, NullPointer, Void, I64, U64, F32, Handle, OutBytes, InOutBytes, EnumCallback }
+ 
+     internal static class ForeignKinds
+     {
+@@ -1352,10 +1376,20 @@ namespace STL.Compiler.Native
+                 case "nullptr": if (!result) return ForeignKind.NullPointer; break;
+                 case "outbytes": if (!result) return ForeignKind.OutBytes; break;
+                 case "inoutbytes": if (!result) return ForeignKind.InOutBytes; break;
++                case "enumcallback": if (!result) return ForeignKind.EnumCallback; break;
+             }
+             throw Invalid("unsupported " + (result ? "return" : "parameter") + " type '" + text + "'.");
+         }
+ 
++        internal static string CallbackName(Expression expression)
++        {
++            var literal = expression as ValueExpression;
++            var value = literal == null ? null : literal.NativeValue as StringValue;
++            if (value == null || string.IsNullOrEmpty(value.ToString()))
++                throw Invalid("enumcallback requires a literal STL function name.");
++            return value.ToString();
++        }
++
+         internal static ForeignSignature Parse(FunctionalExpression call)
+         {
+             var args = call.NativeArguments;
+@@ -1392,6 +1426,22 @@ namespace STL.Compiler.Native
+             // Reject multiple buffers until aliasing (the same array passed twice)
+             // can preserve the exact pointer identity and in/out semantics.
+             if (bufferCount > 1) throw Invalid("at most one mutable byte buffer is supported per declaration.");
++            // Only documented synchronous, caller-thread enumerators are enabled.
++            // The native GC and interpreter state are not thread-safe.
++            if (Array.IndexOf(signature.Parameters, ForeignKind.EnumCallback) >= 0)
++            {
++                bool valid = string.Equals(library, "user32.dll", StringComparison.OrdinalIgnoreCase) &&
++                    signature.Result == ForeignKind.I32 && (
++                    (export == "EnumWindows" && signature.Parameters.Length == 2 &&
++                        signature.Parameters[0] == ForeignKind.EnumCallback && signature.Parameters[1] == ForeignKind.Handle) ||
++                    (export == "EnumChildWindows" && signature.Parameters.Length == 3 &&
++                        signature.Parameters[0] == ForeignKind.Handle && signature.Parameters[1] == ForeignKind.EnumCallback &&
++                        signature.Parameters[2] == ForeignKind.Handle) ||
++                    (export == "EnumThreadWindows" && signature.Parameters.Length == 3 &&
++                        signature.Parameters[0] == ForeignKind.U32 && signature.Parameters[1] == ForeignKind.EnumCallback &&
++                        signature.Parameters[2] == ForeignKind.Handle));
++                if (!valid) throw Invalid("enumcallback is restricted to EnumWindows, EnumChildWindows and EnumThreadWindows with their exact signatures.");
++            }
+             return signature;
+         }
+ 
+@@ -1506,7 +1556,10 @@ namespace STL.Compiler.Native
+             bindings.Add(signature.Alias, new Binding { Signature = signature, Target = target });
+         }
+ 
+-        internal static bool TryInvoke(string name, Value[] args, out Value value)
++        [System.Runtime.InteropServices.UnmanagedFunctionPointer(System.Runtime.InteropServices.CallingConvention.Winapi)]
++        private delegate int EnumCallbackDelegate(IntPtr window, IntPtr context);
++
++        internal static bool TryInvoke(string name, Value[] args, out Value value, FunctionalExpression call)
+         {
+             value = null;
+             Binding binding;
+@@ -1518,10 +1571,40 @@ namespace STL.Compiler.Native
+             ArrayValue mutableArray = null;
+             IntPtr mutableBuffer = IntPtr.Zero;
+             byte[] mutableBytes = null;
++            EnumCallbackDelegate callbackRoot = null;
++            Exception callbackError = null;
+             try
+             {
+                 for (int i = 0; i < args.Length; i++)
+                 {
++                    if (types[i] == ForeignKind.EnumCallback)
++                    {
++                        string callbackName = ForeignSignature.CallbackName(call.NativeArguments[i]);
++                        var target = Functions.Get(callbackName) as UserDefineFunction;
++                        if (target == null || target.GetArgsCount() != 2)
++                            throw new Exception("STL extern: callback must name a user function with two arguments.");
++                        callbackRoot = (window, context) =>
++                        {
++                            // Never unwind a managed exception across an unmanaged callback.
++                            if (callbackError != null) return 0;
++                            try
++                            {
++                                long hwnd = window.ToInt64(), data = context.ToInt64();
++                                const long limit = 9007199254740991L;
++                                if (hwnd < 0 || hwnd > limit || data < 0 || data > limit)
++                                    throw new Exception("STL extern: callback argument out of exact range.");
++                                var invocation = new FunctionalExpression(callbackName, new List<Expression> {
++                                    new ValueExpression(new DoubleValue((double)hwnd)),
++                                    new ValueExpression(new DoubleValue((double)data)) });
++                                var resultValue = invocation.Eval() as DoubleValue;
++                                if (resultValue == null) throw new Exception("STL extern: callback must return a number.");
++                                return resultValue.ToDouble() != 0 ? 1 : 0;
++                            }
++                            catch (Exception error) { callbackError = error; return 0; }
++                        };
++                        values[i] = System.Runtime.InteropServices.Marshal.GetFunctionPointerForDelegate(callbackRoot);
++                        continue;
++                    }
+                     if (types[i].IsBuffer())
+                     {
+                         mutableArray = args[i] as ArrayValue;
+@@ -1593,6 +1676,7 @@ namespace STL.Compiler.Native
+                     }
+                 }
+                 object result = binding.Target.DynamicInvoke(values);
++                if (callbackError != null) throw new Exception("STL extern: callback failed.", callbackError);
+                 double numeric;
+                 const long maxExact = 9007199254740991L;
+                 switch (binding.Signature.Result)
+@@ -1625,6 +1709,7 @@ namespace STL.Compiler.Native
+             }
+             finally
+             {
++                GC.KeepAlive(callbackRoot);
+                 foreach (IntPtr buffer in buffers) System.Runtime.InteropServices.Marshal.FreeHGlobal(buffer);
+             }
+         }
+diff --git a/STL/Compiler/Native/README.md b/STL/Compiler/Native/README.md
+index fa4bf46..4a2341e 100644
+--- a/STL/Compiler/Native/README.md
++++ b/STL/Compiler/Native/README.md
+@@ -287,7 +287,7 @@ if dc != 0 {
+ ```
+ 
+ This queries display dimensions in device units and releases the acquired DC.
+-It is not a window toolkit; callbacks and a custom message loop are future work.
++It is not a window toolkit; a custom message loop is future work.
+ 
+ `tests/NativeFfiWindow.stl` is a manual desktop test of the 12-argument
+ `CreateWindowExW` API with a built-in window class. Expected output on success
+@@ -312,8 +312,7 @@ not retain or free the temporary pointer. STL cannot check writes performed
+ inside arbitrary native DLL code. Always pass the correct capacity in the
+ units required by the external API. The buffer is bytes, not UTF-16 code units;
+ there is no automatic terminator, length argument, or text decoding. Do not
+-reuse a pointer returned into the borrowed buffer. Asynchronous writes and
+-callbacks are not supported. Use trusted, correctly declared DLLs only.
++reuse a pointer returned into the borrowed buffer. Asynchronous writes and retaining callbacks are not supported. Use trusted, correctly declared DLLs only.
+ 
+ ```stl
+ extern("upperBytes", "user32.dll", "CharUpperBuffA", "u32", "inoutbytes", "u32")
+@@ -326,3 +325,48 @@ writeln buf[2]
+ 
+ Expected output: `3`, `65`, `66`, `67` (ASCII uppercase ABC). See
+ `tests/NativeCompilerSmoke.ps1` for copy-back and invalid-input regression tests.
++
++
++### Synchronous window-enumeration callbacks
++
++`enumcallback` is a restricted FFI parameter. It accepts a literal name of
++an STL function with exactly two numeric parameters. The function returns a
++number: zero stops enumeration, any nonzero value continues. The backend
++emits a Windows x64 ABI adapter which calls the existing STL function ABI.
++The interpreter uses a rooted managed delegate and reports a callback
++exception after the DLL returns, never unwinding it across native code.
++
++Supported declarations (exact signatures only):
++
++```stl
++extern("enumTop", "user32.dll", "EnumWindows", "i32", "enumcallback", "handle")
++extern("enumChild", "user32.dll", "EnumChildWindows", "i32", "handle", "enumcallback", "handle")
++extern("enumThread", "user32.dll", "EnumThreadWindows", "i32", "u32", "enumcallback", "handle")
++```
++
++For example:
++
++```stl
++extern("enumTop", "user32.dll", "EnumWindows", "i32", "enumcallback", "handle")
++function onWindow(hwnd context) {
++    writeln hwnd > 0
++    writeln context
++    return 0
++}
++writeln enumTop("onWindow", 42)
++```
++
++On an interactive desktop with at least one enumerated top-level window,
++expected output is `1`, `42`, `0`. `EnumChildWindows`'s return value is not
++meaningful; use it as a statement. The context and handles must fit STL's
++nonnegative exact-integer range (0..2^53-1). Callback names are resolved at
++compile time. Existing differences in interpreter/native variable scopes
++still apply, so use local parameters and values. Only synchronous,
++caller-thread enumeration is supported. Do not use a callback as a saved
++function pointer, WNDPROC, timer callback or worker-thread callback. No
++message loop or arbitrary callback signature is provided.
++
++See `tests/NativeFfiCallbacks.stl` for a manual desktop test. Set
++`STL_TEST_DESKTOP_CALLBACKS=1` before running the smoke tests on a desktop
++with visible windows to enable the callback parity and GC tests. Headless
++runs still include compilation rejection cases.
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 1cce0ef..fa76cd6 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -445,6 +445,33 @@ namespace STL.Compiler.Native
+             Mark(done);
+         }
+ 
++        // The pointer is RIP-relative, so ASLR does not require a relocation.
++        public int PrepareEnumCallback(Label thunk)
++        {
++            Emit(0x48, 0x8D, 0x05); BranchReference(thunk); // lea rax,[rip+rel32]
++            RaxToValue();
++            int slot = NewSlot(); StoreSlot(slot); return slot;
++        }
++
++        // WNDENUMPROC: BOOL CALLBACK(HWND, LPARAM). Both arguments are
++        // restricted to nonnegative exact STL numbers. The private STL ABI
++        // takes an RCX pointer to consecutive binary64 words and returns XMM0.
++        public void EmitEnumCallback(Label thunk, Label target)
++        {
++            Mark(thunk);
++            BeginFrame(false); // no references in adapter slots; callee registers its own roots
++            int first = NewSlot(); int second = NewSlot();
++            Emit(0x48, 0x89, 0xC8); // mov rax,rcx
++            CheckForeignExactInteger(ForeignKind.Handle, "callback argument out of exact range");
++            RaxToNumber(); StoreSlot(first);
++            Emit(0x48, 0x89, 0xD0); // mov rax,rdx (success path above preserves RDX)
++            CheckForeignExactInteger(ForeignKind.Handle, "callback argument out of exact range");
++            RaxToNumber(); StoreSlot(second);
++            Call(target, first);
++            TruthToEax(); // map STL truth to Win32 BOOL, including NaN
++            EndFrame(false); // roots=false preserves EAX
++        }
++
+         public void ForeignCall(ForeignSignature signature, int[] slots)
+         {
+             // Win64 uses positional registers for the first four arguments.
+diff --git a/STL/Expressions/FunctionalExpression.cs b/STL/Expressions/FunctionalExpression.cs
+index 360135e..2e7212b 100644
+--- a/STL/Expressions/FunctionalExpression.cs
++++ b/STL/Expressions/FunctionalExpression.cs
+@@ -39,7 +39,7 @@ namespace STL.Expressions
+                 values[i] = arguments[i].Eval();
+             }
+             Value foreignValue;
+-            if (STL.Compiler.Native.ForeignInterpreter.TryInvoke(name, values, out foreignValue)) return foreignValue;
++            if (STL.Compiler.Native.ForeignInterpreter.TryInvoke(name, values, out foreignValue, this)) return foreignValue;
+             Function function = Functions.Get(name);
+             if (function is UserDefineFunction userDefineFunction)
+             {
+diff --git a/tests/NativeCompilerSmoke.ps1 b/tests/NativeCompilerSmoke.ps1
+index 0990bf1..e03f792 100644
+--- a/tests/NativeCompilerSmoke.ps1
++++ b/tests/NativeCompilerSmoke.ps1
+@@ -389,6 +389,20 @@ try {
+     Test-Rejected 'ffi-buffer-type' 'extern("wrongBytes","user32.dll","CharUpperBuffA","u32","inoutbytes","u32") wrongBytes("abc",3)'
+     Test-Rejected 'ffi-buffer-two' 'extern("twoBytes","msvcrt.dll","memcpy","handle","outbytes","inoutbytes","u64")'
+     Test-Rejected 'ffi-buffer-return' 'extern("returnBytes","msvcrt.dll","malloc","outbytes","u64")'
++    # Callbacks run synchronously on the same thread. On an interactive desktop
++    # EnumWindows invokes the function at least once; stop after the first window.
++    # Keep the desktop-dependent smoke test separate from headless CI.
++    Test-Rejected 'ffi-callback-return-type' 'extern("enumRet","user32.dll","EnumWindows","i32","enumcallback","handle") function enumBad(wnd ctx) { return "bad" } enumRet("enumBad",0)'
++    Test-Rejected 'ffi-callback-arity' 'extern("enumArity","user32.dll","EnumWindows","i32","enumcallback","handle") function enumOne(wnd) { return 0 } enumArity("enumOne",0)'
++    Test-Rejected 'ffi-callback-missing' 'extern("enumMissing","user32.dll","EnumWindows","i32","enumcallback","handle") enumMissing("missingCallback",0)'
++    Test-Rejected 'ffi-callback-notliteral' 'extern("enumLiteral","user32.dll","EnumWindows","i32","enumcallback","handle") function enumOk(wnd ctx) { return 0 } cbName = "enumOk" enumLiteral(cbName,0)'
++    Test-Rejected 'ffi-callback-unsupported-export' 'extern("badCallback","user32.dll","SetTimer","i32","enumcallback","handle")'
++    Test-Rejected 'ffi-callback-wrong-signature' 'extern("badCallback2","user32.dll","EnumWindows","i32","handle","enumcallback")'
++    Test-Rejected 'ffi-callback-return-pointer' 'extern("badCallback3","user32.dll","EnumWindows","enumcallback")'
++    if ($env:STL_TEST_DESKTOP_CALLBACKS -eq '1') {
++        Test-StructureParity 'ffi-callback-enum' 'extern("enumTop","user32.dll","EnumWindows","i32","enumcallback","handle") function onNativeWindow(wnd ctx) { writeln wnd > 0 writeln ctx return 0 } writeln enumTop("onNativeWindow",42)' "1`n42`n0"
++        Test-Program 'ffi-callback-gc' 'extern("enumGc","user32.dll","EnumWindows","i32","enumcallback","handle") function onGcWindow(wnd ctx) { tempArr = newArray(10,20) gcCollect() writeln tempArr[1] return 0 } outerArr = newArray(1,2) enumGc("onGcWindow",0) gcCollect() writeln outerArr[1]' "20`n2"
++    }
+     Write-Host 'Native compiler smoke tests passed.'
+ }
+ finally { Remove-Item $temp -Recurse -Force }
+diff --git a/tests/NativeFfiCallbacks.stl b/tests/NativeFfiCallbacks.stl
+new file mode 100644
+index 0000000..b63a481
+--- /dev/null
++++ b/tests/NativeFfiCallbacks.stl
+@@ -0,0 +1,11 @@
++// Run on an interactive Windows desktop in either STL mode.
++extern("enumTop", "user32.dll", "EnumWindows", "i32", "enumcallback", "handle")
++
++function onWindow(hwnd context) {
++    writeln hwnd > 0
++    writeln context
++    return 0
++}
++
++writeln enumTop("onWindow", 42)
++// Expected on a desktop with at least one top-level window: 1, 42, 0.

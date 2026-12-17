@@ -1,0 +1,54 @@
+// Compare with NativePackedLocals.expected.txt in native mode.
+a = int8 -128
+b = uint16 65535
+c = float8 -1.5
+d = float16 0.125
+e = float32 2.5
+f = uint64 18446744073709551615
+flag0 = uint1 1
+flag1 = uint1 0
+flag2 = uint1 1
+flag3 = uint1 0
+flag4 = uint1 1
+flag5 = uint1 0
+flag6 = uint1 1
+flag7 = uint1 0
+flag8 = uint1 1
+flag7 = true
+flag0 = false
+writeln a
+writeln b
+writeln c
+writeln d
+writeln e
+writeln f
+writeln flag0
+writeln flag1
+writeln flag2
+writeln flag7
+writeln flag8
+a = int64 9007199254740993
+writeln a
+a = "hello"
+writeln a
+a = int8 127
+writeln a
+struct Point {
+    x = int8 -10
+    y = float16 2.5
+    visible = uint1 1
+    text = "point"
+}
+Point.x = int32 5000000
+Point.y = 3.5
+Point.visible = false
+writeln Point.x
+writeln Point.y
+writeln Point.visible
+writeln Point.text
+function choose(flag value) {
+    if flag return value
+    return uint64 0
+}
+writeln choose(uint1 1 uint64 18446744073709551615)
+writeln choose(uint1 0 uint64 18446744073709551615)

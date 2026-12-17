@@ -1,52 +1,13 @@
-// ASM-like demo: Intel-style commands, labels, jumps and memory operands [addr]/[reg]
+// Real bitwise arithmetic and fixed-width STL values (no virtual registers).
+// Use STL Native x64 to compile these operations to machine instructions.
 
-public function main() {
-	writeln "ASM STYLE START"
+a = uint8 240
+b = uint8 15
+writeln a & b
+writeln a | b
+writeln a ^ b
+writeln a >> uint8 2
 
-	MOV AX 12
-	MOV BX 5
-
-loop:
-	CMP AX BX
-	JE equal
-	SUB AX 1
-	JMP loop
-
-equal:
-	MOV [100] AX
-	MOV CX [100]
-	NOT CX
-	SHL CX 1
-
-	MOV DX 200
-	MOV [DX] 33
-	MOV BX [DX]
-
-	CMP BX 33
-	JNE failed
-	JMP done
-
-failed:
-	writeln "JNE branch"
-
-done:
-	CMP AX 5
-	JG greater_than_five
-	JLE less_or_equal_five
-
-greater_than_five:
-	writeln "AX > 5"
-	JMP print_values
-
-less_or_equal_five:
-	writeln "AX <= 5"
-
-print_values:
-	writeln AX
-	writeln BX
-	writeln CX
-	writeln load(100)
-	writeln load(200)
-}
-
-main()
+// Native-only example of a real OS call:
+// extern("processId" "kernel32.dll" "GetCurrentProcessId" "uint32")
+// writeln processId()

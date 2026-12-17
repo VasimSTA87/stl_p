@@ -1,0 +1,7 @@
+a = int8 10
+flag = 1
+if flag {
+    a = uint64 18446744073709551615
+}
+a -= int8 1 // requires explicit conversion, only when the actual tag is uint64
+writeln "unreachable"

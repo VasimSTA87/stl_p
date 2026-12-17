@@ -1,0 +1,14 @@
+function square(x) {
+    return x * x
+}
+
+keep = newArray(42, 43)
+a = newArray(1, -2, 3, 4, 5, 6, 7)
+b = parallelMap("square", a, 4)
+gcCollect()
+writeln len(b)
+writeln b[0]
+writeln b[1]
+writeln b[6]
+writeln a[1]
+writeln keep[0]

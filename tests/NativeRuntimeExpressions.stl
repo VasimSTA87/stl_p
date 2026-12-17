@@ -1,0 +1,50 @@
+function once() {
+    writeln "once"
+    return int8 2
+}
+flag = 1
+a = int8 10
+b = int16 20
+if flag {
+    a = int64 5000000
+    b = int32 30
+}
+writeln a + b
+writeln (a + b) * int8 2 - once()
+c = a + b
+writeln c
+b = a - int64 4999990
+writeln b
+c = b
+writeln c
+writeln a > b
+writeln (a > b) && (b == int32 10)
+writeln !(a < b)
+writeln -b
+writeln "value=" + (a + b)
+// Typed arrays accept runtime values and indices without an explicit cast.
+values = newArray(int64 0 a b)
+values[0] = a + b
+idx = int8 0
+if flag {
+    idx = uint16 1
+}
+arrSet(values idx b + int8 1)
+writeln values[0]
+writeln arrGet(values idx)
+writeln values[2]
+// Two unsigned runtime values retain the complete 64-bit payload.
+u = uint8 1
+v = uint8 2
+if flag {
+    u = uint64 18446744073709551615
+    v = uint64 1
+}
+writeln u - v
+writeln u > v
+// Fresh tagged values, copied to existing protected fields.
+struct Point {
+    x = int64 0
+}
+Point.x = a + b
+writeln Point.x

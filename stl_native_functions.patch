@@ -1,0 +1,474 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index ec2c93e..94c6e4d 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -20,6 +20,15 @@ namespace STL.Compiler.Native
+         private readonly Stack<X64Emitter.Label> breakTargets = new Stack<X64Emitter.Label>();
+         private readonly Stack<X64Emitter.Label> continueTargets = new Stack<X64Emitter.Label>();
+         private int controlDepth;
++        private readonly Dictionary<string, FunctionInfo> functions = new Dictionary<string, FunctionInfo>(StringComparer.Ordinal);
++        private readonly List<FunctionInfo> functionOrder = new List<FunctionInfo>();
++        private X64Emitter.Label returnTarget;
++
++        private sealed class FunctionInfo
++        {
++            internal FunctionDefineStatement Definition;
++            internal X64Emitter.Label Entry = new X64Emitter.Label();
++        }
+ 
+         private NativeCompiler()
+         {
+@@ -51,9 +60,89 @@ namespace STL.Compiler.Native
+             var tokens = new Lexer(source ?? string.Empty).Tokenize();
+             Statement program = new STL.Parser.Parser(tokens).Parse();
+             var compiler = new NativeCompiler();
+-            compiler.EmitStatement(program);
++            compiler.EmitProgram(program);
+             byte[] code = compiler.emitter.Finish();
+-            return PeWriter.Build(code, compiler.emitter.FrameSize, compiler.emitter.StringData);
++            return PeWriter.Build(code, compiler.emitter.Frames, compiler.emitter.StringData);
++        }
++
++        private void EmitProgram(Statement program)
++        {
++            var root = program as BlockStatement;
++            if (root == null) throw Unsupported(program);
++            // Native declarations are static and only allowed at top level.
++            foreach (Statement child in root.NativeStatements)
++            {
++                var definition = child as FunctionDefineStatement;
++                if (definition == null) continue;
++                string name = definition.NativeName;
++                if (functions.ContainsKey(name))
++                    throw new CompilerException("Native: duplicate function '" + name + "'.", 0);
++                var names = new HashSet<string>(StringComparer.Ordinal);
++                foreach (string parameter in definition.NativeParameters)
++                {
++                    RejectRegister(parameter);
++                    if (parameter == "pi" || parameter == "e" || parameter == "zero" || !names.Add(parameter))
++                        throw new CompilerException("Native: invalid or duplicate parameter '" + parameter + "'.", 0);
++                }
++                var info = new FunctionInfo { Definition = definition };
++                functions.Add(name, info);
++                functionOrder.Add(info);
++            }
++            foreach (Statement child in root.NativeStatements)
++                if (!(child is FunctionDefineStatement)) EmitStatement(child);
++            emitter.EndFrame(true);
++            foreach (FunctionInfo info in functionOrder) EmitFunction(info);
++        }
++
++        private void EmitFunction(FunctionInfo info)
++        {
++            // Each invocation owns its local variables and temporary slots.
++            variables.Clear(); stringVariables.Clear(); assigned.Clear();
++            controlDepth = 0;
++            returnTarget = new X64Emitter.Label();
++            emitter.Mark(info.Entry);
++            emitter.BeginFrame();
++            var parameters = info.Definition.NativeParameters;
++            for (int i = 0; i < parameters.Count; i++)
++            {
++                int slot = emitter.NewSlot();
++                variables.Add(parameters[i], slot);
++                assigned.Add(parameters[i]);
++                emitter.LoadArgument(i);
++                emitter.StoreSlot(slot);
++            }
++            InitializeNumber("pi", Math.PI);
++            InitializeNumber("e", Math.E);
++            InitializeNumber("zero", 0);
++            EmitStatement(info.Definition.NativeBody);
++            emitter.LoadNumber(0); // Falling off the body returns zero.
++            emitter.Mark(returnTarget);
++            emitter.EndFrame(false);
++            returnTarget = null;
++        }
++
++        private void EmitCall(FunctionalExpression call)
++        {
++            FunctionInfo info;
++            if (!functions.TryGetValue(call.NativeName, out info))
++                throw new CompilerException("Native: unknown or unsupported function '" + call.NativeName + "'.", 0);
++            var args = call.NativeArguments;
++            if (args.Count != info.Definition.NativeParameters.Count)
++                throw new CompilerException("Native: incorrect argument count for '" + call.NativeName + "'.", 0);
++            // Reserve all argument slots before compiling any expression:
++            // nested calls and binary temporaries must not split this array.
++            int first = -1;
++            for (int i = 0; i < args.Count; i++)
++            {
++                int slot = emitter.NewSlot();
++                if (i == 0) first = slot;
++            }
++            for (int i = 0; i < args.Count; i++)
++            {
++                RequireNumber(args[i]);
++                emitter.StoreSlot(first + i * 8);
++            }
++            emitter.Call(info.Entry, first);
+         }
+ 
+         private void EmitStatement(Statement statement)
+@@ -64,6 +153,23 @@ namespace STL.Compiler.Native
+                 foreach (Statement child in block.NativeStatements) EmitStatement(child);
+                 return;
+             }
++            var returned = statement as ReturnStatement;
++            if (returned != null)
++            {
++                if (returnTarget == null)
++                    throw new CompilerException("Native: return outside a function.", 0);
++                RequireNumber(returned.NativeExpression);
++                emitter.Jump(returnTarget);
++                return;
++            }
++            var callStatement = statement as FunctionalStatement;
++            if (callStatement != null)
++            {
++                EmitExpression(callStatement.NativeFunction);
++                return;
++            }
++            if (statement is FunctionDefineStatement)
++                throw new CompilerException("Native: functions must be declared at top level.", 0);
+             var assignment = statement as AssigmentStatement;
+             if (assignment != null)
+             {
+@@ -201,6 +307,12 @@ namespace STL.Compiler.Native
+         // True means XMM0 contains a string pointer; false means a binary64 number.
+         private bool EmitExpression(Expression expression)
+         {
++            var call = expression as FunctionalExpression;
++            if (call != null)
++            {
++                EmitCall(call);
++                return false;
++            }
+             var literal = expression as ValueExpression;
+             if (literal != null)
+             {
+diff --git a/STL/Compiler/Native/PeWriter.cs b/STL/Compiler/Native/PeWriter.cs
+index c94296e..39695bc 100644
+--- a/STL/Compiler/Native/PeWriter.cs
++++ b/STL/Compiler/Native/PeWriter.cs
+@@ -1,5 +1,6 @@
+ using System;
+ using System.IO;
++using System.Collections.Generic;
+ using System.Text;
+ 
+ namespace STL.Compiler.Native
+@@ -16,8 +17,6 @@ namespace STL.Compiler.Native
+         private const int FileAlignment = 0x200;
+         private const int SectionAlignment = 0x1000;
+         private const int HeadersSize = 0x200;
+-        private const int Pdata = 144;
+-        private const int Unwind = 156;
+         internal const int DataSize = 164;
+         internal const int StringFormat = 136;
+         internal const int StringNewLineFormat = 140;
+@@ -35,13 +34,23 @@ namespace STL.Compiler.Native
+             return checked(TextRva + Align(codeSize, SectionAlignment));
+         }
+ 
+-        internal static byte[] Build(byte[] code, int frameSize, byte[] strings)
++        internal static byte[] Build(byte[] code, IList<X64Emitter.Frame> frames, byte[] strings)
+         {
+-            if (code == null || code.Length == 0 || frameSize < 40 || frameSize > 4088 || frameSize % 16 != 8)
+-                throw new ArgumentException("Invalid native code or stack frame.");
++            if (code == null || code.Length == 0 || frames == null || frames.Count == 0)
++                throw new ArgumentException("Invalid native code or stack frames.");
++            int previousEnd = 0;
++            foreach (var frame in frames)
++            {
++                if (frame.Start != previousEnd || frame.End <= frame.Start || frame.End > code.Length ||
++                    frame.Size < 40 || frame.Size > 4088 || frame.Size % 16 != 8)
++                    throw new ArgumentException("Invalid native frame metadata.");
++                previousEnd = frame.End;
++            }
++            if (previousEnd != code.Length) throw new ArgumentException("Incomplete frame metadata.");
++            int pdata = Align(checked(DataSize + strings.Length), 4);
+             int textRawSize = Align(code.Length, FileAlignment);
+             int dataRva = DataRva(code.Length);
+-            byte[] data = BuildData(dataRva, code.Length, frameSize, strings);
++            byte[] data = BuildData(dataRva, frames, strings, pdata);
+             int dataRawSize = Align(data.Length, FileAlignment);
+             byte[] file = new byte[checked(HeadersSize + textRawSize + dataRawSize)];
+             using (var stream = new MemoryStream(file))
+@@ -78,7 +87,7 @@ namespace STL.Compiler.Native
+                 for (int i = 0; i < 16; i++)
+                 {
+                     if (i == 1) { w.Write(dataRva); w.Write(40); } // import directory
+-                    else if (i == 3) { w.Write(dataRva + Pdata); w.Write(12); } // exception table
++                    else if (i == 3) { w.Write(dataRva + pdata); w.Write(checked(frames.Count * 12)); } // exception table
+                     else if (i == 12) { w.Write(dataRva + PrintfIat); w.Write(24); } // IAT
+                     else { w.Write(0u); w.Write(0u); }
+                 }
+@@ -92,9 +101,10 @@ namespace STL.Compiler.Native
+             return file;
+         }
+ 
+-        private static byte[] BuildData(int rva, int codeSize, int frameSize, byte[] strings)
++        private static byte[] BuildData(int rva, IList<X64Emitter.Frame> frames, byte[] strings, int pdata)
+         {
+-            byte[] data = new byte[checked(DataSize + strings.Length)];
++            int unwind = checked(pdata + frames.Count * 12);
++            byte[] data = new byte[checked(unwind + frames.Count * 8)];
+             using (var stream = new MemoryStream(data))
+             using (var w = new BinaryWriter(stream))
+             {
+@@ -113,12 +123,17 @@ namespace STL.Compiler.Native
+                 stream.Position = NewLineFormat; AsciiZ(w, "%.15g\n");
+                 stream.Position = StringFormat; AsciiZ(w, "%s");
+                 stream.Position = StringNewLineFormat; AsciiZ(w, "%s\n");
+-                // Single RUNTIME_FUNCTION record and UNWIND_INFO (UWOP_ALLOC_LARGE).
+-                stream.Position = Pdata;
+-                w.Write(TextRva); w.Write(TextRva + codeSize); w.Write(rva + Unwind);
+-                stream.Position = Unwind;
+-                w.Write((byte)1); w.Write((byte)7); w.Write((byte)2); w.Write((byte)0);
+-                w.Write((byte)7); w.Write((byte)1); w.Write((ushort)(frameSize / 8));
++                // Sorted RUNTIME_FUNCTION table, with one UNWIND_INFO per frame.
++                for (int i = 0; i < frames.Count; i++)
++                {
++                    var frame = frames[i];
++                    stream.Position = pdata + i * 12;
++                    w.Write(TextRva + frame.Start); w.Write(TextRva + frame.End);
++                    w.Write(rva + unwind + i * 8);
++                    stream.Position = unwind + i * 8;
++                    w.Write((byte)1); w.Write((byte)7); w.Write((byte)2); w.Write((byte)0);
++                    w.Write((byte)7); w.Write((byte)1); w.Write((ushort)(frame.Size / 8));
++                }
+                 stream.Position = DataSize; w.Write(strings);
+             }
+             return data;
+diff --git a/STL/Compiler/Native/README.md b/STL/Compiler/Native/README.md
+index 7fcc9cd..7839f30 100644
+--- a/STL/Compiler/Native/README.md
++++ b/STL/Compiler/Native/README.md
+@@ -55,7 +55,29 @@ been executed on Windows during preparation of this patch.
+   or post-test condition, even if the loop is guaranteed to execute.
+   Changes between numeric and string types inside control flow are rejected;
+   straight-line reassignments remain supported. Comparisons are numeric only.
+-- Functions, arrays, modules, graphics, simulated registers, bitwise and
++- Top-level user functions, numeric arguments and numeric return values,
++  standalone calls, recursion, mutual recursion and forward calls. For example:
++
++  ```stl
++  function factorial(n) {
++      if n <= 1 { return 1 }
++      return n * factorial(n - 1)
++  }
++  writeln factorial(6)
++  ```
++
++  Expected output: `720`. Function declarations use the existing parser's
++  space-separated parameter names (`function add(a b)`). Calls can use commas.
++  Falling through the body returns zero. Arguments are evaluated left to right.
++  Each call has its own stack frame; arguments and locals are isolated from
++  callers and top-level variables. This is intentionally different from the
++  current interpreter's scope lookup, which may update existing outer names.
++  `pi`, `e`, `zero` are initialized independently in each function. Globals,
++  dynamic declarations, external functions, string arguments/returns and
++  overloading are not implemented. Recursion uses the finite Windows stack.
++  Each frame has its own PE exception/unwind record. Internal calls use a
++  private pointer-to-arguments ABI; imported CRT calls still use Windows x64 ABI.
++- Arrays, modules, graphics, simulated registers, bitwise and
+   string operations remain unsupported. Unsupported nodes produce an error,
+   rather than fallback execution.
+ - Each variable and binary expression uses a stack slot. The stack frame is
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 8f8dded..9c5affc 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -13,7 +13,15 @@ namespace STL.Compiler.Native
+         private readonly List<byte> strings = new List<byte>();
+         private readonly List<BranchFixup> branches = new List<BranchFixup>();
+         private int slots;
+-        private int frameSize;
++        private int frameStart = -1;
++        private readonly List<Frame> frames = new List<Frame>();
++
++        internal sealed class Frame
++        {
++            internal int Start, End, Size;
++        }
++
++        internal IList<Frame> Frames { get { return frames.AsReadOnly(); } }
+ 
+         private sealed class Fixup
+         {
+@@ -135,12 +143,61 @@ namespace STL.Compiler.Native
+             Emit(0x20, 0xD0); // and al, dl
+         }
+ 
+-        public X64Emitter()
++        public X64Emitter() { BeginFrame(); }
++
++        public void BeginFrame()
+         {
+-            Emit(0x48, 0x81, 0xEC); // sub rsp, imm32; patched at Finish
++            if (frameStart >= 0) throw new InvalidOperationException("Previous frame is open.");
++            frameStart = code.Count;
++            slots = 0;
++            Emit(0x48, 0x81, 0xEC); // sub rsp, imm32
+             Int32(0);
+         }
+ 
++        // Private STL ABI: RCX points to consecutive binary64 arguments in
++        // the caller frame. The callee copies them into its own local slots.
++        // This pointer stays valid across the call, and XMM0 is the result.
++        public void LoadArgument(int index)
++        {
++            Emit(0xF2, 0x0F, 0x10, 0x81); // movsd xmm0, [rcx+disp32]
++            Int32(checked(index * 8));
++        }
++
++        public void Call(Label target, int firstArgumentSlot)
++        {
++            if (firstArgumentSlot < 0) Emit(0x31, 0xC9); // xor ecx, ecx
++            else
++            {
++                Emit(0x48, 0x8D, 0x8C, 0x24); // lea rcx, [rsp+disp32]
++                Int32(firstArgumentSlot);
++            }
++            Emit(0xE8); // call rel32
++            BranchReference(target);
++        }
++
++        public void EndFrame(bool entryPoint)
++        {
++            if (frameStart < 0) throw new InvalidOperationException("No open frame.");
++            int required = 32 + slots * 8;
++            int frameSize = ((required + 8 + 15) & ~15) - 8;
++            Patch32(frameStart + 3, frameSize);
++            if (entryPoint)
++            {
++                Emit(0x31, 0xC9); // xor ecx, ecx
++                Emit(0xFF, 0x15); // call exit(0)
++                DataReference(PeWriter.ExitIat);
++                Emit(0x0F, 0x0B); // ud2
++            }
++            else
++            {
++                Emit(0x48, 0x81, 0xC4); // add rsp, imm32
++                Int32(frameSize);
++                Emit(0xC3); // ret
++            }
++            frames.Add(new Frame { Start = frameStart, End = code.Count, Size = frameSize });
++            frameStart = -1;
++        }
++
+         public int NewSlot()
+         {
+             // The first 32 bytes are the Windows x64 outgoing shadow space.
+@@ -151,8 +208,6 @@ namespace STL.Compiler.Native
+             return offset;
+         }
+ 
+-        public int FrameSize { get { return frameSize; } }
+-
+         public void LoadNumber(double value)
+         {
+             Emit(0x48, 0xB8); // mov rax, imm64
+@@ -226,14 +281,7 @@ namespace STL.Compiler.Native
+ 
+         public byte[] Finish()
+         {
+-            // Entry RSP is 8 mod 16; make it 16-byte aligned before calls.
+-            int required = 32 + slots * 8;
+-            frameSize = ((required + 8 + 15) & ~15) - 8;
+-            Patch32(3, frameSize);
+-            Emit(0x31, 0xC9); // xor ecx, ecx
+-            Emit(0xFF, 0x15); // call exit(0), which flushes stdout
+-            DataReference(PeWriter.ExitIat);
+-            Emit(0x0F, 0x0B); // ud2: exit must not return
++            if (frameStart >= 0) throw new InvalidOperationException("Unclosed frame.");
+             foreach (BranchFixup branch in branches)
+             {
+                 if (branch.Target.Position < 0) throw new InvalidOperationException("Unbound branch label.");
+diff --git a/STL/Expressions/FunctionalExpression.cs b/STL/Expressions/FunctionalExpression.cs
+index b4c11ba..ec6ead9 100644
+--- a/STL/Expressions/FunctionalExpression.cs
++++ b/STL/Expressions/FunctionalExpression.cs
+@@ -10,6 +10,9 @@ namespace STL.Expressions
+         private readonly string name;
+         private readonly List<Expression> arguments;
+ 
++        internal string NativeName { get { return name; } }
++        internal IList<Expression> NativeArguments { get { return arguments.AsReadOnly(); } }
++
+         public FunctionalExpression(string name, List<Expression> arguments)
+         {
+             this.name = name;
+diff --git a/STL/Statements/FunctionDefineStatement.cs b/STL/Statements/FunctionDefineStatement.cs
+index be79c43..0cc117e 100644
+--- a/STL/Statements/FunctionDefineStatement.cs
++++ b/STL/Statements/FunctionDefineStatement.cs
+@@ -10,6 +10,10 @@ namespace STL.Statements
+         private readonly Statement body;
+         private readonly AccessModifier accessModifier;
+ 
++        internal string NativeName { get { return name; } }
++        internal IList<string> NativeParameters { get { return argNames.AsReadOnly(); } }
++        internal Statement NativeBody { get { return body; } }
++
+         public FunctionDefineStatement(string name, List<string> argNames, Statement body, AccessModifier accessModifier = AccessModifier.Private)
+         {
+             this.name = name;
+diff --git a/STL/Statements/FunctionalStatement.cs b/STL/Statements/FunctionalStatement.cs
+index b7d71d5..caf8aad 100644
+--- a/STL/Statements/FunctionalStatement.cs
++++ b/STL/Statements/FunctionalStatement.cs
+@@ -6,6 +6,8 @@ namespace STL.Statements
+     {
+         private readonly Expression function;
+ 
++        internal Expression NativeFunction { get { return function; } }
++
+         public FunctionalStatement(Expression function)
+         {
+             this.function = function;
+diff --git a/STL/Statements/ReturnStatement.cs b/STL/Statements/ReturnStatement.cs
+index 6e1151f..a6964e2 100644
+--- a/STL/Statements/ReturnStatement.cs
++++ b/STL/Statements/ReturnStatement.cs
+@@ -9,6 +9,8 @@ namespace STL.Statements
+         private readonly Expression expression;
+         private Value result;
+ 
++        internal Expression NativeExpression { get { return expression; } }
++
+         public ReturnStatement(Expression expression)
+         {
+             this.expression = expression;
+diff --git a/tests/NativeCompilerSmoke.ps1 b/tests/NativeCompilerSmoke.ps1
+index 52d91b9..87a3262 100644
+--- a/tests/NativeCompilerSmoke.ps1
++++ b/tests/NativeCompilerSmoke.ps1
+@@ -91,6 +91,26 @@ try {
+     Test-Rejected 'type-change-in-loop' 'a = 1 while a { a = "text" }'
+     Test-Rejected 'break-outside-loop' 'break'
+     Test-Rejected 'continue-outside-loop' 'continue'
++    Test-Program 'function-add' 'function add(a b) { return a + b } writeln add(10, 20)' '30'
++    Test-Program 'function-default' 'function say() { writeln 7 } say() writeln say()' "7`n7`n0"
++    Test-Program 'function-recursion' 'function fact(n) { if n <= 1 { return 1 } return n * fact(n - 1) } writeln fact(6)' '720'
++    Test-Program 'function-fibonacci' 'function fib(n) { if n <= 1 { return n } return fib(n - 1) + fib(n - 2) } writeln fib(10)' '55'
++    Test-Program 'function-arguments' 'function six(a b c d f g) { return a + b + c + d + f + g } writeln six(1, 2, 3, 4, 5, 6)' '21'
++    Test-Program 'function-nested-args' 'function twice(x) { return x * 2 } function sum(a b c) { return a + b + c } writeln sum(twice(2), twice(3) + 1, twice(4))' '19'
++    Test-Program 'function-local' 'x = 10 function f(x) { x = x + 1 return x } writeln f(2) writeln x' "3`n10"
++    Test-Program 'function-forward' 'writeln f(5) function f(x) { return x * 2 }' '10'
++    Test-Program 'function-mutual-recursion' 'function even(n) { if n == 0 { return 1 } return odd(n - 1) } function odd(n) { if n == 0 { return 0 } return even(n - 1) } writeln even(10) writeln odd(10)' "1`n0"
++    Test-Program 'function-return-loop' 'function f(n) { while n > 0 { if n == 2 { return n } n-- } return 0 } writeln f(5)' '2'
++    Test-Program 'function-output' 'function f(a) { writeln "value" writeln a return a + 1 } writeln f(4)' "value`n4`n5"
++    Test-Rejected 'function-arity' 'function f(a) { return a } writeln f()'
++    Test-Rejected 'function-missing' 'writeln noSuchFunction(1)'
++    Test-Rejected 'function-string-argument' 'function f(a) { return a } writeln f("text")'
++    Test-Rejected 'function-string-return' 'function f() { return "text" } writeln f()'
++    Test-Rejected 'function-duplicate' 'function f() { return 1 } function f() { return 2 }'
++    Test-Rejected 'function-duplicate-param' 'function f(a a) { return a }'
++    Test-Rejected 'function-nested-definition' 'if 1 { function f() { return 1 } }'
++    Test-Rejected 'function-global-read' 'x = 4 function f() { return x } writeln f()'
++    Test-Rejected 'return-outside-function' 'return 1'
+     Write-Host 'Native compiler smoke tests passed.'
+ }
+ finally { Remove-Item $temp -Recurse -Force }

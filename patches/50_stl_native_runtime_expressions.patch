@@ -1,0 +1,1137 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 974e5e5..05726e5 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -228,6 +228,8 @@ namespace STL.Compiler.Native
+         private sealed class RuntimeCell
+         {
+             internal int Payload, Tag;
++            // Null means all numeric tags are possible (persistent cells).
++            internal HashSet<ValueKind> PossibleKinds;
+         }
+         private readonly Dictionary<string, RuntimeCell> runtimeCells =
+             new Dictionary<string, RuntimeCell>(StringComparer.Ordinal);
+@@ -896,7 +898,10 @@ namespace STL.Compiler.Native
+             if (returned != null)
+             {
+                 if (function == null) throw new CompilerException("Native: return outside a function.", 0);
+-                MergeReturn(function, InferExpression(returned.NativeExpression, locals));
++                ValueKind? returnedKind = InferExpression(returned.NativeExpression, locals);
++                if (returnedKind == ValueKind.RuntimeNumeric)
++                    throw new CompilerException("Native: explicitly convert runtime numeric function results.", 0);
++                MergeReturn(function, returnedKind);
+                 return;
+             }
+             var call = statement as FunctionalStatement;
+@@ -987,7 +992,7 @@ namespace STL.Compiler.Native
+                 ValueKind? kind;
+                 if (!locals.TryGetValue(key, out kind))
+                     throw StructureError("field '" + key + "' is not definitely assigned (global structures cannot be accessed inside functions yet).");
+-                return kind == ValueKind.RuntimeNumeric ? null : kind;
++                return kind;
+             }
+             var variable = expression as VariableExpression;
+             if (variable != null)
+@@ -995,7 +1000,7 @@ namespace STL.Compiler.Native
+                 ValueKind? kind;
+                 if (!locals.TryGetValue(variable.NativeName, out kind))
+                     throw new CompilerException("Native: variable '" + variable.NativeName + "' is not definitely assigned.", 0);
+-                return kind == ValueKind.RuntimeNumeric ? null : kind;
++                return kind;
+             }
+             var index = expression as ArrayAccesExpression;
+             if (index != null)
+@@ -1014,6 +1019,7 @@ namespace STL.Compiler.Native
+                 ValueKind? left = InferExpression(binary.NativeLeft, locals);
+                 ValueKind? right = InferExpression(binary.NativeRight, locals);
+                 if (binary.NativeOperator == "+" && (left == ValueKind.String || right == ValueKind.String)) return ValueKind.String;
++                if (left == ValueKind.RuntimeNumeric || right == ValueKind.RuntimeNumeric) return ValueKind.RuntimeNumeric;
+                 if (left.HasValue && right.HasValue)
+                     return IsSizedFloat(left.Value) || IsSizedFloat(right.Value) ? PromoteFloat(left.Value, right.Value) :
+                         IsSizedInteger(left.Value) || IsSizedInteger(right.Value) ? PromoteSized(left.Value, right.Value) : ValueKind.Number;
+@@ -1025,6 +1031,7 @@ namespace STL.Compiler.Native
+                 ValueKind? left = InferExpression(comparison.NativeLeft, locals);
+                 ValueKind? right = InferExpression(comparison.NativeRight, locals);
+                 if (!left.HasValue || !right.HasValue) return null;
++                if (left == ValueKind.RuntimeNumeric || right == ValueKind.RuntimeNumeric) return ValueKind.uint1;
+                 return IsSizedNumeric(left.Value) || IsSizedNumeric(right.Value) ? ValueKind.uint1 : ValueKind.Number;
+             }
+             var unary = expression as UnaryExpression;
+@@ -1032,6 +1039,7 @@ namespace STL.Compiler.Native
+             {
+                 ValueKind? operand = InferExpression(unary.NativeOperand, locals);
+                 if (!operand.HasValue) return null;
++                if (operand == ValueKind.RuntimeNumeric) return unary.NativeOperator == '!' ? ValueKind.uint1 : ValueKind.RuntimeNumeric;
+                 return IsSizedNumeric(operand.Value) ? (unary.NativeOperator == '!' ? ValueKind.uint1 : operand.Value) : ValueKind.Number;
+             }
+             var call = expression as FunctionalExpression;
+@@ -1051,6 +1059,8 @@ namespace STL.Compiler.Native
+                 {
+                     if (args.Count != definition.NativeParameters.Count)
+                         throw new CompilerException("Native: incorrect argument count for '" + call.NativeName + "'.", 0);
++                    if (Array.IndexOf(types, ValueKind.RuntimeNumeric) >= 0)
++                        throw new CompilerException("Native: explicitly convert runtime numeric function arguments.", 0);
+                     return known ? GetSpecialization(definition, types).ReturnKind : null;
+                 }
+                 if (call.NativeName == "parallelPair" || call.NativeName == "parallelMap")
+@@ -1170,6 +1180,7 @@ namespace STL.Compiler.Native
+         {
+             ValueKind expected = ForeignArgumentKind(target);
+             return source == expected || (expected == ValueKind.Number && IsSizedNumeric(source)) ||
++                (source == ValueKind.RuntimeNumeric && target.SizedName() != null) ||
+                 (target.IsBuffer() && source == TypedArrayKind(ValueKind.uint8));
+         }
+ 
+@@ -1184,11 +1195,21 @@ namespace STL.Compiler.Native
+                 var originals = new int[arguments.Count];
+                 var slots = new int[arguments.Count];
+                 var sourceKinds = new ValueKind[arguments.Count];
++                var taggedArguments = new RuntimeCell[arguments.Count];
+                 // Evaluate every argument first (as the interpreter does), retaining
+                 // original references across any allocation in later arguments.
+                 for (int i = 0; i < arguments.Count; i++)
+                 {
+-                    ValueKind kind = EmitExpression(arguments[i]);
++                    ValueKind kind;
++                    if (!IsStableRuntimeBoolean(arguments[i]) && TryEmitRuntimeValue(arguments[i], out taggedArguments[i]))
++                    {
++                        kind = ValueKind.RuntimeNumeric;
++                        if (!AcceptsForeignArgument(foreign.Parameters[i], kind))
++                            throw new CompilerException("Native: runtime numeric FFI arguments require a full numeric signature (e.g. uint64) or explicit conversion.", 0);
++                        sourceKinds[i] = kind;
++                        continue;
++                    }
++                    kind = EmitExpression(arguments[i]);
+                     sourceKinds[i] = kind;
+                     if (!AcceptsForeignArgument(foreign.Parameters[i], kind))
+                         throw new CompilerException("Native: incorrect extern argument type for '" + call.NativeName + "'.", 0);
+@@ -1219,13 +1240,16 @@ namespace STL.Compiler.Native
+                     }
+                     else
+                     {
+-                        emitter.LoadSlot(originals[i]);
++                        if (taggedArguments[i] == null) emitter.LoadSlot(originals[i]);
+                         ForeignKind parameter = foreign.Parameters[i];
+                         string typedName = parameter.SizedName();
+                         if (typedName != null)
+                         {
+                             ValueKind target = ExplicitKind(typedName);
+-                            ConvertTyped(sourceKinds[i], target, false, "extern " + foreign.Alias + " argument " + (i + 1));
++                            string context = "extern " + foreign.Alias + " argument " + (i + 1);
++                            if (taggedArguments[i] != null)
++                                EmitRuntimeCases(taggedArguments[i], context, kind => ConvertTyped(kind, target, false, context));
++                            else ConvertTyped(sourceKinds[i], target, false, context);
+                             if (IsSizedInteger(target))
+                             {
+                                 // A checked, sign/zero-extended integer ABI word already lives in XMM0.
+@@ -1402,22 +1426,33 @@ namespace STL.Compiler.Native
+                     var tags = new List<int>();
+                     ValueKind? elementKind = null;
+                     var elementKinds = new List<ValueKind>();
++                    var taggedElements = new List<RuntimeCell>();
+                     foreach (Expression arg in args)
+                     {
+-                        ValueKind argKind = EmitExpression(arg);
++                        RuntimeCell captured = null;
++                        ValueKind argKind;
++                        if (elementKind.HasValue && !IsStableRuntimeBoolean(arg) && TryEmitRuntimeValue(arg, out captured))
++                            argKind = ValueKind.RuntimeNumeric;
++                        else argKind = EmitExpression(arg);
+                         if (slots.Count == 0 && arg is ExplicitTypeExpression && IsSizedNumeric(argKind)) elementKind = argKind;
+                         int slot = emitter.NewSlot();
+-                        emitter.StoreSlot(slot);
++                        if (captured == null) emitter.StoreSlot(slot);
+                         slots.Add(slot);
+                         elementKinds.Add(argKind);
++                        taggedElements.Add(captured);
+                     }
+                     // Evaluate all arguments before conversions, as in the interpreter.
+                     for (int i = 0; i < slots.Count; i++)
+                     {
+                         if (elementKind.HasValue)
+                         {
+-                            emitter.LoadSlot(slots[i]);
+-                            ConvertTyped(elementKinds[i], elementKind.Value, false, "typed array initializer");
++                            if (taggedElements[i] != null)
++                                EmitRuntimeCases(taggedElements[i], "typed array initializer", kind => ConvertTyped(kind, elementKind.Value, false, "typed array initializer"));
++                            else
++                            {
++                                emitter.LoadSlot(slots[i]);
++                                ConvertTyped(elementKinds[i], elementKind.Value, false, "typed array initializer");
++                            }
+                             emitter.StoreSlot(slots[i]);
+                             tags.Add(TypedArrayTag(elementKind.Value));
+                         }
+@@ -1525,11 +1560,13 @@ namespace STL.Compiler.Native
+             int value = -1;
+             if (set)
+             {
+-                result = EmitExpression(args[args.Count - 1]);
+-                if (typed)
+-                {
+-                    ConvertTyped(result, target, false, "typed array element");
++                Expression rhs = args[args.Count - 1];
++                if (typed && EmitRuntimeRead(rhs, kind => ConvertTyped(kind, target, false, "typed array element")))
+                     result = target;
++                else
++                {
++                    result = EmitExpression(rhs);
++                    if (typed) { ConvertTyped(result, target, false, "typed array element"); result = target; }
+                 }
+                 value = emitter.NewSlot(); emitter.StoreSlot(value);
+             }
+@@ -1659,15 +1696,15 @@ namespace STL.Compiler.Native
+             RequireArrayIndex(index);
+             int indexSlot = emitter.NewSlot();
+             emitter.StoreSlot(indexSlot);
+-            ValueKind kind = EmitExpression(value);
+             int tag;
+             if (IsTypedArray(arrayKind))
+             {
+                 ValueKind target = TypedAccessKind(arrayKind, 1, true, "arrSet");
+-                ConvertTyped(kind, target, false, "typed array element");
++                if (!EmitRuntimeRead(value, kind => ConvertTyped(kind, target, false, "typed array element")))
++                    ConvertTyped(EmitExpression(value), target, false, "typed array element");
+                 tag = TypedArrayTag(target);
+             }
+-            else tag = ArrayTag(kind);
++            else tag = ArrayTag(EmitExpression(value));
+             int valueSlot = emitter.NewSlot();
+             emitter.StoreSlot(valueSlot);
+             emitter.ArraySet(arraySlot, indexSlot, valueSlot, tag);
+@@ -1785,10 +1822,11 @@ namespace STL.Compiler.Native
+             for (int i = 0; i <= TypedKindCount; i++)
+             {
+                 ValueKind kind = i == 0 ? ValueKind.Number : (ValueKind)((int)ValueKind.uint1 + i - 1);
++                if (cell.PossibleKinds != null && !cell.PossibleKinds.Contains(kind)) continue;
+                 var next = new X64Emitter.Label();
+                 emitter.JumpIfTagDiffers(cell.Tag, (ulong)kind, next);
+                 emitter.LoadSlot(cell.Payload);
+-                body(kind);
++                emitter.EmitScratchCase(() => body(kind));
+                 emitter.Jump(end);
+                 emitter.Mark(next);
+             }
+@@ -1796,91 +1834,211 @@ namespace STL.Compiler.Native
+             emitter.Mark(end);
+         }
+ 
+-        private bool EmitRuntimeRead(Expression expression, Action<ValueKind> body)
++        // A runtime expression has an independently evaluated payload and tag.
++        // Fixed operands do not need a tag dispatch; nested expressions store
++        // their result before the next operand is evaluated.
++        private sealed class NumericOperand
++        {
++            internal RuntimeCell Cell;
++            internal ValueKind? FixedKind;
++        }
++
++        private RuntimeCell NewRuntimeTemporary()
++        {
++            return new RuntimeCell { Payload = emitter.NewSlot(), Tag = emitter.NewSlot(), PossibleKinds = new HashSet<ValueKind>() };
++        }
++
++        private bool IsKnownText(Expression expression)
++        {
++            var literal = expression as ValueExpression;
++            if (literal != null) return literal.NativeValue is StringValue;
++            var variable = expression as VariableExpression;
++            var field = expression as StructureExpression;
++            string name = variable != null ? variable.NativeName : field != null ? FieldKey(field.NativeStructureName, field.NativeFieldName) : null;
++            ValueKind kind;
++            if (name != null) return assigned.Contains(name) && kinds.TryGetValue(name, out kind) && kind == ValueKind.String;
++            var index = expression as ArrayAccesExpression;
++            if (index != null) return kinds.TryGetValue(index.NativeVariable, out kind) && (kind == ValueKind.String || kind == ValueKind.StringArray);
++            var binary = expression as BinaryExpression;
++            if (binary != null) return binary.NativeOperator == "+" && (IsKnownText(binary.NativeLeft) || IsKnownText(binary.NativeRight));
++            var call = expression as FunctionalExpression;
++            return call != null && (call.NativeName == "input" || call.NativeName == "readf" || call.NativeName == "utf16Decode" || call.NativeName == "arrGetString");
++        }
++
++        private bool ContainsRuntimeNumeric(Expression expression)
+         {
+             string name;
+-            if (TryRuntimeName(expression, out name))
++            if (TryRuntimeName(expression, out name)) return true;
++            var binary = expression as BinaryExpression;
++            if (binary != null) return !IsKnownText(binary) && (ContainsRuntimeNumeric(binary.NativeLeft) || ContainsRuntimeNumeric(binary.NativeRight));
++            var comparison = expression as ConditionalExpression;
++            if (comparison != null) return ContainsRuntimeNumeric(comparison.NativeLeft) || ContainsRuntimeNumeric(comparison.NativeRight);
++            var unary = expression as UnaryExpression;
++            return unary != null && ContainsRuntimeNumeric(unary.NativeOperand);
++        }
++
++        private NumericOperand CaptureNumericOperand(Expression expression)
++        {
++            RuntimeCell captured;
++            if (TryEmitRuntimeValue(expression, out captured)) return new NumericOperand { Cell = captured };
++            var cell = NewRuntimeTemporary();
++            ValueKind kind = EmitExpression(expression);
++            if (kind != ValueKind.Number && !IsSizedNumeric(kind))
++                throw new CompilerException("Native: runtime numeric expression requires numeric operands.", 0);
++            emitter.StoreSlot(cell.Payload);
++            return new NumericOperand { Cell = cell, FixedKind = kind };
++        }
++
++        private void EmitOperandCases(NumericOperand operand, Action<ValueKind> body)
++        {
++            if (operand.FixedKind.HasValue)
+             {
+-                EmitRuntimeCases(name, body);
+-                return true;
++                emitter.LoadSlot(operand.Cell.Payload);
++                emitter.EmitScratchCase(() => body(operand.FixedKind.Value));
+             }
+-            return EmitRuntimeArithmetic(expression, (sourceName, sourceKind, resultKind) => body(resultKind));
++            else EmitRuntimeCases(operand.Cell, "numeric expression", body);
+         }
+ 
+-        // Reuse ordinary scratch slots across all mutually exclusive cases.
+-        // Do not re-evaluate either operand while dispatching on the runtime tag.
+-        // The result is consumed in its actual encoding, not coerced to Number.
+-        private bool EmitRuntimeArithmetic(Expression expression, Action<string, ValueKind, ValueKind> consume)
++        private bool EmitRuntimeRead(Expression expression, Action<ValueKind> body)
+         {
+-            var binary = expression as BinaryExpression;
+-            if (binary == null) return false;
+-            string leftName, rightName;
+-            bool taggedLeft = TryRuntimeName(binary.NativeLeft, out leftName);
+-            bool taggedRight = TryRuntimeName(binary.NativeRight, out rightName);
+-            if (!taggedLeft && !taggedRight) return false;
+-            if (taggedLeft && taggedRight)
+-                throw new CompilerException("Native: arithmetic with two runtime-typed operands requires an explicit conversion of one operand.", 0);
+-            string operation = binary.NativeOperator;
+-            if (operation != "+" && operation != "-" && operation != "*" && operation != "/")
+-                throw new CompilerException("Native: runtime numeric arithmetic supports +, -, * and / only.", 0);
+-            string name = taggedLeft ? leftName : rightName;
+-            RuntimeCell source = GetRuntimeCell(name);
+-            // Snapshot the left operand before evaluating the right. Both the
+-            // numeric bits and tag must refer to the same evaluation.
+-            var snapshot = new RuntimeCell { Payload = emitter.NewSlot(), Tag = emitter.NewSlot() };
+-            int fixedSlot = emitter.NewSlot();
+-            if (taggedLeft) SnapshotRuntimeCell(source, snapshot);
+-            ValueKind fixedKind = EmitExpression(taggedLeft ? binary.NativeRight : binary.NativeLeft);
+-            if (fixedKind != ValueKind.Number && !IsSizedNumeric(fixedKind))
+-                throw new CompilerException("Native: runtime arithmetic requires numeric operands.", 0);
+-            emitter.StoreSlot(fixedSlot);
+-            if (taggedRight) SnapshotRuntimeCell(source, snapshot);
+-            int leftScratch = emitter.NewSlot();
+-            EmitRuntimeCases(snapshot, name, actual =>
+-            {
+-                ValueKind left = taggedLeft ? actual : fixedKind;
+-                ValueKind right = taggedRight ? actual : fixedKind;
+-                int leftRaw = taggedLeft ? snapshot.Payload : fixedSlot;
+-                int rightRaw = taggedRight ? snapshot.Payload : fixedSlot;
+-                ValueKind result;
+-                if (IsSizedFloat(left) || IsSizedFloat(right))
+-                {
+-                    result = PromoteFloat(left, right);
+-                    emitter.LoadSlot(leftRaw);
+-                    ConvertToFloatOperand(left, false, "left floating operand");
+-                    emitter.StoreSlot(leftScratch);
+-                    emitter.LoadSlot(rightRaw);
+-                    ConvertToFloatOperand(right, false, "right floating operand");
+-                    emitter.Binary(operation, leftScratch);
+-                    ConvertTyped(result, result, false, "arithmetic result of " + result);
++            RuntimeCell result;
++            if (!TryEmitRuntimeValue(expression, out result)) return false;
++            EmitRuntimeCases(result, "numeric expression", body);
++            return true;
++        }
++
++        private bool TryEmitRuntimeValue(Expression expression, out RuntimeCell cell)
++        {
++            cell = null;
++            if (!ContainsRuntimeNumeric(expression)) return false;
++            // Capture result storage outside all alternative dispatch scopes.
++            RuntimeCell result = NewRuntimeTemporary();
++            string name;
++            if (TryRuntimeName(expression, out name)) SnapshotRuntimeCell(GetRuntimeCell(name), result);
++            else
++            {
++                var binary = expression as BinaryExpression;
++                var comparison = expression as ConditionalExpression;
++                var unary = expression as UnaryExpression;
++                if (binary != null || comparison != null)
++                {
++                    string operation = binary == null ? null : binary.NativeOperator;
++                    if (binary != null && operation != "+" && operation != "-" && operation != "*" && operation != "/")
++                        throw new CompilerException("Native: runtime numeric arithmetic supports +, -, * and / only.", 0);
++                    NumericOperand left = CaptureNumericOperand(binary != null ? binary.NativeLeft : comparison.NativeLeft);
++                    NumericOperand right = CaptureNumericOperand(binary != null ? binary.NativeRight : comparison.NativeRight);
++                    int scratch = emitter.NewSlot();
++                    EmitOperandCases(left, l => EmitOperandCases(right, r =>
++                    {
++                        ValueKind kind;
++                        bool success = binary != null
++                            ? EmitRuntimeBinary(operation, l, r, left.Cell.Payload, right.Cell.Payload, scratch, out kind)
++                            : EmitRuntimeComparison(comparison.NativeOperator, l, r, left.Cell.Payload, right.Cell.Payload, scratch, out kind);
++                        if (success) StoreRuntimePayload(result, kind);
++                    }));
+                 }
+-                else if (IsSizedInteger(left) || IsSizedInteger(right))
++                else if (unary != null)
+                 {
+-                    // A possible but incompatible tag must not reject the
+-                    // entire program at compile time. Fail only on that path.
+-                    if ((left == ValueKind.uint64 && !UnsignedInteger(IntegerOperand(right))) ||
+-                        (right == ValueKind.uint64 && !UnsignedInteger(IntegerOperand(left))))
++                    NumericOperand operand = CaptureNumericOperand(unary.NativeOperand);
++                    EmitOperandCases(operand, kind =>
+                     {
+-                        emitter.RuntimeFailure("mixing uint64 with signed integers requires an explicit conversion");
+-                        return;
+-                    }
+-                    result = PromoteSized(left, right);
+-                    emitter.LoadSlot(leftRaw);
+-                    ConvertInteger(left, result, false, "left integer operand");
+-                    emitter.StoreSlot(leftScratch);
+-                    emitter.LoadSlot(rightRaw);
+-                    ConvertInteger(right, result, false, "right integer operand");
+-                    emitter.SizedBinary(operation, leftScratch, UnsignedInteger(result));
+-                    ConvertInteger(result, result, false, "arithmetic result of " + result);
++                        if (unary.NativeOperator == '!')
++                        {
++                            EmitTruth(kind); emitter.LogicalNot();
++                            emitter.DoubleToSizedInteger(true, 1, false, "logical result");
++                            StoreRuntimePayload(result, ValueKind.uint1);
++                        }
++                        else if (unary.NativeOperator == '-')
++                        {
++                            if (IsSizedInteger(kind)) emitter.SizedNegate(UnsignedInteger(kind));
++                            else emitter.Negate();
++                            if (IsSizedNumeric(kind)) ConvertTyped(kind, kind, false, "negation of " + kind);
++                            StoreRuntimePayload(result, kind);
++                        }
++                        else emitter.RuntimeFailure("runtime numeric unary operator is not supported for this type");
++                    });
+                 }
+-                else
++                else throw new CompilerException("Native: unsupported runtime numeric expression.", 0);
++            }
++            cell = result;
++            return true;
++        }
++
++        private static bool IncompatibleIntegers(ValueKind left, ValueKind right)
++        {
++            return (left == ValueKind.uint64 && !UnsignedInteger(IntegerOperand(right))) ||
++                (right == ValueKind.uint64 && !UnsignedInteger(IntegerOperand(left)));
++        }
++
++        private bool EmitRuntimeBinary(string operation, ValueKind left, ValueKind right, int leftRaw, int rightRaw,
++            int scratch, out ValueKind result)
++        {
++            result = ValueKind.Number;
++            if (IsSizedFloat(left) || IsSizedFloat(right))
++            {
++                result = PromoteFloat(left, right);
++                emitter.LoadSlot(leftRaw); ConvertToFloatOperand(left, false, "left floating operand"); emitter.StoreSlot(scratch);
++                emitter.LoadSlot(rightRaw); ConvertToFloatOperand(right, false, "right floating operand");
++                emitter.Binary(operation, scratch);
++                ConvertTyped(result, result, false, "arithmetic result of " + result);
++            }
++            else if (IsSizedInteger(left) || IsSizedInteger(right))
++            {
++                if (IncompatibleIntegers(left, right))
+                 {
+-                    result = ValueKind.Number;
+-                    emitter.LoadSlot(leftRaw); emitter.StoreSlot(leftScratch);
+-                    emitter.LoadSlot(rightRaw); emitter.Binary(operation, leftScratch);
++                    emitter.RuntimeFailure("mixing uint64 with signed integers requires an explicit conversion");
++                    return false;
+                 }
+-                consume(name, actual, result);
+-            });
++                result = PromoteSized(left, right);
++                emitter.LoadSlot(leftRaw); ConvertInteger(left, result, false, "left integer operand"); emitter.StoreSlot(scratch);
++                emitter.LoadSlot(rightRaw); ConvertInteger(right, result, false, "right integer operand");
++                emitter.SizedBinary(operation, scratch, UnsignedInteger(result));
++                ConvertInteger(result, result, false, "arithmetic result of " + result);
++            }
++            else
++            {
++                emitter.LoadSlot(leftRaw); emitter.StoreSlot(scratch);
++                emitter.LoadSlot(rightRaw); emitter.Binary(operation, scratch);
++            }
++            return true;
++        }
++
++        private bool EmitRuntimeComparison(ConditionalExpression.Operator operation, ValueKind left, ValueKind right,
++            int leftRaw, int rightRaw, int scratch, out ValueKind result)
++        {
++            // Comparisons and logical operations involving runtime values have
++            // a stable uint1 result, irrespective of the selected input tags.
++            result = ValueKind.uint1;
++            if (operation == ConditionalExpression.Operator.And || operation == ConditionalExpression.Operator.Or)
++            {
++                emitter.LoadSlot(leftRaw); EmitTruth(left); emitter.StoreSlot(scratch);
++                emitter.LoadSlot(rightRaw); EmitTruth(right); emitter.Compare(operation, scratch);
++            }
++            else if (IsSizedFloat(left) || IsSizedFloat(right))
++            {
++                emitter.LoadSlot(leftRaw); ConvertToFloatOperand(left, false, "left floating comparison operand"); emitter.StoreSlot(scratch);
++                emitter.LoadSlot(rightRaw); ConvertToFloatOperand(right, false, "right floating comparison operand");
++                emitter.Compare(operation, scratch);
++            }
++            else if (IsSizedInteger(left) || IsSizedInteger(right))
++            {
++                if (IncompatibleIntegers(left, right))
++                {
++                    emitter.RuntimeFailure("mixing uint64 with signed integers requires an explicit conversion");
++                    return false;
++                }
++                ValueKind promoted = PromoteSized(left, right);
++                emitter.LoadSlot(leftRaw); ConvertInteger(left, promoted, false, "left integer comparison operand"); emitter.StoreSlot(scratch);
++                emitter.LoadSlot(rightRaw); ConvertInteger(right, promoted, false, "right integer comparison operand");
++                emitter.SizedCompare(operation, scratch, UnsignedInteger(promoted));
++                return true;
++            }
++            else
++            {
++                emitter.LoadSlot(leftRaw); emitter.StoreSlot(scratch);
++                emitter.LoadSlot(rightRaw); emitter.Compare(operation, scratch);
++            }
++            emitter.DoubleToSizedInteger(true, 1, false, "comparison result");
+             return true;
+         }
+ 
+@@ -1888,10 +2046,13 @@ namespace STL.Compiler.Native
+         {
+             emitter.LoadSlot(source.Payload); emitter.StoreSlot(destination.Payload);
+             emitter.LoadSlot(source.Tag); emitter.StoreSlot(destination.Tag);
++            if (destination.PossibleKinds != null)
++                destination.PossibleKinds = source.PossibleKinds == null ? null : new HashSet<ValueKind>(source.PossibleKinds);
+         }
+ 
+         private void StoreRuntimePayload(RuntimeCell cell, ValueKind kind)
+         {
++            if (cell.PossibleKinds != null) cell.PossibleKinds.Add(kind);
+             emitter.StoreSlot(cell.Payload);
+             emitter.LoadInteger((ulong)kind);
+             emitter.StoreSlot(cell.Tag);
+@@ -1904,38 +2065,55 @@ namespace STL.Compiler.Native
+             bool existing = assigned.Contains(name) && kinds.TryGetValue(name, out previous);
+             // C# definite-assignment analysis does not correlate the boolean.
+             previous = existing ? kinds[name] : ValueKind.Number;
+-            string sourceName;
+-            if (TryRuntimeName(expression, out sourceName))
+-            {
+-                // Read the actual source type; preserve an existing sized target.
+-                // Dynamic-to-dynamic transfers need a separate two-tag dispatch.
+-                if (!existing || !IsSizedNumeric(previous) || explicitChange)
+-                    throw new CompilerException("Native: use an explicit numeric conversion when copying runtime-typed '" + sourceName + "'.", 0);
+-                EmitRuntimeCases(sourceName, source =>
+-                {
+-                    ConvertTyped(source, previous, false, "variable or field '" + name + "' (" + previous + ")");
+-                    emitter.StoreSlot(variables[name]);
+-                });
+-                return;
+-            }
+-            if (EmitRuntimeArithmetic(expression, (runtimeName, actual, result) =>
+-            {
+-                if (existing && previous == ValueKind.RuntimeNumeric && name == runtimeName && !explicitChange)
++            // Comparisons and logical NOT have a statically known result kind.
++            // Other runtime expressions carry a tag through assignments.
++            RuntimeCell source;
++            if (!IsStableRuntimeBoolean(expression) && TryEmitRuntimeValue(expression, out source))
++            {
++                if (uncertain.Contains(name) && !explicitChange)
++                    throw new CompilerException("Native: explicitly reset uncertain variable '" + name + "'.", 0);
++                if (existing && previous == ValueKind.String && !explicitChange)
++                    throw new CompilerException("Native: '" + name + "' has string type; use an explicit numeric prefix to change it.", 0);
++                if (existing && IsSizedNumeric(previous) && !explicitChange)
++                {
++                    EmitRuntimeCases(source, name, kind =>
++                    {
++                        ConvertTyped(kind, previous, false, "variable or field '" + name + "' (" + previous + ")");
++                        emitter.StoreSlot(variables[name]);
++                    });
++                }
++                else if (existing && previous == ValueKind.RuntimeNumeric && !explicitChange)
+                 {
+-                    // The source is the same cell as the destination. Keep its
+-                    // original actual type, including on compound assignment.
+-                    ValueKind target = actual == ValueKind.Number ? result : actual;
+-                    if (actual != ValueKind.Number)
+-                        ConvertTyped(result, target, false, "variable or field '" + name + "' (" + target + ")");
+-                    StoreRuntimePayload(GetRuntimeCell(name), target);
++                    RuntimeCell destination = GetRuntimeCell(name);
++                    // RHS is already snapshotted; inspect the destination only
++                    // after evaluating the entire expression, including calls.
++                    EmitRuntimeCases(destination, name, target =>
++                        EmitRuntimeCases(source, "assignment source", kind =>
++                        {
++                            if (target != ValueKind.Number)
++                                ConvertTyped(kind, target, false, "variable or field '" + name + "' (" + target + ")");
++                            StoreRuntimePayload(destination, target == ValueKind.Number ? kind : target);
++                        }));
+                 }
+-                else if (existing && IsSizedNumeric(previous) && !explicitChange)
++                else
+                 {
+-                    ConvertTyped(result, previous, false, "variable or field '" + name + "' (" + previous + ")");
+-                    emitter.StoreSlot(variables[name]);
++                    RuntimeCell destination = GetRuntimeCell(name);
++                    SnapshotRuntimeCell(source, destination);
++                    int root;
++                    Dictionary<ValueKind, int> locations;
++                    if (namedSlots.TryGetValue(name, out locations) && locations.TryGetValue(ValueKind.Number, out root))
++                        emitter.ClearNamedRoot(root);
++                    foreach (LoopFlow loop in loopFlows)
++                    {
++                        if (loop.Entry.Assigned.Contains(name)) continue;
++                        if (!assigned.Contains(name) && !explicitChange) RecordKind(loop.FirstOrdinary, name, ValueKind.RuntimeNumeric);
++                        RecordKind(loop.ProtectedWrites, name, ValueKind.RuntimeNumeric);
++                    }
++                    variables[name] = destination.Payload; kinds[name] = ValueKind.RuntimeNumeric;
++                    assigned.Add(name); uncertain.Remove(name);
+                 }
+-                else throw new CompilerException("Native: assign a runtime arithmetic result to its own tagged variable or a sized numeric target, or use an explicit numeric conversion.", 0);
+-            })) return;
++                return;
++            }
+             ValueKind next = EmitExpression(expression);
+             if (existing && previous == ValueKind.RuntimeNumeric && !explicitChange)
+             {
+@@ -2211,7 +2389,18 @@ namespace STL.Compiler.Native
+             {
+                 ValueKind expected, actual;
+                 if (!loop.Entry.Kinds.TryGetValue(name, out expected)) continue; // structure marker
+-                if (!assigned.Contains(name) || !kinds.TryGetValue(name, out actual) || actual != expected)
++                bool available = assigned.Contains(name) && kinds.TryGetValue(name, out actual);
++                actual = available ? kinds[name] : ValueKind.Number;
++                if (available && expected == ValueKind.RuntimeNumeric && IsRuntimeNumericKind(actual))
++                {
++                    if (actual != ValueKind.RuntimeNumeric)
++                    {
++                        emitter.LoadSlot(variables[name]);
++                        StoreRuntimePayload(GetRuntimeCell(name), actual);
++                    }
++                    continue;
++                }
++                if (!available || actual != expected)
+                     throw new CompilerException("Native: '" + name + "' must restore type " + expected +
+                         " before loop " + edge + ". Runtime-varying loop types are not supported yet.", 0);
+             }
+@@ -2246,6 +2435,7 @@ namespace STL.Compiler.Native
+             RestoreFlow(loop.Entry);
+             if (increment != null) EmitStatement(increment);
+             RequireLoopEdge(loop, "back edge");
++            RestoreFlow(loop.Entry);
+             if (postTest)
+             {
+                 int firstConditionSlot = emitter.SlotCount;
+@@ -2360,8 +2550,21 @@ namespace STL.Compiler.Native
+         }
+ 
+         // XMM0 contains binary64 or the raw bits of a string/array pointer.
++        private bool IsStableRuntimeBoolean(Expression expression)
++        {
++            var unary = expression as UnaryExpression;
++            return (expression is ConditionalExpression || (unary != null && unary.NativeOperator == '!')) && ContainsRuntimeNumeric(expression);
++        }
++
+         private ValueKind EmitExpression(Expression expression)
+         {
++            if (IsStableRuntimeBoolean(expression))
++            {
++                RuntimeCell result;
++                TryEmitRuntimeValue(expression, out result);
++                emitter.LoadSlot(result.Payload);
++                return ValueKind.uint1;
++            }
+             var explicitInteger = expression as ExplicitTypeExpression;
+             if (explicitInteger != null) return EmitExplicitNumber(explicitInteger);
+             double folded;
+@@ -2466,6 +2669,16 @@ namespace STL.Compiler.Native
+                 bool bitwise = operation == "&" || operation == "|" || operation == "^" || operation == "<<" || operation == ">>";
+                 if (!bitwise && operation != "+" && operation != "-" && operation != "*" && operation != "/")
+                     throw new CompilerException("Native MVP: unsupported binary operator '" + operation + "'.", 0);
++                if (operation == "+" && IsKnownText(binary) &&
++                    (ContainsRuntimeNumeric(binary.NativeLeft) || ContainsRuntimeNumeric(binary.NativeRight)))
++                {
++                    if (!EmitRuntimeRead(binary.NativeLeft, ConvertToText)) ConvertToText(EmitExpression(binary.NativeLeft));
++                    int leftText = emitter.NewSlot(); emitter.StoreSlot(leftText);
++                    if (!EmitRuntimeRead(binary.NativeRight, ConvertToText)) ConvertToText(EmitExpression(binary.NativeRight));
++                    int rightText = emitter.NewSlot(); emitter.StoreSlot(rightText);
++                    emitter.StringConcat(leftText, rightText);
++                    return ValueKind.String;
++                }
+                 ValueKind left = EmitExpression(binary.NativeLeft);
+                 if (!bitwise && left == ValueKind.Number)
+                 {
+@@ -2640,6 +2853,7 @@ namespace STL.Compiler.Native
+ 
+         private void RequireArrayIndex(Expression expression)
+         {
++            if (EmitRuntimeRead(expression, kind => ConvertToFloatOperand(kind, false, "array index or size"))) return;
+             ValueKind kind = EmitExpression(expression);
+             if (IsSizedInteger(kind)) emitter.SizedIntegerToDouble(UnsignedInteger(kind), false, "array index or size");
+             else if (!IsNumericKind(kind) && !IsSizedFloat(kind))
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 3045ba8..3deeeee 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -13,8 +13,9 @@ namespace STL.Compiler.Native
+         private readonly List<byte> strings = new List<byte>();
+         // Immutable, aligned binary64 data, keyed by raw bits (including -0).
+         private readonly Dictionary<long, int> numberConstants = new Dictionary<long, int>();
++        private readonly Dictionary<string, int> runtimeMessages = new Dictionary<string, int>(StringComparer.Ordinal);
+         private readonly List<BranchFixup> branches = new List<BranchFixup>();
+-        private int slots;
++        private int slots, peakSlots, scratchDepth;
+         private int frameStart = -1;
+         private int frameBoundFixup, frameClearFixup;
+         // Named numeric storage follows the ordinary 8-byte root/ABI slots.
+@@ -169,7 +170,7 @@ namespace STL.Compiler.Native
+         {
+             if (frameStart >= 0) throw new InvalidOperationException("Previous frame is open.");
+             frameStart = code.Count;
+-            slots = 0;
++            slots = peakSlots = scratchDepth = 0;
+             persistentSlots.Clear();
+             packedLocals.Clear(); packedReferences.Clear();
+             packedBytes = 0; flagByte = 0; nextFlagBit = 8;
+@@ -235,7 +236,7 @@ namespace STL.Compiler.Native
+         public void EndFrame(bool entryPoint)
+         {
+             if (frameStart < 0) throw new InvalidOperationException("No open frame.");
+-            int rootEnd = SlotBase + slots * 8;
++            int rootEnd = SlotBase + peakSlots * 8;
+             int required = checked(rootEnd + packedBytes);
+             int frameSize = ((required + 8 + 15) & ~15) - 8;
+             if (frameSize > 4088)
+@@ -275,11 +276,13 @@ namespace STL.Compiler.Native
+             if (offset + 8 > 4088)
+                 throw new CompilerException("Native MVP: stack frame limit exceeded.", 0);
+             slots++;
++            peakSlots = Math.Max(peakSlots, slots);
+             return offset;
+         }
+ 
+         public int NewVariableSlot()
+         {
++            if (scratchDepth != 0) throw new InvalidOperationException("Persistent slot allocated inside a scratch case.");
+             int offset = NewSlot();
+             persistentSlots.Add(offset);
+             return offset;
+@@ -287,6 +290,7 @@ namespace STL.Compiler.Native
+ 
+         public int NewPackedVariableSlot(int tag)
+         {
++            if (scratchDepth != 0) throw new InvalidOperationException("Packed slot allocated inside a scratch case.");
+             // Rootless worker/callback frames keep the original ABI storage.
+             if (!registerFrame) return NewVariableSlot();
+             int width = PackedWidth(tag);
+@@ -321,6 +325,21 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0xC7, 0x84, 0x24); Int32(slot); Int32(0);
+         }
+ 
++        // Alternative dispatch cases are mutually exclusive at runtime. Keep
++        // the frame high-water mark, but reuse their temporary slot ranges.
++        // The body must not return a slot allocated inside this scope.
++        public void EmitScratchCase(Action body)
++        {
++            int first = slots;
++            scratchDepth++;
++            try
++            {
++                body();
++                ClearTemporariesSince(first); // MOV preserves XMM0 and flags
++            }
++            finally { slots = first; scratchDepth--; }
++        }
++
+         public int SlotCount { get { return slots; } }
+ 
+         // Release expression temporaries when their enclosing statement ends.
+@@ -1418,7 +1437,13 @@ namespace STL.Compiler.Native
+ 
+         public void RuntimeFailure(string message)
+         {
+-            LoadString("STL runtime error: " + message);
++            int offset;
++            if (!runtimeMessages.TryGetValue(message, out offset))
++            {
++                offset = ReserveData(Encoding.UTF8.GetBytes("STL runtime error: " + message + "\0"), 1);
++                runtimeMessages.Add(message, offset);
++            }
++            Emit(0x48, 0x8D, 0x05); DataReference(offset); RaxToValue();
+             Write(true, true);
+             Emit(0xB9); Int32(2); // mov ecx, 2
+             Emit(0xFF, 0x15); DataReference(PeWriter.ExitIat);
+diff --git a/docs/STL-NATIVE-RUNTIME-ARITHMETIC.md b/docs/STL-NATIVE-RUNTIME-ARITHMETIC.md
+index aaae43a..187abbf 100644
+--- a/docs/STL-NATIVE-RUNTIME-ARITHMETIC.md
++++ b/docs/STL-NATIVE-RUNTIME-ARITHMETIC.md
+@@ -9,3 +9,7 @@ The other operand may be an ordinary statically typed expression, including a fu
+ ## Windows regression procedure
+ 
+ Build the C# project and run `NativeRuntimeArithmetic.stl`; compare with its expected output. The previous `NativeRuntimeExpressionUnsupported.stl` now succeeds and prints 5000001 (historical filename retained). `NativeRuntimeArithmeticOverflow.stl`, `NativeRuntimeArithmeticDivisionZero.stl`, and `NativeRuntimeArithmeticUnsignedMix.stl` must compile and then terminate with runtime error exit 2. `NativeRuntimeArithmeticTwoTags.stl` must fail compilation with the new explicit-conversion diagnostic. Rerun previous runtime tags, flow, packed arrays/locals, and FFI regressions. These are proposed test inputs and expected results, not a record of execution on Windows.
++
++## Combined follow-up
++
++After the runtime expressions patch, two tagged operands, nested numeric expressions, checked copies, comparisons, logical results, unary negation, typed-array assignment and typed scalar FFI are supported as described in `STL-NATIVE-RUNTIME-EXPRESSIONS.md`. The former two-tag negative test now has a positive expected result.
+diff --git a/docs/STL-NATIVE-RUNTIME-EXPRESSIONS.md b/docs/STL-NATIVE-RUNTIME-EXPRESSIONS.md
+new file mode 100644
+index 0000000..61f61ee
+--- /dev/null
++++ b/docs/STL-NATIVE-RUNTIME-EXPRESSIONS.md
+@@ -0,0 +1,20 @@
++# Runtime numeric expressions — combined follow-up
++
++Apply after `stl_native_runtime_arithmetic.patch`. The interpreter is unchanged.
++
++- Both operands of `+`, `-`, `*`, `/` can be runtime numeric cells. Intermediate results carry their actual tag and payload, so nested expressions can be evaluated without casting to `Number`. Each operand is evaluated once, in source order. Existing numeric promotion and range rules are reused; incompatible signed/uint64 combinations fail only on the executed path.
++- Comparisons and `&&`, `||`, `!` with runtime numeric inputs produce a stable `uint1` result. Both logical operands are evaluated, as in the previous interpreter/native behavior. Sized operands must be 0 or 1 when used as truth values; legacy Number retains nonzero truth. Unary `-` uses the actual kind and checks its range.
++- Runtime numeric results can initialize new variables, replace unprotected values, or be assigned to another tagged or explicitly sized variable. Ordinary assignment preserves the actual protected destination kind. Numeric-to-string concatenation with a known text operand preserves exact integer formatting.
++- Packed typed arrays accept runtime numeric initializers, indices and assigned values. Explicitly typed scalar FFI parameters (full names, e.g. `uint64`) accept runtime values and convert to the declared kind after argument evaluation. Old FFI abbreviations retain their prior behavior and require an explicit conversion of a dynamic argument.
++- A loop whose entry variable is already runtime-tagged may carry a different numeric kind on the back edge or `continue`; the canonical cell is updated before jumping. Statically typed entry variables still must restore their entry kind before each back edge. Mixed text/numeric tags are not implemented.
++- The emitter reuses scratch slots in mutually exclusive dispatch arms, tracking maximum stack use independently; persistent slots cannot be allocated inside these arms. Runtime diagnostic strings are interned. Temporary expression cells narrow possible result tags where known, but dispatching on two unknown tags can still generate up to 324 cases and substantially increase executable size.
++
++## Remaining limits
++
++Dynamic function argument/return ABI (except statically known boolean results), arbitrary retyping of initially static loop variables, dynamic bitwise operations, typed matrix arithmetic, additional FFI buffer and callback kinds, and runtime text/array tags are not implemented. A text operand must be recognizable from the expression/kind information for dynamic concatenation. An explicit numeric conversion is still required at unresolved function/FFI boundaries. The previous frame-size limit remains.
++
++## Regression procedure
++
++Build the C# project in Visual Studio. Compile and run `NativeRuntimeExpressions.stl`, `NativeRuntimeLoopCarry.stl`, `NativeRuntimeBooleanArgument.stl`, `NativeRuntimeTypedFfi.stl`, and the formerly negative `NativeRuntimeArithmeticTwoTags.stl`, and compare each `.expected.txt`. Run `NativeRuntimeTwoTagOverflow.stl`, `NativeRuntimeTwoTagCopyOverflow.stl`, and `NativeRuntimeTypedArrayOverflow.stl` and verify runtime error exit 2. Rerun earlier arithmetic, tags, flow, packed arrays, FFI, and graphics regressions. Existing static loop mismatch tests remain negative. The expected files are test specifications, not a record of Windows execution.
++
++`python3 tests/verify_runtime_numeric_tags_x64.py` exercises the previous raw tagged-cell opcodes on Linux x86-64; `python3 tests/verify_runtime_pair_dispatch_x64.py` exercises a standalone pair-dispatch/snapshot model using the emitter's slot and comparison instructions. Neither runs the STL compiler or verifies the complete emitted PE.
+diff --git a/docs/STL-NATIVE-RUNTIME-TYPES.md b/docs/STL-NATIVE-RUNTIME-TYPES.md
+index ccf25de..6d98fbb 100644
+--- a/docs/STL-NATIVE-RUNTIME-TYPES.md
++++ b/docs/STL-NATIVE-RUNTIME-TYPES.md
+@@ -13,3 +13,7 @@ Compile and run `NativeRuntimeNumeric.stl`, `NativeRuntimeBreak.stl`, and `Nativ
+ ## Arithmetic follow-up
+ 
+ After applying `stl_native_runtime_arithmetic.patch`, the one-tag arithmetic cases described in `STL-NATIVE-RUNTIME-ARITHMETIC.md` are supported. In particular, `NativeRuntimeExpressionUnsupported.stl` is now a positive regression with expected output 5000001. Other limitations above remain unless explicitly superseded.
++
++## Combined runtime expression follow-up
++
++See `STL-NATIVE-RUNTIME-EXPRESSIONS.md` for the expanded runtime expression support and remaining restrictions. The original static loop mismatch restrictions remain, but an already runtime-tagged entry can now carry a new numeric kind between iterations.
+diff --git a/tests/NativeRuntimeArithmeticTwoTags.expected.txt b/tests/NativeRuntimeArithmeticTwoTags.expected.txt
+new file mode 100644
+index 0000000..f348d45
+--- /dev/null
++++ b/tests/NativeRuntimeArithmeticTwoTags.expected.txt
+@@ -0,0 +1 @@
++6000000
+diff --git a/tests/NativeRuntimeArithmeticTwoTags.stl b/tests/NativeRuntimeArithmeticTwoTags.stl
+index 9b3a152..2fbc8dd 100644
+--- a/tests/NativeRuntimeArithmeticTwoTags.stl
++++ b/tests/NativeRuntimeArithmeticTwoTags.stl
+@@ -5,4 +5,4 @@ if flag {
+     a = int64 5000000
+     b = int64 1000000
+ }
+-writeln a + b // compile-time rejection: explicit conversion of one operand required
++writeln a + b
+diff --git a/tests/NativeRuntimeBooleanArgument.expected.txt b/tests/NativeRuntimeBooleanArgument.expected.txt
+new file mode 100644
+index 0000000..d00491f
+--- /dev/null
++++ b/tests/NativeRuntimeBooleanArgument.expected.txt
+@@ -0,0 +1 @@
++1
+diff --git a/tests/NativeRuntimeBooleanArgument.stl b/tests/NativeRuntimeBooleanArgument.stl
+new file mode 100644
+index 0000000..b3ff1b8
+--- /dev/null
++++ b/tests/NativeRuntimeBooleanArgument.stl
+@@ -0,0 +1,9 @@
++function show(v) {
++    return v
++}
++a = int8 1
++flag = 1
++if flag {
++    a = int64 5000000
++}
++writeln show(a > int8 1)
+diff --git a/tests/NativeRuntimeExpressions.expected.txt b/tests/NativeRuntimeExpressions.expected.txt
+new file mode 100644
+index 0000000..f04d775
+--- /dev/null
++++ b/tests/NativeRuntimeExpressions.expected.txt
+@@ -0,0 +1,17 @@
++5000030
++once
++10000058
++5000030
++10
++10
++1
++1
++1
++-10
++value=5000010
++5000010
++11
++10
++18446744073709551614
++1
++5000010
+diff --git a/tests/NativeRuntimeExpressions.stl b/tests/NativeRuntimeExpressions.stl
+new file mode 100644
+index 0000000..6a25184
+--- /dev/null
++++ b/tests/NativeRuntimeExpressions.stl
+@@ -0,0 +1,50 @@
++function once() {
++    writeln "once"
++    return int8 2
++}
++flag = 1
++a = int8 10
++b = int16 20
++if flag {
++    a = int64 5000000
++    b = int32 30
++}
++writeln a + b
++writeln (a + b) * int8 2 - once()
++c = a + b
++writeln c
++b = a - int64 4999990
++writeln b
++c = b
++writeln c
++writeln a > b
++writeln (a > b) && (b == int32 10)
++writeln !(a < b)
++writeln -b
++writeln "value=" + (a + b)
++// Typed arrays accept runtime values and indices without an explicit cast.
++values = newArray(int64 0 a b)
++values[0] = a + b
++idx = int8 0
++if flag {
++    idx = uint16 1
++}
++arrSet(values idx b + int8 1)
++writeln values[0]
++writeln arrGet(values idx)
++writeln values[2]
++// Two unsigned runtime values retain the complete 64-bit payload.
++u = uint8 1
++v = uint8 2
++if flag {
++    u = uint64 18446744073709551615
++    v = uint64 1
++}
++writeln u - v
++writeln u > v
++// Fresh tagged values, copied to existing protected fields.
++struct Point {
++    x = int64 0
++}
++Point.x = a + b
++writeln Point.x
+diff --git a/tests/NativeRuntimeLoopCarry.expected.txt b/tests/NativeRuntimeLoopCarry.expected.txt
+new file mode 100644
+index 0000000..b1dbec2
+--- /dev/null
++++ b/tests/NativeRuntimeLoopCarry.expected.txt
+@@ -0,0 +1,4 @@
++401
++402
++402
++5000000
+diff --git a/tests/NativeRuntimeLoopCarry.stl b/tests/NativeRuntimeLoopCarry.stl
+new file mode 100644
+index 0000000..922c98e
+--- /dev/null
++++ b/tests/NativeRuntimeLoopCarry.stl
+@@ -0,0 +1,23 @@
++flag = 1
++a = int8 10
++if flag {
++    a = int64 5000000
++}
++i = 0
++while i < 3 {
++    i += 1
++    if i == 1 {
++        a = uint16 400
++        continue
++    }
++    a += int8 1
++    writeln a
++}
++writeln a
++// Post-test condition observes the canonical runtime type.
++j = 0
++do {
++    j += 1
++    a = int64 5000000
++} while j < 2 && a > int64 0
++writeln a
+diff --git a/tests/NativeRuntimeTwoTagCopyOverflow.stl b/tests/NativeRuntimeTwoTagCopyOverflow.stl
+new file mode 100644
+index 0000000..5c8ecb4
+--- /dev/null
++++ b/tests/NativeRuntimeTwoTagCopyOverflow.stl
+@@ -0,0 +1,9 @@
++a = int8 1
++b = int8 1
++flag = 1
++if flag {
++    b = uint64 18446744073709551615
++} else {
++    a = int64 1
++}
++a = b
+diff --git a/tests/NativeRuntimeTwoTagOverflow.stl b/tests/NativeRuntimeTwoTagOverflow.stl
+new file mode 100644
+index 0000000..eb3d06d
+--- /dev/null
++++ b/tests/NativeRuntimeTwoTagOverflow.stl
+@@ -0,0 +1,8 @@
++a = int8 120
++b = int8 10
++flag = 0
++if flag {
++    a = int64 5000000
++    b = int64 1000000
++}
++a += b
+diff --git a/tests/NativeRuntimeTypedArrayOverflow.stl b/tests/NativeRuntimeTypedArrayOverflow.stl
+new file mode 100644
+index 0000000..36d95cf
+--- /dev/null
++++ b/tests/NativeRuntimeTypedArrayOverflow.stl
+@@ -0,0 +1,7 @@
++a = int8 1
++flag = 1
++if flag {
++    a = int64 5000000
++}
++values = newArray(int8 1 2)
++values[0] = a
+diff --git a/tests/NativeRuntimeTypedFfi.expected.txt b/tests/NativeRuntimeTypedFfi.expected.txt
+new file mode 100644
+index 0000000..5f23e21
+--- /dev/null
++++ b/tests/NativeRuntimeTypedFfi.expected.txt
+@@ -0,0 +1,2 @@
++5000000
++4999999
+diff --git a/tests/NativeRuntimeTypedFfi.stl b/tests/NativeRuntimeTypedFfi.stl
+new file mode 100644
+index 0000000..fed8d2f
+--- /dev/null
++++ b/tests/NativeRuntimeTypedFfi.stl
+@@ -0,0 +1,9 @@
++// Uses the Windows system CRT, no custom DLL needed.
++extern("absExact" "msvcrt.dll" "abs" "int32" "int32")
++a = int8 -10
++flag = 1
++if flag {
++    a = int64 -5000000
++}
++writeln absExact(a)
++writeln absExact(a + int8 1)
+diff --git a/tests/verify_runtime_pair_dispatch_x64.py b/tests/verify_runtime_pair_dispatch_x64.py
+new file mode 100644
+index 0000000..e8284c3
+--- /dev/null
++++ b/tests/verify_runtime_pair_dispatch_x64.py
+@@ -0,0 +1,96 @@
++"""Standalone Linux x86-64 test of the emitter's raw pair-dispatch model.
++This is not the C# compiler, its full arithmetic lowering, or a Windows PE test.
++Run in repository root. The model extracts the existing slot/tag instructions,
++checks both snapshots, and tests that scratch clearing preserves flags and bits.
++"""
++import ctypes
++import mmap
++import platform
++import random
++import re
++import struct
++from pathlib import Path
++
++assert platform.machine().lower() in ('x86_64', 'amd64')
++source = Path('STL/Compiler/Native/X64Emitter.cs').read_text()
++
++def method(name):
++    m = re.search(r'\b(?:void|int) ' + name + r'\([^\n]*\)\s*\{', source)
++    assert m, name
++    depth = 1
++    for i in range(m.end(), len(source)):
++        depth += (source[i] == '{') - (source[i] == '}')
++        if depth == 0:
++            return source[m.end():i]
++    raise AssertionError(name)
++
++def instruction(fragment):
++    m = re.search(r'Emit\((0x[0-9A-Fa-f]+(?:\s*,\s*0x[0-9A-Fa-f]+)*)\)', fragment)
++    assert m, fragment
++    return bytes(int(x, 16) for x in m.group(1).split(','))
++
++load = instruction(method('LoadSlot').split('return; }')[1])
++store = instruction(method('StoreSlot').split('return; }')[1])
++clear = instruction(method('ClearTemporariesSince'))
++to_rax = instruction(method('ValueToRax'))
++compare = method('CompareRaxConstant')
++move_r10 = instruction(compare)
++cmp_rax_r10 = instruction(compare.split('Int64(')[1])
++assert 'JumpCondition(0x85, target)' in method('JumpIfTagDiffers')
++assert 'rootEnd = SlotBase + peakSlots * 8' in method('EndFrame')
++assert 'slots = first' in method('EmitScratchCase')
++
++def dword(n): return struct.pack('<I', n)
++def qword(n): return struct.pack('<Q', n)
++# SysV: tagL, payloadL, tagR, payloadR, out[3].
++# Reserve temporary slots, snapshot all inputs before dispatch.
++b = bytearray(bytes.fromhex('48 83 ec 28'))
++def add(x): b.extend(x)
++def snapshot(reg, offset):
++    add(bytes.fromhex('66 48 0f 6e') + bytes([reg]))
++    add(store + dword(offset))
++for reg, offset in [(0xc7, 0), (0xc6, 8), (0xc2, 16), (0xc1, 24)]:
++    snapshot(reg, offset)
++def branch_if_different(offset, tag):
++    add(load + dword(offset) + to_rax + move_r10 + qword(tag) + cmp_rax_r10)
++    add(b'\x0f\x85'); fix = len(b); add(b'\0'*4)
++    return fix
++def fix_branch(fix): struct.pack_into('<i', b, fix, len(b) - fix - 4)
++def finish(value):
++    add(b'\xb8'+dword(value)+bytes.fromhex('48 83 c4 28 c3'))
++
++tags = [0] + list(range(5, 22))
++for left in tags:
++    lf = branch_if_different(0, left)
++    for right in tags:
++        rf = branch_if_different(16, right)
++        # Preserve the successful CMP's flags across the emitter's scratch MOVs.
++        add(load+dword(8)+store+dword(32)+clear+dword(32)+dword(0)+to_rax)
++        add(bytes.fromhex('49 89 00')) # out[0] = raw L
++        add(load+dword(24)+to_rax+bytes.fromhex('49 89 40 08')) # out[1] = raw R
++        add(bytes.fromhex('0f 94 c0 0f b6 c0 49 89 40 10')) # out[2] = ZF
++        finish((left<<8)|right)
++        fix_branch(rf)
++    finish(0xffffffff)
++    fix_branch(lf)
++finish(0xffffffff)
++mem = mmap.mmap(-1, len(b), prot=mmap.PROT_READ|mmap.PROT_WRITE|mmap.PROT_EXEC)
++mem.write(b)
++fn = ctypes.CFUNCTYPE(ctypes.c_uint32, *([ctypes.c_uint64]*4), ctypes.POINTER(ctypes.c_uint64))(
++    ctypes.addressof(ctypes.c_char.from_buffer(mem)))
++rng = random.Random(87)
++count = 0
++for l in tags:
++    for r in tags:
++        for x,y in [(0,0), (2**64-1,2**63), (2**63,2**64-1), (1,0x3ff8000000000000)] + [(rng.getrandbits(64),rng.getrandbits(64)) for _ in range(16)]:
++            out = (ctypes.c_uint64*3)()
++            assert fn(l,x,r,y,out) == (l<<8)|r
++            assert list(out) == [x,y,1], (l,r,x,y,list(out))
++            count += 1
++for bad in set(range(256))-set(tags):
++    for good in tags:
++        for l,r in [(bad,good),(good,bad)]:
++            out = (ctypes.c_uint64*3)(11,22,33)
++            assert fn(l,0,r,0,out) == 0xffffffff and list(out)==[11,22,33]
++            count += 1
++print(f'{count} raw pair-dispatch / snapshot / scratch-clear checks passed')

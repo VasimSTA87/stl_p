@@ -1,0 +1,2 @@
+a = newNDArray(2 2 2 int16 0)
+writeln matrixGet(a 0 0)

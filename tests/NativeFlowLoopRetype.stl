@@ -1,0 +1,36 @@
+// Temporary type change, followed by restoration before the back edge.
+counter = 0
+value = int8 3
+while counter < 4 {
+    counter += 1
+    value = int64 (counter + 1000)
+    writeln value
+    value = int8 3
+    if counter == 2 continue
+    if counter == 3 break
+}
+writeln value
+
+// A break can carry another type out of the loop. Reset explicitly.
+while counter < 5 {
+    value = "exit"
+    writeln value
+    break
+}
+value = uint16 400
+writeln value
+
+// The for increment and do-while test see the entry encoding.
+for k = 0 k < 2 k = k + 1 {
+    value = int64 (k + 5000000)
+    writeln value
+    value = uint16 400
+}
+j = 0
+do {
+    j += 1
+    value = float32 1.5
+    writeln value
+    value = uint16 400
+} while j < 2
+writeln value

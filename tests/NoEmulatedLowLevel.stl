@@ -1,0 +1,18 @@
+// AX and ax are independent ordinary identifiers, not processor registers.
+AX = 12
+ax = 3
+writeln AX + ax
+
+function increment(AX) {
+    return AX + 1
+}
+writeln increment(7)
+writeln AX
+
+a = 240
+b = 15
+writeln band(a b)
+writeln bor(a b)
+writeln bxor(a b)
+writeln bshl(a 2)
+writeln bshr(a 2)

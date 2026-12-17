@@ -5,6 +5,15 @@ namespace STL.Expressions
     internal class ValueExpression : Expression
     {
         private readonly Value value;
+        private readonly bool? booleanLiteral;
+
+        public ValueExpression(bool value)
+        {
+            booleanLiteral = value;
+            this.value = new DoubleValue(value);
+        }
+
+        internal Value NativeValue { get { return value; } }
 
         public ValueExpression(DoubleValue value)
         {
@@ -23,7 +32,7 @@ namespace STL.Expressions
 
         public Value Eval()
         {
-            return value;
+            return booleanLiteral.HasValue ? SizedTypes.Boolean(booleanLiteral.Value) : value;
         }
     }
 }

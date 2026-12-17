@@ -1,0 +1,22 @@
+function sumTo(n) {
+    total = 0
+    for i = 1 i <= n i++ {
+        total += i
+    }
+    return total
+}
+
+function square(x) {
+    return x * x
+}
+
+keep = newArray(42, 43)
+result = parallelPair("sumTo", 10, 100)
+gcCollect()
+writeln result[0]
+writeln result[1]
+writeln keep[0]
+result = parallelPair("square", 5, 7)
+gcCollect()
+writeln result[0]
+writeln result[1]

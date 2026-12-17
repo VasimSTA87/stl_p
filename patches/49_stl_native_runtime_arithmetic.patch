@@ -1,0 +1,336 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 1386c09..974e5e5 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -1776,7 +1776,11 @@ namespace STL.Compiler.Native
+         // Every emitted case reaches the common continuation or terminates.
+         private void EmitRuntimeCases(string name, Action<ValueKind> body)
+         {
+-            RuntimeCell cell = GetRuntimeCell(name);
++            EmitRuntimeCases(GetRuntimeCell(name), name, body);
++        }
++
++        private void EmitRuntimeCases(RuntimeCell cell, string name, Action<ValueKind> body)
++        {
+             var end = new X64Emitter.Label();
+             for (int i = 0; i <= TypedKindCount; i++)
+             {
+@@ -1795,11 +1799,97 @@ namespace STL.Compiler.Native
+         private bool EmitRuntimeRead(Expression expression, Action<ValueKind> body)
+         {
+             string name;
+-            if (!TryRuntimeName(expression, out name)) return false;
+-            EmitRuntimeCases(name, body);
++            if (TryRuntimeName(expression, out name))
++            {
++                EmitRuntimeCases(name, body);
++                return true;
++            }
++            return EmitRuntimeArithmetic(expression, (sourceName, sourceKind, resultKind) => body(resultKind));
++        }
++
++        // Reuse ordinary scratch slots across all mutually exclusive cases.
++        // Do not re-evaluate either operand while dispatching on the runtime tag.
++        // The result is consumed in its actual encoding, not coerced to Number.
++        private bool EmitRuntimeArithmetic(Expression expression, Action<string, ValueKind, ValueKind> consume)
++        {
++            var binary = expression as BinaryExpression;
++            if (binary == null) return false;
++            string leftName, rightName;
++            bool taggedLeft = TryRuntimeName(binary.NativeLeft, out leftName);
++            bool taggedRight = TryRuntimeName(binary.NativeRight, out rightName);
++            if (!taggedLeft && !taggedRight) return false;
++            if (taggedLeft && taggedRight)
++                throw new CompilerException("Native: arithmetic with two runtime-typed operands requires an explicit conversion of one operand.", 0);
++            string operation = binary.NativeOperator;
++            if (operation != "+" && operation != "-" && operation != "*" && operation != "/")
++                throw new CompilerException("Native: runtime numeric arithmetic supports +, -, * and / only.", 0);
++            string name = taggedLeft ? leftName : rightName;
++            RuntimeCell source = GetRuntimeCell(name);
++            // Snapshot the left operand before evaluating the right. Both the
++            // numeric bits and tag must refer to the same evaluation.
++            var snapshot = new RuntimeCell { Payload = emitter.NewSlot(), Tag = emitter.NewSlot() };
++            int fixedSlot = emitter.NewSlot();
++            if (taggedLeft) SnapshotRuntimeCell(source, snapshot);
++            ValueKind fixedKind = EmitExpression(taggedLeft ? binary.NativeRight : binary.NativeLeft);
++            if (fixedKind != ValueKind.Number && !IsSizedNumeric(fixedKind))
++                throw new CompilerException("Native: runtime arithmetic requires numeric operands.", 0);
++            emitter.StoreSlot(fixedSlot);
++            if (taggedRight) SnapshotRuntimeCell(source, snapshot);
++            int leftScratch = emitter.NewSlot();
++            EmitRuntimeCases(snapshot, name, actual =>
++            {
++                ValueKind left = taggedLeft ? actual : fixedKind;
++                ValueKind right = taggedRight ? actual : fixedKind;
++                int leftRaw = taggedLeft ? snapshot.Payload : fixedSlot;
++                int rightRaw = taggedRight ? snapshot.Payload : fixedSlot;
++                ValueKind result;
++                if (IsSizedFloat(left) || IsSizedFloat(right))
++                {
++                    result = PromoteFloat(left, right);
++                    emitter.LoadSlot(leftRaw);
++                    ConvertToFloatOperand(left, false, "left floating operand");
++                    emitter.StoreSlot(leftScratch);
++                    emitter.LoadSlot(rightRaw);
++                    ConvertToFloatOperand(right, false, "right floating operand");
++                    emitter.Binary(operation, leftScratch);
++                    ConvertTyped(result, result, false, "arithmetic result of " + result);
++                }
++                else if (IsSizedInteger(left) || IsSizedInteger(right))
++                {
++                    // A possible but incompatible tag must not reject the
++                    // entire program at compile time. Fail only on that path.
++                    if ((left == ValueKind.uint64 && !UnsignedInteger(IntegerOperand(right))) ||
++                        (right == ValueKind.uint64 && !UnsignedInteger(IntegerOperand(left))))
++                    {
++                        emitter.RuntimeFailure("mixing uint64 with signed integers requires an explicit conversion");
++                        return;
++                    }
++                    result = PromoteSized(left, right);
++                    emitter.LoadSlot(leftRaw);
++                    ConvertInteger(left, result, false, "left integer operand");
++                    emitter.StoreSlot(leftScratch);
++                    emitter.LoadSlot(rightRaw);
++                    ConvertInteger(right, result, false, "right integer operand");
++                    emitter.SizedBinary(operation, leftScratch, UnsignedInteger(result));
++                    ConvertInteger(result, result, false, "arithmetic result of " + result);
++                }
++                else
++                {
++                    result = ValueKind.Number;
++                    emitter.LoadSlot(leftRaw); emitter.StoreSlot(leftScratch);
++                    emitter.LoadSlot(rightRaw); emitter.Binary(operation, leftScratch);
++                }
++                consume(name, actual, result);
++            });
+             return true;
+         }
+ 
++        private void SnapshotRuntimeCell(RuntimeCell source, RuntimeCell destination)
++        {
++            emitter.LoadSlot(source.Payload); emitter.StoreSlot(destination.Payload);
++            emitter.LoadSlot(source.Tag); emitter.StoreSlot(destination.Tag);
++        }
++
+         private void StoreRuntimePayload(RuntimeCell cell, ValueKind kind)
+         {
+             emitter.StoreSlot(cell.Payload);
+@@ -1828,6 +1918,24 @@ namespace STL.Compiler.Native
+                 });
+                 return;
+             }
++            if (EmitRuntimeArithmetic(expression, (runtimeName, actual, result) =>
++            {
++                if (existing && previous == ValueKind.RuntimeNumeric && name == runtimeName && !explicitChange)
++                {
++                    // The source is the same cell as the destination. Keep its
++                    // original actual type, including on compound assignment.
++                    ValueKind target = actual == ValueKind.Number ? result : actual;
++                    if (actual != ValueKind.Number)
++                        ConvertTyped(result, target, false, "variable or field '" + name + "' (" + target + ")");
++                    StoreRuntimePayload(GetRuntimeCell(name), target);
++                }
++                else if (existing && IsSizedNumeric(previous) && !explicitChange)
++                {
++                    ConvertTyped(result, previous, false, "variable or field '" + name + "' (" + previous + ")");
++                    emitter.StoreSlot(variables[name]);
++                }
++                else throw new CompilerException("Native: assign a runtime arithmetic result to its own tagged variable or a sized numeric target, or use an explicit numeric conversion.", 0);
++            })) return;
+             ValueKind next = EmitExpression(expression);
+             if (existing && previous == ValueKind.RuntimeNumeric && !explicitChange)
+             {
+diff --git a/docs/STL-NATIVE-RUNTIME-ARITHMETIC.md b/docs/STL-NATIVE-RUNTIME-ARITHMETIC.md
+new file mode 100644
+index 0000000..aaae43a
+--- /dev/null
++++ b/docs/STL-NATIVE-RUNTIME-ARITHMETIC.md
+@@ -0,0 +1,11 @@
++# Native runtime numeric arithmetic (one tagged operand)
++
++Apply after `stl_native_runtime_numeric_tags.patch`. A direct tagged numeric variable or named field can appear on either side of a binary `+`, `-`, `*` or `/` with a statically typed numeric operand. Both operands are evaluated once, left to right; the raw payload and tag are snapshotted together before evaluation of any later operand. All dispatch cases share the same scratch slots. Promotion and checked conversion follow the existing native sized-numeric rules. An incompatible uint64/signed combination is a runtime error only on the path selecting that combination, rather than a compiler error caused by an unexecuted case.
++
++Supported result contexts: direct write/writeln, logical condition, explicit numeric conversion (including an explicit return conversion), assignment back to the tagged source (including compound assignment), and ordinary assignment to an existing statically sized numeric variable or field. Assignment back preserves the actual protected destination kind, with its existing range checks. The legacy Number case retains its existing numeric assignment behavior. Integer arithmetic stays in integer representation; mixed floating arithmetic retains the existing exact-conversion checks and floating promotion rules.
++
++The other operand may be an ordinary statically typed expression, including a function call or an explicit conversion of a tagged expression. Two unconverted tagged operands, nested unconverted tagged arithmetic, tagged comparison/bitwise/unary expressions, dynamic ABI, and type-changing loop back edges remain unsupported. To assign a result to a fresh name, another tagged name, or an unprotected ordinary variable, explicitly convert the whole expression to a chosen numeric type. The interpreter is unchanged. No new machine opcodes are introduced; this patch composes the previous emitter's arithmetic and conversion methods.
++
++## Windows regression procedure
++
++Build the C# project and run `NativeRuntimeArithmetic.stl`; compare with its expected output. The previous `NativeRuntimeExpressionUnsupported.stl` now succeeds and prints 5000001 (historical filename retained). `NativeRuntimeArithmeticOverflow.stl`, `NativeRuntimeArithmeticDivisionZero.stl`, and `NativeRuntimeArithmeticUnsignedMix.stl` must compile and then terminate with runtime error exit 2. `NativeRuntimeArithmeticTwoTags.stl` must fail compilation with the new explicit-conversion diagnostic. Rerun previous runtime tags, flow, packed arrays/locals, and FFI regressions. These are proposed test inputs and expected results, not a record of execution on Windows.
+diff --git a/docs/STL-NATIVE-RUNTIME-TYPES.md b/docs/STL-NATIVE-RUNTIME-TYPES.md
+index e991e70..ccf25de 100644
+--- a/docs/STL-NATIVE-RUNTIME-TYPES.md
++++ b/docs/STL-NATIVE-RUNTIME-TYPES.md
+@@ -9,3 +9,7 @@ This patch does not implement arbitrary tagged expressions, compound assignment
+ ## Windows regression procedure
+ 
+ Compile and run `NativeRuntimeNumeric.stl`, `NativeRuntimeBreak.stl`, and `NativeRuntimeLegacy.stl`; compare to their corresponding `.expected.txt` files. `NativeRuntimeAssignOverflow.stl`, `NativeRuntimeCopyOverflow.stl`, and `NativeRuntimeTruthError.stl` must compile and terminate with a runtime error (exit code 2). `NativeRuntimeExpressionUnsupported.stl` must fail compilation with an explicit-conversion diagnostic. Rerun earlier flow/packed/FFI/GC tests. The former negative inputs `NativeFlowAmbiguousRead`, `NativeFlowAmbiguousAssign` (flag=1), and `NativeFlowBreakAmbiguous` should now compile and print 5000000, finish normally, and print 5000000 respectively. The earlier loop back-edge/continue mismatch cases remain negative. These are regression inputs and expected outputs, not a record of a Windows run.
++
++## Arithmetic follow-up
++
++After applying `stl_native_runtime_arithmetic.patch`, the one-tag arithmetic cases described in `STL-NATIVE-RUNTIME-ARITHMETIC.md` are supported. In particular, `NativeRuntimeExpressionUnsupported.stl` is now a positive regression with expected output 5000001. Other limitations above remain unless explicitly superseded.
+diff --git a/tests/NativeRuntimeArithmetic.expected.txt b/tests/NativeRuntimeArithmetic.expected.txt
+new file mode 100644
+index 0000000..65989fc
+--- /dev/null
++++ b/tests/NativeRuntimeArithmetic.expected.txt
+@@ -0,0 +1,20 @@
++110
++112
++5999890
++100
++101
++102
++5000100
++5000102
++999900
++5000090
++5000091
++5000092
++18446744073709551614
++1
++1.75
++3.5
++once
++11
++true
++5000001
+diff --git a/tests/NativeRuntimeArithmetic.stl b/tests/NativeRuntimeArithmetic.stl
+new file mode 100644
+index 0000000..102473f
+--- /dev/null
++++ b/tests/NativeRuntimeArithmetic.stl
+@@ -0,0 +1,63 @@
++// Run the same arithmetic against the actual kind of the selected branch.
++function exercise(flag) {
++    a = int8 10
++    if flag {
++        a = int64 5000000
++    }
++    a += int8 100
++    writeln a
++    writeln a + int16 2
++    writeln int64 6000000 - a
++    a -= int8 10
++    a /= int8 2
++    a *= int8 2
++    writeln a
++    target = int64 0
++    target = a + int8 1
++    writeln target
++    return int64 (a + int8 2)
++}
++writeln exercise(0)
++writeln exercise(1)
++
++// Exact unsigned arithmetic must not go through binary64.
++b = uint8 10
++flag = 1
++if flag {
++    b = uint64 18446744073709551615
++}
++b -= uint8 1
++writeln b
++writeln uint64 18446744073709551615 - b
++
++// A floating tag is preserved by ordinary assignment and compound assignment.
++f = int8 1
++if flag {
++    f = float16 1.5
++}
++f += float32 0.25
++writeln f
++writeln float64 (f * int8 2)
++
++// Right hand side must be evaluated once, not once per possible tag.
++function once() {
++    writeln "once"
++    return int8 1
++}
++x = int8 1
++if flag {
++    x = int32 10
++}
++x += once()
++writeln x
++if x - int8 10 writeln "true"
++
++// A tagged field uses the same arithmetic dispatch.
++struct Point {
++    x = int8 2
++}
++if flag {
++    Point.x = int64 5000000
++}
++Point.x = Point.x + int8 1
++writeln Point.x
+diff --git a/tests/NativeRuntimeArithmeticDivisionZero.stl b/tests/NativeRuntimeArithmeticDivisionZero.stl
+new file mode 100644
+index 0000000..89cd695
+--- /dev/null
++++ b/tests/NativeRuntimeArithmeticDivisionZero.stl
+@@ -0,0 +1,7 @@
++a = int8 10
++flag = 1
++if flag {
++    a = int64 5000000
++}
++a /= int8 0
++writeln "unreachable"
+diff --git a/tests/NativeRuntimeArithmeticOverflow.stl b/tests/NativeRuntimeArithmeticOverflow.stl
+new file mode 100644
+index 0000000..69781c7
+--- /dev/null
++++ b/tests/NativeRuntimeArithmeticOverflow.stl
+@@ -0,0 +1,7 @@
++a = int8 127
++flag = 0
++if flag {
++    a = int64 127
++}
++a += int16 1 // result 128 fits int16, but must not fit actual int8 destination
++writeln "unreachable"
+diff --git a/tests/NativeRuntimeArithmeticTwoTags.stl b/tests/NativeRuntimeArithmeticTwoTags.stl
+new file mode 100644
+index 0000000..9b3a152
+--- /dev/null
++++ b/tests/NativeRuntimeArithmeticTwoTags.stl
+@@ -0,0 +1,8 @@
++a = int8 10
++b = int8 5
++flag = 1
++if flag {
++    a = int64 5000000
++    b = int64 1000000
++}
++writeln a + b // compile-time rejection: explicit conversion of one operand required
+diff --git a/tests/NativeRuntimeArithmeticUnsignedMix.stl b/tests/NativeRuntimeArithmeticUnsignedMix.stl
+new file mode 100644
+index 0000000..e624b46
+--- /dev/null
++++ b/tests/NativeRuntimeArithmeticUnsignedMix.stl
+@@ -0,0 +1,7 @@
++a = int8 10
++flag = 1
++if flag {
++    a = uint64 18446744073709551615
++}
++a -= int8 1 // requires explicit conversion, only when the actual tag is uint64
++writeln "unreachable"
+diff --git a/tests/NativeRuntimeExpressionUnsupported.expected.txt b/tests/NativeRuntimeExpressionUnsupported.expected.txt
+new file mode 100644
+index 0000000..3a9abe8
+--- /dev/null
++++ b/tests/NativeRuntimeExpressionUnsupported.expected.txt
+@@ -0,0 +1 @@
++5000001
+diff --git a/tests/NativeRuntimeExpressionUnsupported.stl b/tests/NativeRuntimeExpressionUnsupported.stl
+index 61b9784..f0ec6eb 100644
+--- a/tests/NativeRuntimeExpressionUnsupported.stl
++++ b/tests/NativeRuntimeExpressionUnsupported.stl
+@@ -3,4 +3,4 @@ flag = 1
+ if flag {
+     a = int64 5000000
+ }
+-writeln a + 1 // compile-time rejection: use int64 a + 1
++writeln a + 1

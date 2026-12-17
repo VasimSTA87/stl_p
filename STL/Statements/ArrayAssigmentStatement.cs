@@ -7,8 +7,10 @@ namespace STL.Statements
     {
         private readonly string variable;
         private readonly Expression index;
-        private readonly Statement index2;
+        internal string NativeVariable { get { return variable; } }
+        internal Expression NativeIndex { get { return index; } }
         private readonly Expression expression;
+        internal Expression NativeExpression { get { return expression; } }
 
         public ArrayAssigmentStatement(string variable, Expression index, Expression expression)
         {

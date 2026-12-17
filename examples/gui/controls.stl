@@ -1,0 +1,62 @@
+import stlgui stl
+
+function controlsProc(hwnd message wParam lParam) {
+    if message == 273 {
+        id = guiCommandId(wParam)
+        if id == 201 {
+            edit = guiControl(hwnd, 101)
+            check = guiControl(hwnd, 102)
+            list = guiControl(hwnd, 103)
+            combo = guiControl(hwnd, 104)
+            title = guiGetText(edit)
+            if guiChecked(check) != 0 { title = title + " [checked]" }
+            guiSetText(hwnd, title + " / " + guiListSelected(list) + " / " + guiComboSelected(combo))
+            return 1
+        }
+        if id == 202 { guiClose(hwnd) return 1 }
+    }
+    if message == 15 {
+        paint = newArray(72)
+        dc = guiBeginPaint(hwnd, paint)
+        if dc != 0 {
+            guiColoredLine(dc, 20, 240, 400, 240, 3, guiRgb(30, 100, 200))
+            guiFilledRectangle(dc, 20, 255, 140, 310, guiRgb(255, 210, 20))
+            guiFilledEllipse(dc, 170, 255, 290, 310, guiRgb(30, 100, 200))
+            guiEndPaint(hwnd, paint)
+            return 1
+        }
+    }
+    return 0
+}
+
+if guiRegister("controlsProc") != 0 {
+    win = guiWindow("controlsProc", "STL controls", 100, 100, 530, 430)
+    if win != 0 {
+        guiEdit(win, 101, "Вітаю зі STL!", 20, 20, 280, 28)
+        guiCheckBox(win, 102, "Check me", 20, 55, 150, 28)
+        list = guiListBox(win, 103, 20, 95, 185, 110)
+        guiListAdd(list, "First")
+        guiListAdd(list, "Second")
+        guiListSelect(list, 0)
+        combo = guiComboBox(win, 104, 230, 95, 190, 110)
+        guiComboAdd(combo, "Blue")
+        guiComboAdd(combo, "Yellow")
+        guiComboSelect(combo, 0)
+        guiButton(win, 201, "Apply", 230, 155, 130, 30)
+        menu = guiMenu()
+        if menu != 0 {
+            popup = guiPopup()
+            if popup != 0 {
+                guiMenuItem(popup, 201, "Apply")
+                guiMenuItem(popup, 202, "Exit")
+                if guiMenuPopup(menu, popup, "File") == 0 { guiDestroyMenu(popup) }
+            }
+            if guiAttachMenu(win, menu) == 0 { guiDestroyMenu(menu) }
+        }
+        guiShow(win)
+        guiUpdate(win)
+        guiRun(win)
+        if guiExists(win) != 0 { guiClose(win) }
+    }
+    guiUnregister("controlsProc")
+}

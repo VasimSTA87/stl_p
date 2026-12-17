@@ -22,6 +22,12 @@ namespace STL.LIb
 
         public static string CurrentFile { get; set; } = "<main>";
 
+        internal static void Reset()
+        {
+            members.Clear();
+            CurrentFile = "<main>";
+        }
+
         public static void Declare(string kind, string name, AccessModifier modifier)
         {
             members[kind + ":" + name] = new Member
@@ -54,6 +60,44 @@ namespace STL.LIb
 
         private static readonly Stack<Dictionary<string, Value>> scopes = new Stack<Dictionary<string, Value>>();
 
+        // The interpreter executes parallel workers serially. A worker gets
+        // its own numeric locals and cannot see or modify the caller's scope.
+        private static Dictionary<string, Value> numericWorker;
+        internal static bool InNumericWorker { get { return numericWorker != null; } }
+
+        internal static void Reset()
+        {
+            scopes.Clear();
+            numericWorker = null;
+            variables.Clear();
+            variables.Add("pi", new DoubleValue(Math.PI));
+            variables.Add("e", new DoubleValue(Math.E));
+            variables.Add("zero", new DoubleValue(0));
+        }
+
+        internal static Value RunNumericWorker(string parameter, DoubleValue input, Func<Value> execute)
+        {
+            if (InNumericWorker) throw new InvalidOperationException("Nested numeric workers are not supported.");
+            var locals = new Dictionary<string, Value>(StringComparer.Ordinal)
+            {
+                { "pi", new DoubleValue(Math.PI) },
+                { "e", new DoubleValue(Math.E) },
+                { "zero", new DoubleValue(0) },
+                { parameter, input }
+            };
+            numericWorker = locals;
+            try { return execute(); }
+            finally { numericWorker = null; }
+        }
+
+        // Bind arguments in the new frame, even if the caller has a variable
+        // with the same name. In particular, recursion must not overwrite n.
+        internal static void BindParameter(string name, Value value)
+        {
+            if (scopes.Count == 0) throw new InvalidOperationException("No function scope is active.");
+            scopes.Peek()[name] = value;
+        }
+
         public static void Push()
         {
             scopes.Push(new Dictionary<string, Value>());
@@ -68,27 +112,34 @@ namespace STL.LIb
 
         public static bool IsExists(string name) 
         { 
-            if (LowLevelRuntime.IsRegister(name)) return true;
+            if (InNumericWorker) return numericWorker.ContainsKey(name);
             return FindScope(name) != null;
         }
 
         public static Value Get(string name) 
         {
-            if (LowLevelRuntime.IsRegister(name))
-                return new DoubleValue(LowLevelRuntime.GetRegister(name));
+            if (InNumericWorker)
+            {
+                Value local;
+                if (!numericWorker.TryGetValue(name, out local))
+                    throw new StlException(StlErrorKind.Runtime, "Numeric worker variable '" + name + "' does not exist.");
+                return local;
+            }
 
-            AccessControl.EnsureAccessible("variable", name);
             Dictionary<string, Value> scope = FindScope(name);
             if (scope == null)
                 throw new StlException(StlErrorKind.Runtime, "Variable '" + name + "' does not exist.");
+            if (scope == variables) AccessControl.EnsureAccessible("variable", name);
             return scope[name];
         }
 
-        public static void Set(string name, Value value) 
+        public static void Set(string name, Value value, bool explicitTypeChange = false)
         {
-            if (LowLevelRuntime.IsRegister(name))
+            if (InNumericWorker)
             {
-                LowLevelRuntime.SetRegister(name, value.ToInt());
+                if (!(value is DoubleValue))
+                    throw new StlException(StlErrorKind.Runtime, "Numeric workers require numeric local variables.");
+                numericWorker[name] = value;
                 return;
             }
 
@@ -97,7 +148,7 @@ namespace STL.LIb
             {
                 if (scope == variables)
                     AccessControl.EnsureAccessible("variable", name);
-                scope[name] = value;
+                scope[name] = SizedTypes.Assign(name, scope[name], value, explicitTypeChange);
                 return;
             }
 

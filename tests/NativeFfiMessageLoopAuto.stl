@@ -1,0 +1,41 @@
+// Hidden window + posted message. No manual interaction; opt-in desktop test.
+extern("autoLoopModule", "kernel32.dll", "GetModuleHandleW", "handle", "nullptr")
+extern("autoLoopCreate", "user32.dll", "CreateWindowExW", "handle", "u32", "utf16", "utf16", "u32", "i32", "i32", "i32", "i32", "handle", "handle", "handle", "nullptr")
+extern("autoLoopPost", "user32.dll", "PostMessageW", "i32", "handle", "u32", "handle", "handle")
+extern("autoLoopPeek", "user32.dll", "PeekMessageW", "i32", "outbytes", "handle", "u32", "u32", "u32")
+extern("autoLoopDispatch", "user32.dll", "DispatchMessageW", "i64", "inoutbytes")
+extern("autoLoopDestroy", "user32.dll", "DestroyWindow", "i32", "handle")
+extern("autoLoopSleep", "kernel32.dll", "Sleep", "void", "u32")
+extern("autoLoopQuit", "user32.dll", "PostQuitMessage", "void", "i32")
+
+function autoLoopRead(bytes offset) {
+    return bytes[offset] + bytes[offset + 1] * 256 + bytes[offset + 2] * 65536 + bytes[offset + 3] * 16777216
+}
+autoLoopWnd = autoLoopCreate(0, "STATIC", "STL hidden test", 0, 0, 0, 100, 100, 0, 0, autoLoopModule(0), 0)
+writeln autoLoopWnd != 0
+if autoLoopWnd != 0 {
+    writeln autoLoopPost(autoLoopWnd, 32769, 42, 0)
+    autoLoopBuf = newArray(48)
+    autoLoopFound = 0
+    for autoLoopTry = 0 autoLoopTry < 200 autoLoopTry++ {
+        if autoLoopPeek(autoLoopBuf, autoLoopWnd, 32769, 32769, 1) != 0 {
+            autoLoopCode = autoLoopRead(autoLoopBuf, 8)
+            if autoLoopCode == 18 {
+                autoLoopExit = autoLoopRead(autoLoopBuf, 16)
+                if autoLoopExit >= 2147483648 { autoLoopExit -= 4294967296 }
+                autoLoopQuit(autoLoopExit)
+                break
+            }
+            if autoLoopCode == 32769 {
+                writeln autoLoopCode
+                writeln autoLoopRead(autoLoopBuf, 16)
+                autoLoopDispatch(autoLoopBuf)
+                autoLoopFound = 1
+                break
+            }
+        }
+        autoLoopSleep(5)
+    }
+    writeln autoLoopFound
+    writeln autoLoopDestroy(autoLoopWnd)
+}

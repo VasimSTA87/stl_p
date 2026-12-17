@@ -1,0 +1,2 @@
+extern("echo" "stltypedffi.dll" "echo_u8" "uint8" "uint8")
+writeln echo(256)

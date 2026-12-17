@@ -1,0 +1,366 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index efcf2e1..376865b 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -40,6 +40,20 @@ namespace STL.Compiler.Native
+         private readonly Dictionary<string, X64Emitter.Label> windowEntries =
+             new Dictionary<string, X64Emitter.Label>(StringComparer.Ordinal);
+         private ForeignSignature windowModule, windowDefault;
++        private readonly Dictionary<string, X64Emitter.Label> parallelEntries =
++            new Dictionary<string, X64Emitter.Label>(StringComparer.Ordinal);
++        private ForeignSignature createThread, waitThread, closeThread;
++
++        private void PrepareParallelImports()
++        {
++            if (parallelEntries.Count == 0) return;
++            createThread = new ForeignSignature { Alias = "<parallel-create>", Library = "kernel32.dll", Export = "CreateThread" };
++            waitThread = new ForeignSignature { Alias = "<parallel-wait>", Library = "kernel32.dll", Export = "WaitForSingleObject" };
++            closeThread = new ForeignSignature { Alias = "<parallel-close>", Library = "kernel32.dll", Export = "CloseHandle" };
++            foreignOrder.Add(createThread);
++            foreignOrder.Add(waitThread);
++            foreignOrder.Add(closeThread);
++        }
+ 
+         private void PrepareWindowImports()
+         {
+@@ -118,8 +132,7 @@ namespace STL.Compiler.Native
+                 active.Add(Path.GetFullPath(Path.Combine(root, sourceFile)));
+             compiler.ExpandImports(program, expanded, root, active, loaded, false);
+             compiler.PrepareWindowImports();
+-            var foreignImports = compiler.emitter.PrepareForeignImports(compiler.foreignOrder);
+-            compiler.EmitProgram(expanded);
++            var foreignImports = compiler.EmitProgram(expanded);
+             byte[] code = compiler.emitter.Finish();
+             return PeWriter.Build(code, compiler.emitter.Frames, compiler.emitter.StringData, foreignImports,
+                 compiler.emitter.ForeignIatStart, compiler.emitter.ForeignIatSize, UsesWindowsSubsystem(source));
+@@ -215,7 +228,7 @@ namespace STL.Compiler.Native
+             }
+         }
+ 
+-        private void EmitProgram(Statement program)
++        private IList<PeWriter.ForeignLibrary> EmitProgram(Statement program)
+         {
+             var root = program as BlockStatement;
+             if (root == null) throw Unsupported(program);
+@@ -227,7 +240,7 @@ namespace STL.Compiler.Native
+                 string name = definition.NativeName;
+                 if (kernel32Imported && IsKernel32Function(name))
+                     throw new CompilerException("Native: function conflicts with kernel32 import: '" + name + "'.", 0);
+-                if (foreignFunctions.ContainsKey(name) || name == "extern" || name == "utf16Decode")
++                if (foreignFunctions.ContainsKey(name) || name == "extern" || name == "utf16Decode" || name == "parallelPair")
+                     throw new CompilerException("Native: function conflicts with extern declaration: '" + name + "'.", 0);
+                 if (functions.ContainsKey(name))
+                     throw new CompilerException("Native: duplicate function '" + name + "'.", 0);
+@@ -241,6 +254,8 @@ namespace STL.Compiler.Native
+                 functions.Add(name, definition);
+             }
+             InferSignatures(root);
++            PrepareParallelImports();
++            var foreignImports = emitter.PrepareForeignImports(foreignOrder);
+             foreach (Statement child in root.NativeStatements)
+                 if (!(child is FunctionDefineStatement)) EmitStatement(child);
+             emitter.EndFrame(true);
+@@ -260,7 +275,13 @@ namespace STL.Compiler.Native
+                 var info = specializations[Signature(callback.Key, DialogParameterKinds())];
+                 emitter.EmitWindowCallback(callback.Value, info.Entry, windowDefault);
+             }
++            foreach (var worker in parallelEntries)
++            {
++                var info = specializations[Signature(worker.Key, new[] { ValueKind.Number })];
++                emitter.EmitParallelWorker(worker.Value, info.Entry);
++            }
+             emitter.EmitHeapRuntime();
++            return foreignImports;
+         }
+ 
+         private void EmitFunction(FunctionInfo info)
+@@ -271,7 +292,11 @@ namespace STL.Compiler.Native
+             returnTarget = new X64Emitter.Label();
+             activeReturnKind = info.ReturnKind.Value;
+             emitter.Mark(info.Entry);
+-            emitter.BeginFrame();
++            // Only verified, numeric-only one-argument specializations can run
++            // without registering a root frame. The worker never touches GC state.
++            bool worker = info.ParameterKinds.Length == 1 && info.ParameterKinds[0] == ValueKind.Number &&
++                parallelEntries.ContainsKey(info.Definition.NativeName);
++            emitter.BeginFrame(!worker);
+             var parameters = info.Definition.NativeParameters;
+             for (int i = 0; i < parameters.Count; i++)
+             {
+@@ -359,6 +384,9 @@ namespace STL.Compiler.Native
+                 if (!info.ReturnKind.HasValue)
+                     throw new CompilerException("Native: cannot infer return type of '" +
+                         info.Definition.NativeName + "'; a recursive function needs a concrete base return.", 0);
++            foreach (var worker in parallelEntries)
++                if (specializations[Signature(worker.Key, new[] { ValueKind.Number })].ReturnKind != ValueKind.Number)
++                    throw new CompilerException("Native parallelPair: worker must return a number.", 0);
+             foreach (var callback in callbackEntries)
+                 if (specializations[Signature(callback.Key, new[] { ValueKind.Number, ValueKind.Number })].ReturnKind != ValueKind.Number)
+                     throw new CompilerException("Native: callback must return a number: '" + callback.Key + "'.", 0);
+@@ -370,6 +398,52 @@ namespace STL.Compiler.Native
+                     throw new CompilerException("Native: window callback must return a number: '" + callback.Key + "'.", 0);
+         }
+ 
++        // Deliberately fail closed. No calls, references, IO, FFI or structures
++        // are permitted in a worker. Ordinary inference/emission still verifies
++        // local assignment and supported arithmetic operators.
++        private static void RequireWorkerExpression(Expression expression)
++        {
++            var literal = expression as ValueExpression;
++            if (literal != null && literal.NativeValue is DoubleValue) return;
++            if (expression is VariableExpression) return;
++            var binary = expression as BinaryExpression;
++            if (binary != null) { RequireWorkerExpression(binary.NativeLeft); RequireWorkerExpression(binary.NativeRight); return; }
++            var comparison = expression as ConditionalExpression;
++            if (comparison != null) { RequireWorkerExpression(comparison.NativeLeft); RequireWorkerExpression(comparison.NativeRight); return; }
++            var unary = expression as UnaryExpression;
++            if (unary != null) { RequireWorkerExpression(unary.NativeOperand); return; }
++            throw new CompilerException("Native parallelPair: worker expressions must be numeric and contain no calls or references.", 0);
++        }
++
++        private static void RequireWorkerBody(Statement statement)
++        {
++            var block = statement as BlockStatement;
++            if (block != null) { foreach (Statement child in block.NativeStatements) RequireWorkerBody(child); return; }
++            var assignment = statement as AssigmentStatement;
++            if (assignment != null) { RequireWorkerExpression(assignment.NativeExpression); return; }
++            var returned = statement as ReturnStatement;
++            if (returned != null) { RequireWorkerExpression(returned.NativeExpression); return; }
++            var conditional = statement as IfStatement;
++            if (conditional != null)
++            {
++                RequireWorkerExpression(conditional.NativeCondition); RequireWorkerBody(conditional.NativeThen);
++                if (conditional.NativeElse != null) RequireWorkerBody(conditional.NativeElse);
++                return;
++            }
++            var loop = statement as WhileStatement;
++            if (loop != null) { RequireWorkerExpression(loop.NativeCondition); RequireWorkerBody(loop.NativeBody); return; }
++            var post = statement as DoWhileStatement;
++            if (post != null) { RequireWorkerExpression(post.NativeCondition); RequireWorkerBody(post.NativeBody); return; }
++            var counted = statement as ForStatement;
++            if (counted != null)
++            {
++                RequireWorkerBody(counted.NativeInitialization); RequireWorkerExpression(counted.NativeCondition);
++                RequireWorkerBody(counted.NativeBody); RequireWorkerBody(counted.NativeIncrement); return;
++            }
++            if (statement is BreakStatement || statement is ContinueStatement) return;
++            throw new CompilerException("Native parallelPair: worker must contain only local numeric computation and control flow.", 0);
++        }
++
+         private static ValueKind[] DialogParameterKinds()
+         { return new[] { ValueKind.Number, ValueKind.Number, ValueKind.Number, ValueKind.Number }; }
+ 
+@@ -598,6 +672,23 @@ namespace STL.Compiler.Native
+                         throw new CompilerException("Native: incorrect argument count for '" + call.NativeName + "'.", 0);
+                     return known ? GetSpecialization(definition, types).ReturnKind : null;
+                 }
++                if (call.NativeName == "parallelPair")
++                {
++                    if (args.Count != 3) throw BuiltinArity(call.NativeName, 3);
++                    string name = ForeignSignature.CallbackName(args[0]);
++                    FunctionDefineStatement worker;
++                    if (!functions.TryGetValue(name, out worker) || worker.NativeParameters.Count != 1)
++                        throw new CompilerException("Native parallelPair: expected a user function with one numeric parameter.", 0);
++                    if (known && (types[1] != ValueKind.Number || types[2] != ValueKind.Number))
++                        throw new CompilerException("Native parallelPair: both inputs must be numbers.", 0);
++                    if (!parallelEntries.ContainsKey(name))
++                    {
++                        RequireWorkerBody(worker.NativeBody);
++                        parallelEntries.Add(name, new X64Emitter.Label());
++                    }
++                    GetSpecialization(worker, new[] { ValueKind.Number });
++                    return ValueKind.Array;
++                }
+                 ForeignSignature foreign;
+                 if (foreignFunctions.TryGetValue(call.NativeName, out foreign))
+                 {
+@@ -771,6 +862,24 @@ namespace STL.Compiler.Native
+             }
+             switch (call.NativeName)
+             {
++                case "parallelPair":
++                    if (args.Count != 3) throw BuiltinArity(call.NativeName, 3);
++                    string worker = ForeignSignature.CallbackName(args[0]);
++                    int firstInput = emitter.NewSlot();
++                    int firstResult = emitter.NewSlot(); // adjacent to firstInput: worker context
++                    int secondInput = emitter.NewSlot();
++                    int secondResult = emitter.NewSlot();
++                    RequireNumber(args[1]); emitter.StoreSlot(firstInput);
++                    RequireNumber(args[2]); emitter.StoreSlot(secondInput);
++                    emitter.ParallelPair(parallelEntries[worker], specializations[Signature(worker, new[] { ValueKind.Number })].Entry,
++                        createThread, waitThread, closeThread, firstInput, secondInput, secondResult);
++                    // The worker is joined. Only the original thread allocates the result.
++                    emitter.LoadNumber(2); emitter.NewArray();
++                    int pairArray = emitter.NewSlot(); emitter.StoreSlot(pairArray);
++                    int pairIndex = emitter.NewSlot();
++                    emitter.LoadNumber(0); emitter.StoreSlot(pairIndex); emitter.ArraySet(pairArray, pairIndex, firstResult);
++                    emitter.LoadNumber(1); emitter.StoreSlot(pairIndex); emitter.ArraySet(pairArray, pairIndex, secondResult);
++                    emitter.LoadSlot(pairArray); return ValueKind.Array;
+                 case "sin": case "cos": case "tan": case "toNum":
+                     if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
+                     ValueKind conversionKind = EmitExpression(args[0]);
+@@ -1547,7 +1656,7 @@ namespace STL.Compiler.Native
+              "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrSet arrGetString arrGetArray " +
+              "matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del " +
+              "existsFile appendText input toNum getReg setReg mov regAdd regSub regAnd regOr regXor regShl regShr regNot ptr load store ld st " +
+-             "band bor bxor bnot bshl bshr addToArr gcCollect gcLiveBytes utf16Decode GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep").Split(' '),
++             "band bor bxor bnot bshl bshr addToArr gcCollect gcLiveBytes utf16Decode parallelPair GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep").Split(' '),
+             StringComparer.Ordinal);
+ 
+         private static CompilerException Invalid(string message)
+@@ -1704,7 +1813,7 @@ namespace STL.Compiler.Native
+             if (modalDepth != 0) throw new Exception("STL extern: close the active dialog before running another program.");
+             bindings.Clear();
+         }
+-        internal static bool HasAlias(string name) { return name == "utf16Decode" || bindings.ContainsKey(name); }
++        internal static bool HasAlias(string name) { return name == "utf16Decode" || name == "parallelPair" || bindings.ContainsKey(name); }
+ 
+         private static Type ManagedType(ForeignKind kind)
+         {
+@@ -1806,6 +1915,8 @@ namespace STL.Compiler.Native
+         internal static bool TryInvoke(string name, Value[] args, out Value value, FunctionalExpression call)
+         {
+             value = null;
++            if (name == "parallelPair")
++                throw new Exception("STL parallelPair is currently native EXE only; interpreter state is not thread-safe.");
+             if (name == "utf16Decode")
+             {
+                 if (args.Length != 2 || !(args[0] is ArrayValue) || !(args[1] is DoubleValue))
+diff --git a/STL/Compiler/Native/README.md b/STL/Compiler/Native/README.md
+index 9c81dc8..e78d693 100644
+--- a/STL/Compiler/Native/README.md
++++ b/STL/Compiler/Native/README.md
+@@ -635,3 +635,25 @@ try the GUI-subsystem example: select a BMP or a save path. The smoke suite
+ checks both subsystem headers, signature/length rejection and path decoding.
+ Set `STL_TEST_DESKTOP_GUI=1` for the hidden font/BMP resource test. Real file
+ selection is a manual test, not an unattended smoke test.
++
++### Experimental native parallel numeric computation
++
++`parallelPair("worker", a, b)` calls a named one-argument numeric STL
++function twice, once on a new Windows thread and once on the original
++thread. It waits for the worker to finish, closes the thread handle, and
++returns a two-element array in input order. The function name must be a
++literal. The worker may use only numeric literals, local variables,
++arithmetic/comparisons, assignments, loops, branches and return; no calls
++(including recursion), IO, arrays, strings, structures or external state.
++The compiler checks this restriction and definite assignment before emission.
++Only the verified numeric specialization omits GC root registration. Both
++computations have separate stacks; the context is two words in the caller
++frame and survives until join. Only the original thread allocates the result.
++CreateThread/WaitForSingleObject/CloseHandle are imported only when needed.
++Errors in these APIs terminate the process with the native runtime diagnostic.
++
++This is fork/join, not general STL multithreading: no detached tasks, locks,
++shared mutable values, cancellation, or parallel GC. A nonterminating worker
++prevents completion. Small tasks may run slower because of OS thread overhead.
++The interpreter rejects this primitive explicitly. See
++`tests/NativeParallelPair.stl` and `tests/NativeCompilerSmoke.ps1`.
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 4ae9a72..4a711f9 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -523,6 +523,46 @@ namespace STL.Compiler.Native
+             Mark(done);
+         }
+ 
++        // One numeric-only worker runs on a fresh OS thread, the other on
++        // the original thread. Context is two adjacent binary64 words in the
++        // caller frame; it stays alive until the successful infinite wait.
++        public void ParallelPair(Label thunk, Label target, ForeignSignature create, ForeignSignature wait,
++            ForeignSignature close, int firstInput, int secondInput, int secondResult)
++        {
++            int thread = NewSlot();
++            Emit(0x31, 0xC9); // lpThreadAttributes = NULL
++            Emit(0x31, 0xD2); // dwStackSize = 0 (default)
++            Emit(0x4C, 0x8D, 0x05); BranchReference(thunk); // lea r8,[rip+worker]
++            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(firstInput); // lea r9,[rsp+context]
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0); // dwCreationFlags
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0); // lpThreadId = NULL
++            CallImport(create.IatOffset);
++            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "parallelPair: CreateThread failed");
++            RaxToValue(); StoreSlot(thread);
++            Call(target, secondInput); StoreSlot(secondResult);
++            LoadPointerRcx(thread);
++            Emit(0xBA); Int32(-1); // INFINITE
++            CallImport(wait.IatOffset);
++            Emit(0x85, 0xC0); RuntimeCheck(0x84, "parallelPair: WaitForSingleObject failed");
++            LoadPointerRcx(thread);
++            CallImport(close.IatOffset);
++            Emit(0x85, 0xC0); RuntimeCheck(0x85, "parallelPair: CloseHandle failed");
++        }
++
++        // DWORD WINAPI worker(void* context). No root registration, no shared
++        // heap, no CRT, no interpreter state: only the verified numeric body.
++        public void EmitParallelWorker(Label thunk, Label target)
++        {
++            Mark(thunk); BeginFrame(false);
++            int context = NewSlot();
++            Emit(0x48, 0x89, 0x8C, 0x24); Int32(context); // save RCX across call
++            CallRaw(target); // RCX already points to first argument word
++            Emit(0x48, 0x8B, 0x84, 0x24); Int32(context);
++            Emit(0xF2, 0x0F, 0x11, 0x40, 0x08); // movsd [rax+8],xmm0
++            Emit(0x31, 0xC0); // DWORD thread exit code 0
++            EndFrame(false);
++        }
++
+         // The pointer is RIP-relative, so ASLR does not require a relocation.
+         public int PrepareEnumCallback(Label thunk)
+         {
+diff --git a/tests/NativeCompilerSmoke.ps1 b/tests/NativeCompilerSmoke.ps1
+index 9d4f0cc..726ea59 100644
+--- a/tests/NativeCompilerSmoke.ps1
++++ b/tests/NativeCompilerSmoke.ps1
+@@ -562,6 +562,24 @@ try {
+         [IO.File]::WriteAllBytes((Join-Path $temp 'resource_test.bmp'), [Convert]::FromBase64String('Qk1GAAAAAAAAADYAAAAoAAAAAgAAAAIAAAABABgAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAD/AP8AAAD/AAD///8AAA=='))
+         Test-Program 'gui-resources' $resourcesAuto "1`n1`n1`n1`n1`n1`n1`n1`n1`n1"
+     }
++    # Native fork/join: only numeric, local, side-effect-free workers.
++    $pairSample = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'NativeParallelPair.stl') -Raw
++    Test-Program 'parallel-pair' $pairSample "55`n5050`n42`n25`n49"
++    Test-Program 'parallel-order' 'function worker(x) { return x * x } a = parallelPair("worker",-2,3) writeln a[0] writeln a[1] writeln worker(4)' "4`n9`n16"
++    Test-Program 'parallel-nested-main-call' 'function work(x) { return x + 1 } function run(x) { return parallelPair("work",x,x+1) } a = run(10) writeln a[0] writeln a[1]' "11`n12"
++    Test-Program 'parallel-repeat' 'function work(x) { return x + 1 } total = 0 for i = 0 i < 8 i++ { a = parallelPair("work",i,i+1) total += a[0] + a[1] } writeln total' '80'
++    Test-Rejected 'parallel-arity' 'function worker(x y) { return x } parallelPair("worker",1,2)'
++    Test-Rejected 'parallel-missing' 'parallelPair("missing",1,2)'
++    Test-Rejected 'parallel-dynamic' 'function worker(x) { return x } cb = "worker" parallelPair(cb,1,2)'
++    Test-Rejected 'parallel-string-input' 'function worker(x) { return x } parallelPair("worker","text",2)'
++    Test-Rejected 'parallel-string-result' 'function worker(x) { return "text" } parallelPair("worker",1,2)'
++    Test-Rejected 'parallel-io' 'function worker(x) { writeln x return x } parallelPair("worker",1,2)'
++    Test-Rejected 'parallel-heap' 'function worker(x) { a = newArray(x) return x } parallelPair("worker",1,2)'
++    Test-Rejected 'parallel-gc' 'function worker(x) { gcCollect() return x } parallelPair("worker",1,2)'
++    Test-Rejected 'parallel-other-call' 'function helper(x) { return x } function worker(x) { return helper(x) } parallelPair("worker",1,2)'
++    Test-Rejected 'parallel-global' 'g = 7 function worker(x) { return g + x } parallelPair("worker",1,2)'
++    Test-Rejected 'parallel-reserved-alias' 'extern("parallelPair","msvcrt.dll","abs","i32","i32")'
++    Test-Rejected 'parallel-reserved-function' 'function parallelPair(x) { return x }'
+     Write-Host 'Native compiler smoke tests passed.'
+ }
+ finally { Remove-Item $temp -Recurse -Force }
+diff --git a/tests/NativeParallelPair.stl b/tests/NativeParallelPair.stl
+new file mode 100644
+index 0000000..d8206f5
+--- /dev/null
++++ b/tests/NativeParallelPair.stl
+@@ -0,0 +1,22 @@
++function sumTo(n) {
++    total = 0
++    for i = 1 i <= n i++ {
++        total += i
++    }
++    return total
++}
++
++function square(x) {
++    return x * x
++}
++
++keep = newArray(42, 43)
++result = parallelPair("sumTo", 10, 100)
++gcCollect()
++writeln result[0]
++writeln result[1]
++writeln keep[0]
++result = parallelPair("square", 5, 7)
++gcCollect()
++writeln result[0]
++writeln result[1]

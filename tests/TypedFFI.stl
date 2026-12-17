@@ -1,0 +1,36 @@
+// Build the test DLL first; see docs/STL-TYPED-FFI.md.
+extern("ei8" "stltypedffi.dll" "echo_i8" "int8" "int8")
+extern("eu8" "stltypedffi.dll" "echo_u8" "uint8" "uint8")
+extern("ei16" "stltypedffi.dll" "echo_i16" "int16" "int16")
+extern("eu16" "stltypedffi.dll" "echo_u16" "uint16" "uint16")
+extern("ei32" "stltypedffi.dll" "echo_i32" "int32" "int32")
+extern("eu32" "stltypedffi.dll" "echo_u32" "uint32" "uint32")
+extern("ei64" "stltypedffi.dll" "echo_i64" "int64" "int64")
+extern("eu64" "stltypedffi.dll" "echo_u64" "uint64" "uint64")
+extern("ef32" "stltypedffi.dll" "echo_f32" "float32" "float32")
+extern("ef64" "stltypedffi.dll" "echo_f64" "float64" "float64")
+extern("mix" "stltypedffi.dll" "mixed" "uint64" "int8" "float32" "uint16" "float64" "uint64" "float32")
+extern("mut" "stltypedffi.dll" "mutate" "uint64" "inoutbytes" "uint32")
+extern("setbytes" "stltypedffi.dll" "fill" "void" "outbytes" "uint32")
+extern("legacy" "stltypedffi.dll" "echo_u64" "u64" "u64")
+writeln ei8(int8 -128)
+writeln eu8(uint8 255)
+writeln ei16(int16 -32768)
+writeln eu16(uint16 65535)
+writeln ei32(int32 -2147483648)
+writeln eu32(uint32 4294967295)
+writeln ei64(int64 -9223372036854775808)
+v = eu64(uint64 18446744073709551615)
+writeln v
+writeln ef32(float32 1.5)
+writeln ef64(float64 -2.25)
+writeln mix(int8 -128 float32 1.5 uint16 65535 float64 -2.25 uint64 18446744073709551615 float32 3.5)
+bytes = newArray(uint8 0 127 255)
+writeln mut(bytes uint32 3)
+writeln bytes[0]
+writeln bytes[1]
+writeln bytes[2]
+setbytes(bytes uint32 3)
+writeln bytes[0]
+writeln bytes[2]
+writeln legacy(42)

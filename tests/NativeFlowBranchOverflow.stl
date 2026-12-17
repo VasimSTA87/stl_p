@@ -1,0 +1,8 @@
+a = int8 1
+flag = 1
+if flag {
+    a = 5000000
+} else {
+    a = 10
+}
+writeln a

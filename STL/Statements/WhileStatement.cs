@@ -7,6 +7,9 @@ namespace STL.Statements
         private readonly Expression condition;
         private readonly Statement statement;
 
+        internal Expression NativeCondition { get { return condition; } }
+        internal Statement NativeBody { get { return statement; } }
+
         public WhileStatement(Expression condition, Statement statement)
         {
             this.condition = condition;

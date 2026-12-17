@@ -25,6 +25,10 @@ namespace STL.Expressions
         private readonly Expression expr2;
         private readonly Operator operration;
 
+        internal Expression NativeLeft { get { return expr1; } }
+        internal Expression NativeRight { get { return expr2; } }
+        internal Operator NativeOperator { get { return operration; } }
+
         public ConditionalExpression(Operator operration, Expression expr1, Expression expr2)
         {
             this.operration = operration;
@@ -35,6 +39,9 @@ namespace STL.Expressions
         {
             Value v1 = expr1.Eval();
             Value v2 = expr2.Eval();
+
+            Value typedResult;
+            if (SizedTypes.TryCompare(operration.ToString(), v1, v2, out typedResult)) return typedResult;
 
             bool result;
             double num1,num2;
@@ -62,7 +69,7 @@ namespace STL.Expressions
                 case Operator.Or: result = (num1 != 0) || (num2 != 0); break;
                 default: throw new Exception("0c55000");
             }
-            return new DoubleValue(result);
+            return SizedTypes.Boolean(result);
         }
         public override string ToString() 
         {

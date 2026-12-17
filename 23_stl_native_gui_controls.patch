@@ -1,0 +1,701 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index ba85ce8..19b5944 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -216,7 +216,7 @@ namespace STL.Compiler.Native
+                 string name = definition.NativeName;
+                 if (kernel32Imported && IsKernel32Function(name))
+                     throw new CompilerException("Native: function conflicts with kernel32 import: '" + name + "'.", 0);
+-                if (foreignFunctions.ContainsKey(name) || name == "extern")
++                if (foreignFunctions.ContainsKey(name) || name == "extern" || name == "utf16Decode")
+                     throw new CompilerException("Native: function conflicts with extern declaration: '" + name + "'.", 0);
+                 if (functions.ContainsKey(name))
+                     throw new CompilerException("Native: duplicate function '" + name + "'.", 0);
+@@ -634,7 +634,7 @@ namespace STL.Compiler.Native
+                 switch (call.NativeName)
+                 {
+                     case "newArray": case "newNDArray": case "newMatrix": case "arrGetArray": return ValueKind.Array;
+-                    case "arrGetString": case "input": case "readf": return ValueKind.String;
++                    case "arrGetString": case "input": case "readf": case "utf16Decode": return ValueKind.String;
+                     case "arrSet": return args.Count >= 3 && known ? (ValueKind?)types[args.Count - 1] : null;
+                     case "len": case "arrGet": case "matrixGet": case "matrixRows": case "matrixCols":
+                     case "gcCollect": case "gcLiveBytes":
+@@ -703,6 +703,7 @@ namespace STL.Compiler.Native
+                         slots[i] = emitter.PrepareForeignArgument(foreign.Parameters[i]);
+                     }
+                 }
++                if (foreign.IsWindowText) emitter.CheckWideBufferCapacity(originals[1], slots[2]);
+                 emitter.ForeignCall(foreign, slots);
+                 if (bufferIndex >= 0)
+                 {
+@@ -760,6 +761,11 @@ namespace STL.Compiler.Native
+                         throw new CompilerException("Native: a number or numeric string is required.", 0);
+                     if (call.NativeName != "toNum") emitter.MathUnary(call.NativeName);
+                     return ValueKind.Number;
++                case "utf16Decode":
++                    if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
++                    RequireArray(args[0]); int utf16Array = emitter.NewSlot(); emitter.StoreSlot(utf16Array);
++                    RequireNumber(args[1]); emitter.DecodeUtf16(utf16Array);
++                    return ValueKind.String;
+                 case "input":
+                     if (args.Count != 0) throw BuiltinArity(call.NativeName, 0);
+                     emitter.ReadLine();
+@@ -1411,6 +1417,10 @@ namespace STL.Compiler.Native
+         internal ForeignKind Result;
+         internal ForeignKind[] Parameters;
+         internal int IatOffset;
++        internal bool IsWindowText
++        {
++            get { return string.Equals(Library, "user32.dll", StringComparison.OrdinalIgnoreCase) && Export == "GetWindowTextW"; }
++        }
+ 
+         // MSG is 48 bytes on Windows x64 (including lPrivate). These APIs
+         // dereference the entire struct, irrespective of the STL array size.
+@@ -1427,6 +1437,7 @@ namespace STL.Compiler.Native
+                         return 48;
+                     case "BeginPaint": case "EndPaint": return 72;
+                     case "GetClientRect": return 16;
++                    case "GetWindowTextW": return 2;
+                     default: return 1;
+                 }
+             }
+@@ -1436,6 +1447,7 @@ namespace STL.Compiler.Native
+         {
+             get
+             {
++                if (IsWindowText) return "extern UTF-16 buffer requires at least 2 bytes";
+                 if (MinimumBufferLength == 72) return "extern PAINTSTRUCT buffer requires at least 72 bytes on Windows x64";
+                 if (MinimumBufferLength == 16) return "extern RECT buffer requires at least 16 bytes on Windows x64";
+                 return "extern MSG buffer requires at least 48 bytes on Windows x64";
+@@ -1461,6 +1473,9 @@ namespace STL.Compiler.Native
+                 case "EndPaint":
+                     required = new[] { ForeignKind.Handle, ForeignKind.InOutBytes };
+                     result = ForeignKind.I32; break;
++                case "GetWindowTextW":
++                    required = new[] { ForeignKind.Handle, ForeignKind.OutBytes, ForeignKind.I32 };
++                    result = ForeignKind.I32; break;
+                 case "GetClientRect":
+                     required = new[] { ForeignKind.Handle, ForeignKind.OutBytes };
+                     result = ForeignKind.I32; break;
+@@ -1474,7 +1489,7 @@ namespace STL.Compiler.Native
+             bool valid = Result == result && Parameters.Length == required.Length;
+             if (valid)
+                 for (int i = 0; i < required.Length; i++) valid &= Parameters[i] == required[i];
+-            if (!valid) throw Invalid("incorrect " + (MinimumBufferLength == 72 ? "PAINTSTRUCT" : MinimumBufferLength == 16 ? "RECT" : "MSG") + " signature for " + Export + ".");
++            if (!valid) throw Invalid("incorrect " + (IsWindowText ? "UTF-16 buffer" : MinimumBufferLength == 72 ? "PAINTSTRUCT" : MinimumBufferLength == 16 ? "RECT" : "MSG") + " signature for " + Export + ".");
+         }
+ 
+         private static readonly HashSet<string> Reserved = new HashSet<string>(
+@@ -1482,7 +1497,7 @@ namespace STL.Compiler.Native
+              "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrSet arrGetString arrGetArray " +
+              "matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del " +
+              "existsFile appendText input toNum getReg setReg mov regAdd regSub regAnd regOr regXor regShl regShr regNot ptr load store ld st " +
+-             "band bor bxor bnot bshl bshr addToArr gcCollect gcLiveBytes GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep").Split(' '),
++             "band bor bxor bnot bshl bshr addToArr gcCollect gcLiveBytes utf16Decode GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep").Split(' '),
+             StringComparer.Ordinal);
+ 
+         private static CompilerException Invalid(string message)
+@@ -1638,7 +1653,7 @@ namespace STL.Compiler.Native
+             if (modalDepth != 0) throw new Exception("STL extern: close the active dialog before running another program.");
+             bindings.Clear();
+         }
+-        internal static bool HasAlias(string name) { return bindings.ContainsKey(name); }
++        internal static bool HasAlias(string name) { return name == "utf16Decode" || bindings.ContainsKey(name); }
+ 
+         private static Type ManagedType(ForeignKind kind)
+         {
+@@ -1740,6 +1755,33 @@ namespace STL.Compiler.Native
+         internal static bool TryInvoke(string name, Value[] args, out Value value, FunctionalExpression call)
+         {
+             value = null;
++            if (name == "utf16Decode")
++            {
++                if (args.Length != 2 || !(args[0] is ArrayValue) || !(args[1] is DoubleValue))
++                    throw new Exception("STL utf16Decode expects a byte array and code unit count.");
++                var array = (ArrayValue)args[0];
++                double count = args[1].ToDouble();
++                if (double.IsNaN(count) || count < 0 || count > 32767 || count != Math.Truncate(count))
++                    throw new Exception("STL utf16Decode count out of range.");
++                if (count == 0) { value = new StringValue(""); return true; }
++                int length = array.Length();
++                if (count * 2 > length || length > 1048576)
++                    throw new Exception("STL utf16Decode byte buffer size out of range.");
++                var bytes = new byte[length];
++                for (int i = 0; i < length; i++)
++                {
++                    var cell = array.GetValue(i) as DoubleValue;
++                    if (cell == null) throw new Exception("STL utf16Decode requires initialized numeric cells.");
++                    double b = cell.ToDouble();
++                    if (double.IsNaN(b) || b < 0 || b > 255 || b != Math.Truncate(b))
++                        throw new Exception("STL utf16Decode requires integers in 0..255.");
++                    bytes[i] = (byte)b;
++                }
++                string text = new System.Text.UnicodeEncoding(false, false, true).GetString(bytes, 0, (int)count * 2);
++                if (text.IndexOf('\0') >= 0) throw new Exception("STL utf16Decode embedded NUL.");
++                value = new StringValue(text);
++                return true;
++            }
+             Binding binding;
+             if (!bindings.TryGetValue(name, out binding)) return false;
+             var types = binding.Signature.Parameters;
+@@ -1892,6 +1934,8 @@ namespace STL.Compiler.Native
+                             values[i] = IntPtr.Zero; break;
+                     }
+                 }
++                if (binding.Signature.IsWindowText && ((int)values[2] < 1 || (int)values[2] > mutableBytes.Length / 2))
++                    throw new Exception("STL extern UTF-16 buffer capacity out of range.");
+                 object result;
+                 if (dialogRoot != null) modalDepth++;
+                 try { result = binding.Target.DynamicInvoke(values); }
+diff --git a/STL/Compiler/Native/PeWriter.cs b/STL/Compiler/Native/PeWriter.cs
+index 1e6e48a..be32d5a 100644
+--- a/STL/Compiler/Native/PeWriter.cs
++++ b/STL/Compiler/Native/PeWriter.cs
+@@ -12,80 +12,82 @@ namespace STL.Compiler.Native
+         internal const int TextRva = 0x1000;
+         private const int ImportLookup = 64;
+         private const int KernelLookup = 240;
+-        internal const int PrintfIat = 328;
+-        internal const int ExitIat = 336;
+-        internal const int CallocIat = 344;
+-        internal const int StrlenIat = 352;
+-        internal const int MemcpyIat = 360;
+-        internal const int StrcmpIat = 368;
+-        internal const int SprintfIat = 376;
+-        internal const int FreeIat = 384;
+-        internal const int SinIat = 392;
+-        internal const int CosIat = 400;
+-        internal const int TanIat = 408;
+-        internal const int StrtodIat = 416;
+-        internal const int GetcharIat = 424;
+-        internal const int FflushIat = 432;
+-        internal const int WfopenIat = 440;
+-        internal const int FcloseIat = 448;
+-        internal const int FseekIat = 456;
+-        internal const int FtellIat = 464;
+-        internal const int FreadIat = 472;
+-        internal const int FwriteIat = 480;
+-        internal const int MemmoveIat = 488;
+-        internal const int MultiByteToWideCharIat = 504;
+-        internal const int GetFileAttributesWIat = 512;
+-        internal const int CopyFileWIat = 520;
+-        internal const int MoveFileWIat = 528;
+-        internal const int DeleteFileWIat = 536;
+-        internal const int GetLastErrorIat = 544;
+-        internal const int GetTickCount64Iat = 552;
+-        internal const int GetCurrentProcessIdIat = 560;
+-        internal const int GetCurrentThreadIdIat = 568;
+-        internal const int SleepIat = 576;
+-        internal const int IatSize = 264;
+-        private const int PrintfName = 592;
+-        private const int ExitName = 624;
+-        private const int CallocName = 656;
+-        private const int StrlenName = 688;
+-        private const int MemcpyName = 720;
+-        private const int StrcmpName = 752;
+-        private const int SprintfName = 784;
+-        private const int FreeName = 816;
+-        private const int SinName = 848;
+-        private const int CosName = 880;
+-        private const int TanName = 912;
+-        private const int StrtodName = 944;
+-        private const int GetcharName = 976;
+-        private const int FflushName = 1008;
+-        private const int WfopenName = 1040;
+-        private const int FcloseName = 1072;
+-        private const int FseekName = 1104;
+-        private const int FtellName = 1136;
+-        private const int FreadName = 1168;
+-        private const int FwriteName = 1200;
+-        private const int MemmoveName = 1232;
+-        private const int MultiByteToWideCharName = 1264;
+-        private const int GetFileAttributesWName = 1296;
+-        private const int CopyFileWName = 1328;
+-        private const int MoveFileWName = 1360;
+-        private const int DeleteFileWName = 1392;
+-        private const int GetLastErrorName = 1424;
+-        private const int GetTickCount64Name = 1456;
+-        private const int GetCurrentProcessIdName = 1488;
+-        private const int GetCurrentThreadIdName = 1520;
+-        private const int SleepName = 1552;
+-        private const int DllName = 1584;
+-        private const int KernelName = 1600;
+-        internal const int Format = 1616;
+-        internal const int NewLineFormat = 1624;
+-        internal const int StringFormat = 1632;
+-        internal const int StringNewLineFormat = 1636;
+-        internal const int GcFrames = 1648;
+-        internal const int GcObjects = 1656;
+-        internal const int GcLive = 1664;
+-        internal const int GcBudget = 1672;
+-        internal const int DataSize = 1680;
++        internal const int PrintfIat = 336;
++        internal const int ExitIat = 344;
++        internal const int CallocIat = 352;
++        internal const int StrlenIat = 360;
++        internal const int MemcpyIat = 368;
++        internal const int StrcmpIat = 376;
++        internal const int SprintfIat = 384;
++        internal const int FreeIat = 392;
++        internal const int SinIat = 400;
++        internal const int CosIat = 408;
++        internal const int TanIat = 416;
++        internal const int StrtodIat = 424;
++        internal const int GetcharIat = 432;
++        internal const int FflushIat = 440;
++        internal const int WfopenIat = 448;
++        internal const int FcloseIat = 456;
++        internal const int FseekIat = 464;
++        internal const int FtellIat = 472;
++        internal const int FreadIat = 480;
++        internal const int FwriteIat = 488;
++        internal const int MemmoveIat = 496;
++        internal const int MultiByteToWideCharIat = 512;
++        internal const int GetFileAttributesWIat = 520;
++        internal const int CopyFileWIat = 528;
++        internal const int MoveFileWIat = 536;
++        internal const int DeleteFileWIat = 544;
++        internal const int GetLastErrorIat = 552;
++        internal const int GetTickCount64Iat = 560;
++        internal const int GetCurrentProcessIdIat = 568;
++        internal const int GetCurrentThreadIdIat = 576;
++        internal const int SleepIat = 584;
++        internal const int WideCharToMultiByteIat = 592;
++        internal const int IatSize = 272;
++        private const int PrintfName = 608;
++        private const int ExitName = 640;
++        private const int CallocName = 672;
++        private const int StrlenName = 704;
++        private const int MemcpyName = 736;
++        private const int StrcmpName = 768;
++        private const int SprintfName = 800;
++        private const int FreeName = 832;
++        private const int SinName = 864;
++        private const int CosName = 896;
++        private const int TanName = 928;
++        private const int StrtodName = 960;
++        private const int GetcharName = 992;
++        private const int FflushName = 1024;
++        private const int WfopenName = 1056;
++        private const int FcloseName = 1088;
++        private const int FseekName = 1120;
++        private const int FtellName = 1152;
++        private const int FreadName = 1184;
++        private const int FwriteName = 1216;
++        private const int MemmoveName = 1248;
++        private const int MultiByteToWideCharName = 1280;
++        private const int GetFileAttributesWName = 1312;
++        private const int CopyFileWName = 1344;
++        private const int MoveFileWName = 1376;
++        private const int DeleteFileWName = 1408;
++        private const int GetLastErrorName = 1440;
++        private const int GetTickCount64Name = 1472;
++        private const int GetCurrentProcessIdName = 1504;
++        private const int GetCurrentThreadIdName = 1536;
++        private const int SleepName = 1568;
++        private const int WideCharToMultiByteName = 1600;
++        private const int DllName = 1632;
++        private const int KernelName = 1648;
++        internal const int Format = 1664;
++        internal const int NewLineFormat = 1672;
++        internal const int StringFormat = 1680;
++        internal const int StringNewLineFormat = 1684;
++        internal const int GcFrames = 1696;
++        internal const int GcObjects = 1704;
++        internal const int GcLive = 1712;
++        internal const int GcBudget = 1720;
++        internal const int DataSize = 1728;
+         private const int FileAlignment = 0x200;
+         private const int SectionAlignment = 0x1000;
+         private const int HeadersSize = 0x200;
+@@ -202,7 +204,7 @@ namespace STL.Compiler.Native
+                     w.Write((ulong)(rva + name));
+                 w.Write(0UL);
+                 stream.Position = KernelLookup;
+-                foreach (int name in new[] { MultiByteToWideCharName, GetFileAttributesWName, CopyFileWName, MoveFileWName, DeleteFileWName, GetLastErrorName, GetTickCount64Name, GetCurrentProcessIdName, GetCurrentThreadIdName, SleepName })
++                foreach (int name in new[] { MultiByteToWideCharName, GetFileAttributesWName, CopyFileWName, MoveFileWName, DeleteFileWName, GetLastErrorName, GetTickCount64Name, GetCurrentProcessIdName, GetCurrentThreadIdName, SleepName, WideCharToMultiByteName })
+                     w.Write((ulong)(rva + name));
+                 w.Write(0UL);
+                 stream.Position = PrintfIat;
+@@ -210,7 +212,7 @@ namespace STL.Compiler.Native
+                     w.Write((ulong)(rva + name));
+                 w.Write(0UL);
+                 stream.Position = MultiByteToWideCharIat;
+-                foreach (int name in new[] { MultiByteToWideCharName, GetFileAttributesWName, CopyFileWName, MoveFileWName, DeleteFileWName, GetLastErrorName, GetTickCount64Name, GetCurrentProcessIdName, GetCurrentThreadIdName, SleepName })
++                foreach (int name in new[] { MultiByteToWideCharName, GetFileAttributesWName, CopyFileWName, MoveFileWName, DeleteFileWName, GetLastErrorName, GetTickCount64Name, GetCurrentProcessIdName, GetCurrentThreadIdName, SleepName, WideCharToMultiByteName })
+                     w.Write((ulong)(rva + name));
+                 w.Write(0UL);
+                 stream.Position = PrintfName; w.Write((ushort)0); AsciiZ(w, "printf");
+@@ -244,6 +246,7 @@ namespace STL.Compiler.Native
+                 stream.Position = GetCurrentProcessIdName; w.Write((ushort)0); AsciiZ(w, "GetCurrentProcessId");
+                 stream.Position = GetCurrentThreadIdName; w.Write((ushort)0); AsciiZ(w, "GetCurrentThreadId");
+                 stream.Position = SleepName; w.Write((ushort)0); AsciiZ(w, "Sleep");
++                stream.Position = WideCharToMultiByteName; w.Write((ushort)0); AsciiZ(w, "WideCharToMultiByte");
+                 stream.Position = DllName; AsciiZ(w, "msvcrt.dll");
+                 stream.Position = KernelName; AsciiZ(w, "kernel32.dll");
+                 stream.Position = Format; AsciiZ(w, "%.15g");
+diff --git a/STL/Compiler/Native/README.md b/STL/Compiler/Native/README.md
+index 2626ac8..4609afb 100644
+--- a/STL/Compiler/Native/README.md
++++ b/STL/Compiler/Native/README.md
+@@ -561,3 +561,30 @@ text retrieval, or background GUI threads are provided.
+ The smoke suite compiles both examples and tests buffer validation by
+ default. Set `STL_TEST_DESKTOP_GUI=1` to execute the hidden control test on
+ an interactive Windows desktop.
++
++### Extended GUI controls and UTF-16 decoding
++
++`examples/gui/controls.stl` demonstrates same-process Unicode edit text,
++a checkbox, single-selection list box and combo box, menu commands, colored
++lines and filled rectangles/ellipses. `controls_auto.stl` is the hidden-window
++smoke test (enable `STL_TEST_DESKTOP_GUI=1` in Windows PowerShell).
++
++`guiGetText(hwnd)` returns a string of up to 32767 UTF-16 code units, using
++`GetWindowTextW`; empty text or a failed read produces an empty string.
++The caller must use the control on its owning thread. `utf16Decode(bytes,count)`
++is available in both modes: count is the number of UTF-16LE code units, not
++bytes. For nonzero counts the entire source array must contain initialized
++integer bytes (0..255) and fit within 1 MiB. Invalid UTF-16 and embedded NUL
++are rejected. The native runtime uses strict `WideCharToMultiByte` conversion.
++The exact GetWindowTextW signature and capacity (including terminator) are
++checked in both modes before the DLL writes to the temporary buffer.
++
++List and combo indices start at zero; no selection is -1. Menu and control IDs
++are available via `guiCommandId(wParam)`; `guiCommandCode` reads notifications.
++Use the string-backed, non-owner-drawn controls from the library. Menus are
++owned by the window after successful attachment; destroy only unattached menus.
++Drawing helpers select temporary GDI pens/brushes, restore the previous object
++before deleting them, and must be called with a valid DC (e.g. during WM_PAINT).
++The GUI remains native-only because `windowclass` is not implemented in the
++interpreter. General FFI callers are responsible for correct message-specific
++signatures and pointer lifetimes; the new SendMessageW wrappers are synchronous.
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index c84c136..d86cc09 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -409,6 +409,55 @@ namespace STL.Compiler.Native
+             return buffer;
+         }
+ 
++        // Capacity is in UTF-16 code units, not bytes. Check the actual
++        // converted Win32 argument before the DLL can write into the buffer.
++        public void CheckWideBufferCapacity(int arraySlot, int capacitySlot)
++        {
++            LoadPointerRdx(arraySlot);
++            Emit(0x48, 0x8B, 0x0A, 0x48, 0xD1, 0xE9); // rcx = length / 2
++            LoadR8(capacitySlot);
++            Emit(0x49, 0x83, 0xF8, 0x01); RuntimeCheck(0x8D, "extern UTF-16 buffer capacity out of range");
++            Emit(0x49, 0x39, 0xC8); RuntimeCheck(0x86, "extern UTF-16 buffer capacity out of range");
++        }
++
++        // Decode exactly count UTF-16LE code units from an initialized byte
++        // array. The destination is GC rooted and NUL-terminated by calloc.
++        public void DecodeUtf16(int arraySlot)
++        {
++            int units = PrepareForeignArgument(ForeignKind.I64);
++            var empty = new Label(); var done = new Label();
++            LoadR8(units);
++            Emit(0x49, 0x83, 0xF8, 0); RuntimeCheck(0x8D, "utf16Decode count out of range");
++            Emit(0x49, 0x81, 0xF8); Int32(32767); RuntimeCheck(0x86, "utf16Decode count out of range");
++            Emit(0x4D, 0x85, 0xC0); JumpCondition(0x84, empty);
++            LoadPointerRdx(arraySlot);
++            Emit(0x48, 0x8B, 0x0A, 0x48, 0xD1, 0xE9);
++            Emit(0x49, 0x39, 0xC8); RuntimeCheck(0x86, "utf16Decode count exceeds array length");
++            int source = PrepareForeignBuffer(arraySlot, true, 1, "");
++            LoadPointerRcx(units);
++            Emit(0x48, 0x8D, 0x0C, 0x49); // lea rcx,[rcx+rcx*2]
++            int capacity = NewSlot();
++            Emit(0x48, 0x89, 0x8C, 0x24); Int32(capacity);
++            Emit(0x48, 0xFF, 0xC1); // inc rcx (extra NUL)
++            AllocateString(); int destination = SaveRax();
++            LoadPointerRcx(destination);
++            Emit(0x48, 0x89, 0x4C, 0x24, 0x20); // lpMultiByteStr
++            LoadPointerRcx(capacity);
++            Emit(0x48, 0x89, 0x4C, 0x24, 0x28); // cbMultiByte
++            Emit(0x31, 0xC0);
++            Emit(0x48, 0x89, 0x44, 0x24, 0x30, 0x48, 0x89, 0x44, 0x24, 0x38);
++            Emit(0xB9); Int32(65001); // CP_UTF8
++            Emit(0xBA); Int32(128); // WC_ERR_INVALID_CHARS
++            LoadR8(source); LoadR9(units);
++            CallImport(PeWriter.WideCharToMultiByteIat);
++            CheckEaxNonzero("utf16Decode invalid UTF-16");
++            Emit(0x89, 0xC0); int written = SaveRax();
++            LoadPointerRcx(destination); CallImport(PeWriter.StrlenIat);
++            CheckRaxEqualsSlot(written, "utf16Decode embedded NUL");
++            LoadSlot(destination); Jump(done);
++            Mark(empty); LoadString(""); Mark(done);
++        }
++
+         public void CopyForeignBufferBack(int arraySlot, int bufferSlot)
+         {
+             TransferForeignBytes(arraySlot, bufferSlot, false);
+diff --git a/examples/gui/controls.stl b/examples/gui/controls.stl
+new file mode 100644
+index 0000000..e9c5ba7
+--- /dev/null
++++ b/examples/gui/controls.stl
+@@ -0,0 +1,62 @@
++import stlgui stl
++
++function controlsProc(hwnd message wParam lParam) {
++    if message == 273 {
++        id = guiCommandId(wParam)
++        if id == 201 {
++            edit = guiControl(hwnd, 101)
++            check = guiControl(hwnd, 102)
++            list = guiControl(hwnd, 103)
++            combo = guiControl(hwnd, 104)
++            title = guiGetText(edit)
++            if guiChecked(check) != 0 { title = title + " [checked]" }
++            guiSetText(hwnd, title + " / " + guiListSelected(list) + " / " + guiComboSelected(combo))
++            return 1
++        }
++        if id == 202 { guiClose(hwnd) return 1 }
++    }
++    if message == 15 {
++        paint = newArray(72)
++        dc = guiBeginPaint(hwnd, paint)
++        if dc != 0 {
++            guiColoredLine(dc, 20, 240, 400, 240, 3, guiRgb(30, 100, 200))
++            guiFilledRectangle(dc, 20, 255, 140, 310, guiRgb(255, 210, 20))
++            guiFilledEllipse(dc, 170, 255, 290, 310, guiRgb(30, 100, 200))
++            guiEndPaint(hwnd, paint)
++            return 1
++        }
++    }
++    return 0
++}
++
++if guiRegister("controlsProc") != 0 {
++    win = guiWindow("controlsProc", "STL controls", 100, 100, 530, 430)
++    if win != 0 {
++        guiEdit(win, 101, "Вітаю зі STL!", 20, 20, 280, 28)
++        guiCheckBox(win, 102, "Check me", 20, 55, 150, 28)
++        list = guiListBox(win, 103, 20, 95, 185, 110)
++        guiListAdd(list, "First")
++        guiListAdd(list, "Second")
++        guiListSelect(list, 0)
++        combo = guiComboBox(win, 104, 230, 95, 190, 110)
++        guiComboAdd(combo, "Blue")
++        guiComboAdd(combo, "Yellow")
++        guiComboSelect(combo, 0)
++        guiButton(win, 201, "Apply", 230, 155, 130, 30)
++        menu = guiMenu()
++        if menu != 0 {
++            popup = guiPopup()
++            if popup != 0 {
++                guiMenuItem(popup, 201, "Apply")
++                guiMenuItem(popup, 202, "Exit")
++                if guiMenuPopup(menu, popup, "File") == 0 { guiDestroyMenu(popup) }
++            }
++            if guiAttachMenu(win, menu) == 0 { guiDestroyMenu(menu) }
++        }
++        guiShow(win)
++        guiUpdate(win)
++        guiRun(win)
++        if guiExists(win) != 0 { guiClose(win) }
++    }
++    guiUnregister("controlsProc")
++}
+diff --git a/examples/gui/controls_auto.stl b/examples/gui/controls_auto.stl
+new file mode 100644
+index 0000000..d8f36d7
+--- /dev/null
++++ b/examples/gui/controls_auto.stl
+@@ -0,0 +1,47 @@
++// Hidden desktop test, no interaction required.
++import stlgui stl
++function controlsAutoProc(hwnd message wParam lParam) { return 0 }
++atom = guiRegister("controlsAutoProc")
++writeln atom != 0
++if atom != 0 {
++    win = guiWindow("controlsAutoProc", "Hidden controls test", 0, 0, 400, 300)
++    writeln win != 0
++    if win != 0 {
++        edit = guiEdit(win, 101, "STL", 0, 0, 120, 25)
++        check = guiCheckBox(win, 102, "Check", 0, 30, 120, 25)
++        list = guiListBox(win, 103, 0, 60, 120, 100)
++        combo = guiComboBox(win, 104, 130, 60, 120, 100)
++        writeln edit != 0 && check != 0 && list != 0 && combo != 0
++        if edit != 0 && check != 0 && list != 0 && combo != 0 {
++            writeln guiGetText(edit)
++            guiSetText(edit, "Привіт")
++            writeln guiGetText(edit) == "Привіт"
++            guiSetText(edit, "")
++            writeln len(guiGetText(edit))
++            writeln guiControl(win, 101) == edit
++            writeln guiChecked(check)
++            guiSetChecked(check, 1)
++            writeln guiChecked(check)
++            writeln guiListAdd(list, "A")
++            writeln guiListAdd(list, "B")
++            writeln guiListCount(list)
++            guiListSelect(list, 1)
++            writeln guiListSelected(list)
++            writeln guiComboAdd(combo, "A")
++            writeln guiComboAdd(combo, "B")
++            writeln guiComboCount(combo)
++            guiComboSelect(combo, 1)
++            writeln guiComboSelected(combo)
++        }
++        menu = guiMenu()
++        writeln menu != 0
++        if menu != 0 {
++            writeln guiMenuItem(menu, 201, "Exit") != 0
++            attached = guiAttachMenu(win, menu)
++            writeln attached != 0
++            if attached == 0 { guiDestroyMenu(menu) }
++        }
++        writeln guiClose(win) != 0
++    }
++    writeln guiUnregister("controlsAutoProc") != 0
++}
+diff --git a/examples/gui/stlgui.stl b/examples/gui/stlgui.stl
+index 3ae2faa..247a5cc 100644
+--- a/examples/gui/stlgui.stl
++++ b/examples/gui/stlgui.stl
+@@ -27,6 +27,22 @@ extern("guiRawColor", "gdi32.dll", "SetTextColor", "u32", "handle", "u32")
+ extern("guiRawBkMode", "gdi32.dll", "SetBkMode", "i32", "handle", "i32")
+ extern("guiRawTextOut", "gdi32.dll", "TextOutW", "i32", "handle", "i32", "i32", "utf16", "i32")
+ 
++extern("guiRawGetText", "user32.dll", "GetWindowTextW", "i32", "handle", "outbytes", "i32")
++extern("guiRawItem", "user32.dll", "GetDlgItem", "handle", "handle", "i32")
++extern("guiRawSendNumber", "user32.dll", "SendMessageW", "i64", "handle", "u32", "i64", "i64")
++extern("guiRawSendText", "user32.dll", "SendMessageW", "i64", "handle", "u32", "i64", "utf16")
++extern("guiRawEnable", "user32.dll", "EnableWindow", "i32", "handle", "i32")
++extern("guiRawMenu", "user32.dll", "CreateMenu", "handle")
++extern("guiRawPopup", "user32.dll", "CreatePopupMenu", "handle")
++extern("guiRawAppendMenu", "user32.dll", "AppendMenuW", "i32", "handle", "u32", "handle", "utf16")
++extern("guiRawSetMenu", "user32.dll", "SetMenu", "i32", "handle", "handle")
++extern("guiRawDrawMenu", "user32.dll", "DrawMenuBar", "i32", "handle")
++extern("guiRawDestroyMenu", "user32.dll", "DestroyMenu", "i32", "handle")
++extern("guiRawPen", "gdi32.dll", "CreatePen", "handle", "i32", "i32", "u32")
++extern("guiRawBrush", "gdi32.dll", "CreateSolidBrush", "handle", "u32")
++extern("guiRawSelect", "gdi32.dll", "SelectObject", "handle", "handle", "handle")
++extern("guiRawDeleteObject", "gdi32.dll", "DeleteObject", "i32", "handle")
++
+ public function guiWindow(className title x y width height) {
+     return guiRawCreate(0, "STL_" + className, title, 13565952, x, y, width, height, 0, 0, guiRawModule(0), 0)
+ }
+@@ -97,3 +113,84 @@ public function guiPixel(dc x y color) { return guiRawPixel(dc, x, y, color) }
+ public function guiTextColor(dc color) { return guiRawColor(dc, color) }
+ public function guiTransparentText(dc) { return guiRawBkMode(dc, 1) }
+ public function guiDrawText(dc x y title) { return guiRawTextOut(dc, x, y, title, len(title)) }
++
++// Same-process control text; up to 32767 UTF-16 code units.
++// Zero-length text and a failed GetWindowTextW both yield an empty string.
++public function guiGetText(hwnd) {
++    capacity = guiTextLength(hwnd) + 1
++    if capacity > 32768 { capacity = 32768 }
++    if capacity < 1 { return "" }
++    bytes = newArray(capacity * 2)
++    count = guiRawGetText(hwnd, bytes, capacity)
++    return utf16Decode(bytes, count)
++}
++public function guiControl(parent id) { return guiRawItem(parent, id) }
++public function guiEnable(hwnd enabled) { return guiRawEnable(hwnd, enabled) }
++public function guiHide(hwnd) { return guiRawShow(hwnd, 0) }
++public function guiCommandId(wParam) { return band(wParam, 65535) }
++public function guiCommandCode(wParam) { return band(bshr(wParam, 16), 65535) }
++
++// Single-selection, string-backed controls (not owner-drawn).
++public function guiCheckBox(parent id title x y width height) {
++    return guiRawCreate(0, "BUTTON", title, 1342242819, x, y, width, height, parent, id, guiRawModule(0), 0)
++}
++public function guiChecked(hwnd) { return guiRawSendNumber(hwnd, 240, 0, 0) }
++public function guiSetChecked(hwnd checked) { return guiRawSendNumber(hwnd, 241, checked != 0, 0) }
++public function guiListBox(parent id x y width height) {
++    // WS_CHILD | WS_VISIBLE | WS_BORDER | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY
++    return guiRawCreate(0, "LISTBOX", "", 1352728577, x, y, width, height, parent, id, guiRawModule(0), 0)
++}
++public function guiListAdd(hwnd title) { return guiRawSendText(hwnd, 384, 0, title) }
++public function guiListCount(hwnd) { return guiRawSendNumber(hwnd, 395, 0, 0) }
++public function guiListSelected(hwnd) { return guiRawSendNumber(hwnd, 392, 0, 0) }
++public function guiListSelect(hwnd index) { return guiRawSendNumber(hwnd, 390, index, 0) }
++public function guiComboBox(parent id x y width height) {
++    // WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST
++    return guiRawCreate(0, "COMBOBOX", "", 1344339971, x, y, width, height, parent, id, guiRawModule(0), 0)
++}
++public function guiComboAdd(hwnd title) { return guiRawSendText(hwnd, 323, 0, title) }
++public function guiComboCount(hwnd) { return guiRawSendNumber(hwnd, 326, 0, 0) }
++public function guiComboSelected(hwnd) { return guiRawSendNumber(hwnd, 327, 0, 0) }
++public function guiComboSelect(hwnd index) { return guiRawSendNumber(hwnd, 334, index, 0) }
++
++// A successful append of a popup transfers it to the parent menu. A
++// successfully attached menu is owned by the window. Destroy unattached menus only.
++public function guiMenu() { return guiRawMenu() }
++public function guiPopup() { return guiRawPopup() }
++public function guiMenuItem(menu id title) { return guiRawAppendMenu(menu, 0, id, title) }
++public function guiMenuPopup(menu popup title) { return guiRawAppendMenu(menu, 16, popup, title) }
++public function guiAttachMenu(hwnd menu) { return guiRawSetMenu(hwnd, menu) }
++public function guiRefreshMenu(hwnd) { return guiRawDrawMenu(hwnd) }
++public function guiDestroyMenu(menu) { return guiRawDestroyMenu(menu) }
++
++// Restore selected GDI objects before deleting objects owned by this helper.
++public function guiColoredLine(dc x1 y1 x2 y2 width color) {
++    pen = guiRawPen(0, width, color)
++    if pen == 0 { return 0 }
++    previous = guiRawSelect(dc, pen)
++    if previous == 0 { guiRawDeleteObject(pen) return 0 }
++    result = guiLine(dc, x1, y1, x2, y2)
++    if guiRawSelect(dc, previous) == 0 { return 0 }
++    guiRawDeleteObject(pen)
++    return result
++}
++public function guiFilledRectangle(dc left top right bottom color) {
++    brush = guiRawBrush(color)
++    if brush == 0 { return 0 }
++    previous = guiRawSelect(dc, brush)
++    if previous == 0 { guiRawDeleteObject(brush) return 0 }
++    result = guiRectangle(dc, left, top, right, bottom)
++    if guiRawSelect(dc, previous) == 0 { return 0 }
++    guiRawDeleteObject(brush)
++    return result
++}
++public function guiFilledEllipse(dc left top right bottom color) {
++    brush = guiRawBrush(color)
++    if brush == 0 { return 0 }
++    previous = guiRawSelect(dc, brush)
++    if previous == 0 { guiRawDeleteObject(brush) return 0 }
++    result = guiEllipse(dc, left, top, right, bottom)
++    if guiRawSelect(dc, previous) == 0 { return 0 }
++    guiRawDeleteObject(brush)
++    return result
++}
+diff --git a/tests/NativeCompilerSmoke.ps1 b/tests/NativeCompilerSmoke.ps1
+index 951bf68..405368c 100644
+--- a/tests/NativeCompilerSmoke.ps1
++++ b/tests/NativeCompilerSmoke.ps1
+@@ -498,6 +498,32 @@ try {
+     if ($env:STL_TEST_DESKTOP_GUI -eq '1') {
+         Test-Program 'gui-hidden-controls' $guiAuto "1`n1`n1`n5`n1`n3`n1`n1`n1`n1"
+     }
++    # UTF-16 decoding is shared by native and interpreter execution.
++    Test-StructureParity 'utf16-ascii' 'writeln utf16Decode(newArray(65,0,66,0),2)' 'AB'
++    Test-StructureParity 'utf16-empty' 'writeln len(utf16Decode(newArray(0),0))' '0'
++    $ukText = [string][char]0x0410 + [string][char]0x0457
++    Test-StructureParity 'utf16-cyrillic' 'writeln utf16Decode(newArray(16,4,87,4),2)' $ukText
++    $supplementary = [char]::ConvertFromUtf32(0x1F600)
++    Test-StructureParity 'utf16-surrogate-pair' 'writeln utf16Decode(newArray(61,216,0,222),2)' $supplementary
++    Test-Program 'utf16-short' 'writeln utf16Decode(newArray(65,0),2)' 'STL runtime error: utf16Decode count exceeds array length' 2
++    Test-Program 'utf16-invalid' 'writeln utf16Decode(newArray(0,216),1)' 'STL runtime error: utf16Decode invalid UTF-16' 2
++    Test-Program 'utf16-nul' 'writeln utf16Decode(newArray(0,0),1)' 'STL runtime error: utf16Decode embedded NUL' 2
++    Test-Rejected 'ffi-text-wrong-signature' 'extern("readText","user32.dll","GetWindowTextW","i32","handle","inoutbytes","i32")'
++    $textDecl = 'extern("readText","user32.dll","GetWindowTextW","i32","handle","outbytes","i32") '
++    Test-Program 'ffi-text-short' ($textDecl + 'buf = newArray(1) readText(0,buf,1)') 'STL runtime error: extern UTF-16 buffer requires at least 2 bytes' 2
++    Test-Program 'ffi-text-capacity' ($textDecl + 'buf = newArray(4) readText(0,buf,3)') 'STL runtime error: extern UTF-16 buffer capacity out of range' 2
++    Test-Program 'ffi-text-negative-capacity' ($textDecl + 'buf = newArray(4) readText(0,buf,-1)') 'STL runtime error: extern UTF-16 buffer capacity out of range' 2
++    $controlsManual = Get-Content -LiteralPath (Join-Path $guiRoot 'controls.stl') -Encoding UTF8 -Raw
++    $controlsAuto = Get-Content -LiteralPath (Join-Path $guiRoot 'controls_auto.stl') -Encoding UTF8 -Raw
++    foreach ($sample in @(@{Name='controls-manual';Source=$controlsManual},@{Name='controls-auto';Source=$controlsAuto})) {
++        $controlsExe = Join-Path $temp ($sample.Name + '.exe')
++        $compile.Invoke($null, [object[]] @($sample.Source, $controlsExe, $temp, $null)) | Out-Null
++        if (-not (Test-Path $controlsExe)) { throw "Missing $($sample.Name) EXE" }
++        Write-Host "PASS $($sample.Name) (compile only)"
++    }
++    if ($env:STL_TEST_DESKTOP_GUI -eq '1') {
++        Test-Program 'gui-extended-controls' $controlsAuto "1`n1`n1`nSTL`n1`n0`n1`n0`n1`n0`n1`n2`n1`n0`n1`n2`n1`n1`n1`n1`n1`n1"
++    }
+     Write-Host 'Native compiler smoke tests passed.'
+ }
+ finally { Remove-Item $temp -Recurse -Force }
