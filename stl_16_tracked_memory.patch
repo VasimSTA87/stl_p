@@ -1,0 +1,742 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 58b77ee..63c5b7a 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -1659,7 +1659,7 @@ namespace STL.Compiler.Native
+                 case "rawStruct": case "rawUnion":
+                 case "structSize": case "structAlign": case "structOffset": case "structFieldSize":
+                 case "structFieldCount": case "structFieldStride":
+-                case "structAlloc": case "structAt": case "structAddr":
++                case "structAlloc": case "structAt": case "structCheckedAt": case "structCheck": case "structAddr":
+                 case "structRead": case "structWrite":
+                 case "structElemAddr": case "structElemRead": case "structElemWrite": return true;
+                 default: return false;
+@@ -1689,13 +1689,13 @@ namespace STL.Compiler.Native
+             bool read = name == "structRead" || name == "structElemRead";
+             bool write = name == "structWrite" || name == "structElemWrite";
+             int expected = name == "structSize" || name == "structAlign" ? 1 :
+-                query || allocation ? 2 : 3 + (element ? 1 : 0) + (write ? 1 : 0);
++                query || allocation || name == "structCheck" ? 2 : 3 + (element ? 1 : 0) + (write ? 1 : 0);
+             if (args.Count != expected) throw BuiltinArity(name, expected);
+ 
+             string schema = RawName(args[query || allocation ? 0 : 1], name + " structure name");
+             var result = new RawStructureCall { Layout = ResolveRawLayout(schema),
+                 Element = element, Read = read, Write = write };
+-            if (!allocation && name != "structSize" && name != "structAlign" && name != "structAt")
++            if (!allocation && name != "structSize" && name != "structAlign" && name != "structAt" && name != "structCheckedAt" && name != "structCheck")
+             {
+                 string field = RawName(args[query ? 1 : 2], name + " field name");
+                 result.Field = ResolveRawField(result.Layout, field);
+@@ -1729,14 +1729,27 @@ namespace STL.Compiler.Native
+             {
+                 MachineArgument(args[0], ValueKind.uint64, name);
+                 int address = emitter.NewSlot(); emitter.StoreSlot(address);
+-                if (name == "structAt")
++                if (name == "structCheck")
++                {
++                    emitter.LoadInteger((ulong)info.Layout.Size);
++                    emitter.MachineMemoryCheck(address, false);
++                }
++                else if (name == "structAt" || name == "structCheckedAt")
+                 {
+                     MachineArgument(args[2], ValueKind.uint64, name);
+                     int index = emitter.NewSlot(); emitter.StoreSlot(index);
+-                    emitter.LoadSlot(address); emitter.RequireRawStructureBase();
+-                    emitter.LoadInteger((ulong)info.Layout.Size);
+-                    emitter.MachinePointerIndex(address, index);
+-                    emitter.RawStructureAddress(0, info.Layout.Size);
++                    if (name == "structCheckedAt")
++                    {
++                        emitter.LoadInteger((ulong)info.Layout.Size);
++                        emitter.MachineCheckedPointerIndex(address, index);
++                    }
++                    else
++                    {
++                        emitter.LoadSlot(address); emitter.RequireRawStructureBase();
++                        emitter.LoadInteger((ulong)info.Layout.Size);
++                        emitter.MachinePointerIndex(address, index);
++                        emitter.RawStructureAddress(0, info.Layout.Size);
++                    }
+                 }
+                 else
+                 {
+@@ -1863,6 +1876,9 @@ namespace STL.Compiler.Native
+                 case "memAlloc": case "memFree": case "memCopy": case "memFill": case "memCompare": case "memFind": case "memEqual":
+                 case "memReverse": case "memCount": case "memFindLast":
+                 case "memRealloc": case "memClone": case "ptrIndex":
++                case "memBase": case "memSize": case "memRemaining":
++                case "memContains": case "memCheck": case "memSlice":
++                case "ptrCheckedIndex": case "memLiveBytes": case "memLiveCount":
+                 case "binOpen": case "binClose": case "binRead": case "binWrite":
+                 case "binSeek": case "binTell": case "binSize": case "binFlush":
+                 case "asm64": case "nativeRdtsc": return true;
+@@ -1889,9 +1905,9 @@ namespace STL.Compiler.Native
+                 if (count != arity) throw BuiltinArity(name, arity);
+                 return accessKind;
+             }
+-            int expected = name == "nativeRdtsc" ? 0 :
+-                (name == "memReverse" || name == "memRealloc" || name == "memClone" || name == "binOpen") ? 2 :
+-                (name == "binRead" || name == "binWrite" || name == "binSeek" || name == "ptrIndex" ||
++            int expected = name == "nativeRdtsc" || name == "memLiveBytes" || name == "memLiveCount" ? 0 :
++                (name == "memReverse" || name == "memRealloc" || name == "memClone" || name == "binOpen" || name == "memCheck" || name == "memContains") ? 2 :
++                (name == "binRead" || name == "binWrite" || name == "binSeek" || name == "ptrIndex" || name == "ptrCheckedIndex" || name == "memSlice" ||
+                  name == "memCopy" || name == "memFill" || name == "memCompare" || name == "memFind" ||
+                  name == "memEqual" || name == "memCount" || name == "memFindLast") ? 3 : 1;
+             if (name == "asm64")
+@@ -1903,7 +1919,7 @@ namespace STL.Compiler.Native
+             if (count != expected) throw BuiltinArity(name, expected);
+             if (name == "memFree") return ValueKind.Number;
+             if (name == "memCompare") return ValueKind.int64;
+-            if (name == "memEqual" || name == "binClose" || name == "binFlush") return ValueKind.uint1;
++            if (name == "memContains" || name == "memEqual" || name == "binClose" || name == "binFlush") return ValueKind.uint1;
+             return ValueKind.uint64;
+         }
+ 
+@@ -1945,6 +1961,8 @@ namespace STL.Compiler.Native
+                 return result;
+             }
+             if (name == "nativeRdtsc") { emitter.MachineTimestamp(); return result; }
++            if (name == "memLiveBytes" || name == "memLiveCount")
++            { emitter.MachineMemoryStats(name == "memLiveCount"); return result; }
+             if (name == "asm64")
+             {
+                 var instructions = new List<string>();
+@@ -1995,13 +2013,31 @@ namespace STL.Compiler.Native
+                 }
+                 return result;
+             }
+-            if (name == "ptrIndex")
++            if (name == "memBase" || name == "memSize" || name == "memRemaining")
++                emitter.MachineMemoryQuery(name);
++            else if (name == "memContains" || name == "memCheck")
++            {
++                int address = emitter.NewSlot(); emitter.StoreSlot(address);
++                MachineArgument(args[1], ValueKind.uint64, name);
++                emitter.MachineMemoryCheck(address, name == "memContains");
++            }
++            else if (name == "memSlice")
++            {
++                int address = emitter.NewSlot(); emitter.StoreSlot(address);
++                MachineArgument(args[1], ValueKind.uint64, name);
++                int offset = emitter.NewSlot(); emitter.StoreSlot(offset);
++                MachineArgument(args[2], ValueKind.uint64, name);
++                int count = emitter.NewSlot(); emitter.StoreSlot(count);
++                emitter.MachineMemorySlice(address, offset, count);
++            }
++            else if (name == "ptrIndex" || name == "ptrCheckedIndex")
+             {
+                 int address = emitter.NewSlot(); emitter.StoreSlot(address);
+                 MachineArgument(args[1], ValueKind.uint64, name);
+                 int index = emitter.NewSlot(); emitter.StoreSlot(index);
+                 MachineArgument(args[2], ValueKind.uint64, name);
+-                emitter.MachinePointerIndex(address, index);
++                if (name == "ptrCheckedIndex") emitter.MachineCheckedPointerIndex(address, index);
++                else emitter.MachinePointerIndex(address, index);
+             }
+             else if (name == "memAlloc") emitter.MachineAlloc();
+             else if (name == "memFree") emitter.MachineFree();
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 7ad6c54..800bf2c 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -32,6 +32,19 @@ namespace STL.Compiler.Native
+         private readonly Label heapAllocate = new Label();
+         private readonly Label heapCollect = new Label();
+         private readonly Label utf8Convert = new Label();
++        private readonly Label rawAllocate = new Label();
++        private readonly Label rawReallocate = new Label();
++        private readonly Label rawFree = new Label();
++        private readonly Label rawFind = new Label();
++        private int rawTracker = -1;
++
++        // Three independent static words: list head, live payload bytes, count.
++        // The actual 24-byte metadata nodes are separate CRT allocations.
++        private int RawTracker()
++        {
++            if (rawTracker < 0) rawTracker = ReserveData(new byte[24], 8);
++            return rawTracker;
++        }
+         private const int SlotBase = 112; // 12 outgoing ABI slots + 16-byte root frame header
+         private readonly List<Frame> frames = new List<Frame>();
+         internal int ForeignIatStart { get; private set; }
+@@ -366,26 +379,25 @@ namespace STL.Compiler.Native
+         public void MachineAlloc()
+         {
+             ValueToRax();
+-            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "memAlloc: zero size");
++            CheckRaxNonzero("memAlloc: zero size");
+             CompareRaxConstant(64UL * 1024 * 1024);
+             RuntimeCheck(0x86, "memAlloc: size exceeds 64 MiB");
+-            Emit(0x48, 0x89, 0xC2); // mov rdx,rax
+-            Emit(0xB9); Int32(1);   // mov ecx,1
+-            CallImport(PeWriter.CallocIat);
+-            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "memAlloc: allocation failed");
++            RawTracker();
++            Emit(0x48, 0x89, 0xC1); // rcx=size
++            CallRaw(rawAllocate);
+             RaxToValue();
+         }
+ 
+         public void MachineRealloc(int addressSlot)
+         {
+             ValueToRax();
+-            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "memRealloc: zero size");
++            CheckRaxNonzero("memRealloc: zero size");
+             CompareRaxConstant(64UL * 1024 * 1024);
+             RuntimeCheck(0x86, "memRealloc: size exceeds 64 MiB");
+-            Emit(0x48, 0x89, 0xC2); // mov rdx,rax (new size)
++            RawTracker();
++            Emit(0x48, 0x89, 0xC2); // rdx=new size
+             LoadPointerRcx(addressSlot);
+-            CallImport(PeWriter.ReallocIat);
+-            CheckRaxNonzero("memRealloc: allocation failed");
++            CallRaw(rawReallocate);
+             RaxToValue();
+         }
+ 
+@@ -482,12 +494,97 @@ namespace STL.Compiler.Native
+ 
+         public void MachineFree()
+         {
++            RawTracker();
+             ValueToRax();
+-            Emit(0x48, 0x89, 0xC1); // mov rcx,rax
+-            CallImport(PeWriter.FreeIat);
++            Emit(0x48, 0x89, 0xC1);
++            CallRaw(rawFree);
+             LoadNumber(0);
+         }
+ 
++        public void MachineMemoryStats(bool count)
++        {
++            Emit(0x48, 0x8B, 0x05); DataReference(RawTracker() + (count ? 16 : 8));
++            RaxToValue();
++        }
++
++        // Base/size/remaining return zero for untracked addresses. Interior
++        // addresses are accepted; one-past-end is not an owned byte.
++        public void MachineMemoryQuery(string name)
++        {
++            RawTracker(); ValueToRax();
++            Emit(0x48, 0x89, 0xC1); CallRaw(rawFind);
++            var done = new Label();
++            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, done);
++            if (name == "memBase") Emit(0x48, 0x8B, 0x40, 0x08);
++            else
++            {
++                Emit(0x48, 0x8B, 0x40, 0x10);
++                if (name == "memRemaining") Emit(0x48, 0x29, 0xD0);
++            }
++            Mark(done); RaxToValue();
++        }
++
++        public void MachineMemoryCheck(int address, bool predicate)
++        {
++            RawTracker();
++            int count = NewSlot(); StoreSlot(count);
++            LoadPointerRcx(address); CallRaw(rawFind);
++            var done = new Label();
++            if (predicate)
++            {
++                // On miss RAX is already zero.
++                Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, done);
++            }
++            else CheckRaxNonzero("memCheck: address not in a live STL allocation");
++            Emit(0x48, 0x8B, 0x40, 0x10); // size
++            Emit(0x48, 0x29, 0xD0); // remaining=size-offset
++            Emit(0x48, 0x3B, 0x84, 0x24); Int32(count);
++            if (predicate)
++            {
++                Emit(0x0F, 0x93, 0xC0, 0x0F, 0xB6, 0xC0); // setae; movzx
++                Mark(done); RaxToValue();
++            }
++            else
++            {
++                RuntimeCheck(0x83, "memCheck: range exceeds allocation");
++                LoadSlot(address);
++            }
++        }
++
++        // Check that offset + nonempty length fits the SAME allocation as
++        // the incoming address, not merely any allocation at the result.
++        public void MachineMemorySlice(int address, int offset, int count)
++        {
++            RawTracker();
++            LoadSlot(count); ValueToRax();
++            CheckRaxNonzero("memSlice: zero length");
++            LoadPointerRcx(address); CallRaw(rawFind);
++            CheckRaxNonzero("memSlice: address not in a live STL allocation");
++            Emit(0x48, 0x8B, 0x40, 0x10);
++            Emit(0x48, 0x29, 0xD0); // remaining
++            Emit(0x48, 0x3B, 0x84, 0x24); Int32(offset);
++            RuntimeCheck(0x83, "memSlice: offset outside allocation");
++            Emit(0x48, 0x2B, 0x84, 0x24); Int32(offset);
++            Emit(0x48, 0x3B, 0x84, 0x24); Int32(count);
++            RuntimeCheck(0x83, "memSlice: range exceeds allocation");
++            // The byte range is now known to be within one live allocation.
++            LoadSlot(address); ValueToRax();
++            Emit(0x48, 0x03, 0x84, 0x24); Int32(offset);
++            RuntimeCheck(0x83, "memSlice: address overflow");
++            RaxToValue();
++        }
++
++        public void MachineCheckedPointerIndex(int address, int index)
++        {
++            int stride = NewSlot(); StoreSlot(stride);
++            ValueToRax(); CheckRaxNonzero("ptrCheckedIndex: zero stride");
++            Emit(0x48, 0xF7, 0xA4, 0x24); Int32(index); // mul qword [rsp+index]
++            Emit(0x48, 0x85, 0xD2);
++            RuntimeCheck(0x84, "ptrCheckedIndex: multiplication overflow");
++            int offset = SaveRax();
++            MachineMemorySlice(address, offset, stride);
++        }
++
+         public void MachineLoad(int width, bool signed, bool bigEndian)
+         {
+             ValueToRax();
+@@ -2679,6 +2776,96 @@ namespace STL.Compiler.Native
+             EmitAllocator();
+             EmitCollector();
+             EmitUtf8Converter();
++            if (rawTracker >= 0) EmitRawTracker();
++        }
++
++        // Manual-heap metadata is not in the GC list and never precedes the
++        // user payload. Pass the original CRT pointer to DLLs. The helpers
++        // run on the STL thread, just like the existing heap runtime.
++        private void EmitRawTracker()
++        {
++            int head = RawTracker(), bytes = head + 8, count = head + 16;
++            // RCX=input pointer; RAX=node or zero; RDX=offset; R8=link to node.
++            Mark(rawFind); BeginFrame(false);
++            var loop = new Label(); var advance = new Label();
++            var miss = new Label(); var found = new Label();
++            Emit(0x4C, 0x8D, 0x05); DataReference(head);
++            Mark(loop);
++            Emit(0x49, 0x8B, 0x00); // rax=[r8]
++            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, miss);
++            Emit(0x48, 0x89, 0xCA); // rdx=rcx
++            Emit(0x48, 0x2B, 0x50, 0x08); JumpCondition(0x82, advance);
++            Emit(0x48, 0x3B, 0x50, 0x10); JumpCondition(0x82, found);
++            Mark(advance);
++            Emit(0x49, 0x89, 0xC0); Jump(loop); // next link is at node offset 0
++            Mark(miss); Emit(0x31, 0xD2);
++            Mark(found); EndFrame(false);
++
++            // RCX=requested size, returns the original zeroed CRT pointer.
++            Mark(rawAllocate); BeginFrame(false);
++            int size = NewSlot();
++            Emit(0x48, 0x89, 0x8C, 0x24); Int32(size);
++            LoadPointerRdx(size); Emit(0xB9); Int32(1);
++            CallImport(PeWriter.CallocIat);
++            CheckRaxNonzero("memAlloc: allocation failed");
++            int payload = SaveRax();
++            Emit(0xB9); Int32(1); Emit(0xBA); Int32(24);
++            CallImport(PeWriter.CallocIat);
++            CheckRaxNonzero("memAlloc: allocation metadata failed");
++            // Node fields: next, payload, size. Publish only initialized nodes.
++            Emit(0x48, 0x8B, 0x15); DataReference(head);
++            Emit(0x48, 0x89, 0x10);
++            LoadPointerRdx(payload); Emit(0x48, 0x89, 0x50, 0x08);
++            LoadPointerRdx(size); Emit(0x48, 0x89, 0x50, 0x10);
++            Emit(0x48, 0x89, 0x05); DataReference(head);
++            Emit(0x48, 0x01, 0x15); DataReference(bytes);
++            Emit(0x48, 0xFF, 0x05); DataReference(count);
++            LoadSlot(payload); ValueToRax(); EndFrame(false);
++
++            // RCX=base or zero. Only exact live bases can be freed.
++            Mark(rawFree); BeginFrame(false);
++            var freeDone = new Label();
++            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, freeDone);
++            CallRaw(rawFind);
++            CheckRaxNonzero("memFree: address is not a live STL allocation");
++            Emit(0x48, 0x85, 0xD2);
++            RuntimeCheck(0x84, "memFree: allocation base required");
++            int node = SaveRax();
++            Emit(0x48, 0x8B, 0x10); Emit(0x49, 0x89, 0x10); // *link=node->next
++            Emit(0x48, 0x8B, 0x50, 0x10);
++            Emit(0x48, 0x29, 0x15); DataReference(bytes);
++            Emit(0x48, 0xFF, 0x0D); DataReference(count);
++            Emit(0x48, 0x8B, 0x48, 0x08); CallImport(PeWriter.FreeIat);
++            LoadPointerRcx(node); CallImport(PeWriter.FreeIat);
++            Mark(freeDone); EndFrame(false);
++
++            // RCX=base or zero, RDX=new size. Retain the same list node, so
++            // moved allocations never leave stale entries in the registry.
++            Mark(rawReallocate); BeginFrame(false);
++            var newAllocation = new Label(); var reallocDone = new Label();
++            int requested = NewSlot();
++            Emit(0x48, 0x89, 0x94, 0x24); Int32(requested);
++            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, newAllocation);
++            CallRaw(rawFind);
++            CheckRaxNonzero("memRealloc: address is not a live STL allocation");
++            Emit(0x48, 0x85, 0xD2);
++            RuntimeCheck(0x84, "memRealloc: allocation base required");
++            int originalNode = SaveRax();
++            Emit(0x48, 0x8B, 0x48, 0x08);
++            LoadPointerRdx(requested); CallImport(PeWriter.ReallocIat);
++            CheckRaxNonzero("memRealloc: allocation failed");
++            // No calls until registry is consistent again.
++            LoadPointerRcx(originalNode);
++            Emit(0x48, 0x8B, 0x51, 0x10);
++            Emit(0x48, 0x29, 0x15); DataReference(bytes);
++            Emit(0x48, 0x89, 0x41, 0x08);
++            LoadPointerRdx(requested);
++            Emit(0x48, 0x89, 0x51, 0x10);
++            Emit(0x48, 0x01, 0x15); DataReference(bytes);
++            Jump(reallocDone);
++            Mark(newAllocation);
++            LoadPointerRcx(requested); CallRaw(rawAllocate);
++            Mark(reallocDone); EndFrame(false);
+         }
+ 
+         private void EmitAllocator()
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index 62999f9..4ea3c0a 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -66,7 +66,7 @@ namespace STL.Editor
+         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structAddr structRead structWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+diff --git a/docs/STL-BINARY-FILES.md b/docs/STL-BINARY-FILES.md
+index 11b3980..8b527f8 100644
+--- a/docs/STL-BINARY-FILES.md
++++ b/docs/STL-BINARY-FILES.md
+@@ -16,8 +16,9 @@ aliases must be considered invalid after successful reallocation, even if
+ the numeric address did not change. Assign the return value back to your
+ pointer. Allocation failure terminates the program with a runtime error;
+ zero size is rejected (use memFree explicitly). A clone must be freed
+-independently of the original. Only pass live unmanaged CRT allocations to
+-memRealloc/memFree, not STL-managed strings or arrays.
++independently of the original. As of patch 16, only pass exact live STL manual allocation bases (or zero)
++to memRealloc/memFree, not arbitrary foreign CRT pointers or STL-managed
++strings or arrays. See STL-TRACKED-MEMORY.md.
+ 
+ ## Binary files
+ 
+diff --git a/docs/STL-TRACKED-MEMORY.md b/docs/STL-TRACKED-MEMORY.md
+new file mode 100644
+index 0000000..eea4e7b
+--- /dev/null
++++ b/docs/STL-TRACKED-MEMORY.md
+@@ -0,0 +1,104 @@
++# STL Native — tracked manual memory and checked pointers (patch 16)
++
++Requires patch 15 and the earlier compiler patches. No new STL value type
++or interpreter emulation is introduced. Addresses are still exact uint64
++machine words.
++
++## Ownership
++
++All successful allocations made via memAlloc, memRealloc(0 n), memClone,
++structAlloc and arrayToMem are registered in a separate manual-heap list.
++The actual payload remains an ordinary CRT allocation at its original address,
++so existing DLL calls still receive a real pointer. The registry stores a
++separate 24-byte node per live allocation and two counters. The manual heap is
++not traced or reclaimed by the STL garbage collector.
++
++- memFree(0) is still a no-op. memFree(p) requires the exact live allocation
++  base and removes the registry entry. Passing an interior address, an unknown
++  pointer or a previously freed (not reused) address is a runtime error.
++- memRealloc(p n) requires a live allocation base or zero. On success it updates
++  the same registry node and the byte count. The first min(oldSize,newSize)
++  bytes are preserved; new bytes after growing are unspecified. With p=0
++  it now uses the zeroed allocator. The old address and aliases must not be
++  used after reallocation; get new interior addresses.
++- Allocation sizes remain 1..64 MiB. Registry nodes are released on memFree.
++
++**Compatibility change:** memFree and memRealloc no longer accept arbitrary
++CRT pointers that were not allocated through STL. Free external allocations
++with their original DLL's appropriate deallocator. Never pass a tracked STL
++allocation to an external free/realloc: doing so bypasses the registry.
++Existing raw loads/stores, copies, raw structure accesses and FFI pointers
++remain available for manually managed external addresses.
++
++## Intrinsics (Native only)
++
++| Function | Result |
++| --- | --- |
++| memBase(address) | uint64 base of the live block, or 0 |
++| memSize(address) | uint64 total block size, or 0 |
++| memRemaining(address) | uint64 bytes from address to block end, or 0 |
++| memContains(address count) | uint1 whether the full range is in a live block |
++| memCheck(address count) | uint64 input address after validation, or runtime error |
++| memSlice(address offset count) | uint64 address+offset within the same block |
++| ptrCheckedIndex(address index stride) | uint64 address+index*stride, whole stride must fit |
++| memLiveBytes() | uint64 sum of live manual payload bytes |
++| memLiveCount() | uint64 number of live manual blocks |
++| structCheck(address name) | uint64 address if a complete raw record fits |
++| structCheckedAt(address name index) | uint64 indexed record address if the record fits |
++
++Address queries accept interior addresses. One-past-end is not a live byte
++of the original block (the same numeric address could belong to another block).
++A count of zero is permitted by memContains/memCheck only for a live interior
++or base address. memSlice and ptrCheckedIndex require a positive length/stride.
++Offsets, indices and counts are checked uint64 integers. The range checks use
++subtraction against the available byte count, not an unchecked sum. Checked
++index multiplication is unsigned and checked for 64-bit overflow. Both
++struct functions use the existing compile-time raw schema metadata.
++
++memLiveBytes counts payload only, not node/CRT allocator overhead, not GC
++objects. Lookup cost is proportional to the number of live manual allocations;
++allocation and insertion are O(1), excluding CRT costs, and freeing/resizing
++perform a lookup. No registry storage or helper code is included in a program
++that never uses manual heap operations or queries.
++
++## Example
++
++```stl
++p = memAlloc(32)
++q = ptrCheckedIndex(p 2 4)
++memStore32(memCheck(q 4) uint32 123)
++writeln memLoad32(q)
++writeln memSize(q)
++writeln memRemaining(q)
++writeln memLiveCount()
++memFree(p)
++writeln memLiveCount()
++```
++
++Expected: 123, 32, 24, 1, 0. The plain memLoad/memStore operations do not
++automatically enforce tracking: for checked access call memCheck immediately
++before the operation (use the full width in bytes), or derive an address with
++memSlice/ptrCheckedIndex. A validation is a snapshot, not a durable
++capability. No generation-based stale-pointer detection exists; if the CRT
++reuses an address, the numeric pointer cannot distinguish the two lifetimes.
++
++This is not a security sandbox. Raw writes/assembly/DLLs can bypass all
++checks or damage arbitrary memory. The registry is not thread-safe and is
++intended for the main STL thread and existing permitted synchronous callbacks;
++do not access it from foreign-created threads. Do not rely on the registry
++after external code has deallocated tracked memory.
++
++## Regression
++
++After an ordinary development build, from the repository root run:
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/NativeTrackedMemorySmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++```
++
++Use 64-bit Windows PowerShell 5.1 and the actual assembly path. Tests include
++past successful native programs, live stats, interior and unknown addresses,
++checked sizes and offsets, realloc and free invalid bases/double free, and
++checked raw record indexing. The separate Linux x64 script tests an isolated
++registry machine-code model with real libc allocations; it is not a full
++C# or Windows PE test.
+diff --git a/tests/NativeTrackedMemory.expected.txt b/tests/NativeTrackedMemory.expected.txt
+new file mode 100644
+index 0000000..cf4ac2f
+--- /dev/null
++++ b/tests/NativeTrackedMemory.expected.txt
+@@ -0,0 +1,42 @@
++0
++0
++3
++28
++16
++1
++12
++16
++1
++0
++0
++0
++1
++1
++305419896
++2
++20
++0
++0
++32
++36
++305419896
++8
++12
++0
++1
++3
++3
++0
++23
++305419896
++0
++0
++32
++16
++1
++99
++1
++6
++6
++0
++0
+diff --git a/tests/NativeTrackedMemory.stl b/tests/NativeTrackedMemory.stl
+new file mode 100644
+index 0000000..bc7d75d
+--- /dev/null
++++ b/tests/NativeTrackedMemory.stl
+@@ -0,0 +1,66 @@
++writeln memLiveCount()
++writeln memLiveBytes()
++a = memAlloc(16)
++b = memAlloc(8)
++c = memAlloc(4)
++writeln memLiveCount()
++writeln memLiveBytes()
++writeln memSize(a)
++t = memSlice(a 4 8)
++writeln memBase(t) == a
++writeln memRemaining(t)
++writeln memSize(t)
++writeln memContains(t 12)
++writeln memContains(t 13)
++writeln memContains(0 0)
++writeln memContains(uint64 18446744073709551615 0)
++writeln memCheck(t 8) == t
++writeln ptrCheckedIndex(a 1 4) == t
++memStore32(memCheck(t 4) uint32 #12345678)
++writeln memLoad32(t)
++memFree(b)
++writeln memLiveCount()
++writeln memLiveBytes()
++writeln memSize(b)
++writeln memContains(b 1)
++a = memRealloc(a 32)
++writeln memSize(a)
++writeln memLiveBytes()
++writeln memLoad32(memSlice(a 4 4))
++a = memRealloc(a 8)
++writeln memSize(a)
++writeln memLiveBytes()
++writeln memContains(a 9)
++writeln memContains(a 8)
++d = memRealloc(0 3)
++writeln memLiveCount()
++writeln memSize(d)
++writeln memLoad8(d)
++e = memClone(a 8)
++writeln memLiveBytes()
++writeln memLoad32(memSlice(e 4 4))
++memFree(c)
++memFree(d)
++memFree(e)
++memFree(a)
++memFree(0)
++writeln memLiveCount()
++writeln memLiveBytes()
++
++rawStruct("R" 0 "code" "uint32" 1 "wide" "uint64" 1)
++p = structAlloc("R" 2)
++writeln memSize(p)
++q = structCheckedAt(p "R" 1)
++writeln memRemaining(q)
++writeln structCheck(q "R") == q
++structWrite(q "R" "code" uint32 99)
++writeln structRead(q "R" "code")
++writeln memLiveCount()
++memFree(p)
++u = newArray(uint16 1 uint16 2 uint16 3)
++p = arrayToMem(u)
++writeln memSize(p)
++writeln memLiveBytes()
++memFree(p)
++writeln memLiveCount()
++writeln memLiveBytes()
+diff --git a/tests/NativeTrackedMemorySmoke.ps1 b/tests/NativeTrackedMemorySmoke.ps1
+new file mode 100644
+index 0000000..8ccae6a
+--- /dev/null
++++ b/tests/NativeTrackedMemorySmoke.ps1
+@@ -0,0 +1,84 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-tracked-memory-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(10000)) { throw 'Native tracked memory test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = $out.Result.Trim() -replace "`r`n","`n"
++        if ($p.ExitCode -ne $exitCode -or ($exitCode -eq 0 -and $actual -cne $expected) -or
++            ($exitCode -ne 0 -and !$actual.Contains($expected))) {
++            throw "Expected exit=$exitCode, output=$expected; got exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++function Test-Rejected([string]$bad) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $failed = $false
++    try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++    catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++        $failed = $true
++    }
++    if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
++}
++
++try {
++    foreach ($name in @('NativeTrackedMemory','NativeRawStructures','NativeArrayMemory','NativeCompositeLayouts','NativeBinaryFiles','NativeBinaryMemory','NativeMemoryRegression')) {
++        $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot ($name + '.stl'))
++        $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot ($name + '.expected.txt'))).Trim() -replace "`r`n","`n"
++        Test-Run $source $expected
++        Write-Host "PASS $name"
++    }
++    Test-Run 'p=memAlloc(8) memFree(p) memFree(p)' 'not a live STL allocation' 2
++    Test-Run 'p=memAlloc(8) memFree(ptrIndex(p 1 1))' 'allocation base required' 2
++    Test-Run 'memFree(1)' 'not a live STL allocation' 2
++    Test-Run 'p=memAlloc(8) memRealloc(ptrIndex(p 1 1) 2)' 'allocation base required' 2
++    Test-Run 'p=memAlloc(8) memFree(p) memRealloc(p 2)' 'not a live STL allocation' 2
++    Test-Run 'memRealloc(1 2)' 'not a live STL allocation' 2
++    Test-Run 'p=memAlloc(8) memCheck(p 9)' 'range exceeds allocation' 2
++    Test-Run 'p=memAlloc(8) memFree(p) memCheck(p 1)' 'not in a live STL allocation' 2
++    Test-Run 'memCheck(0 0)' 'not in a live STL allocation' 2
++    Test-Run 'p=memAlloc(8) memSlice(p 0 0)' 'zero length' 2
++    Test-Run 'p=memAlloc(8) memSlice(p 9 1)' 'offset outside allocation' 2
++    Test-Run 'p=memAlloc(8) memSlice(p 7 2)' 'range exceeds allocation' 2
++    Test-Run 'p=memAlloc(8) ptrCheckedIndex(p 0 0)' 'zero stride' 2
++    Test-Run 'p=memAlloc(8) ptrCheckedIndex(p uint64 18446744073709551615 2)' 'multiplication overflow' 2
++    Test-Run 'p=memAlloc(8) ptrCheckedIndex(p 2 4)' 'range exceeds allocation' 2
++    Test-Run 'rawStruct("R" 0 "x" "uint64" 1) p=memAlloc(4) structCheck(p "R")' 'range exceeds allocation' 2
++    Test-Run 'rawStruct("R" 0 "x" "uint64" 1) p=structAlloc("R" 1) structCheckedAt(p "R" 1)' 'range exceeds allocation' 2
++    foreach ($bad in @('memLiveBytes(1)','memCheck(1)','ptrCheckedIndex(1 2)','memSlice(1 2)',
++        'memBase()','structCheck(1 "Missing")','memContains(1 "2")')) { Test-Rejected $bad }
++    $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@('writeln memLiveCount()',$root,'<main>',$false))
++    if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
++        throw 'Interpreter accepted native-only manual heap query.'
++    }
++    Write-Host 'PASS manual allocation metadata, strict checking and failure modes'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }

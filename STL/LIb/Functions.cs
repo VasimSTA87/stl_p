@@ -47,6 +47,8 @@ namespace STL.LIb
             {"bnot", new BitNotFunction()},
             {"bshl", new BitShlFunction()},
             {"bshr", new BitShrFunction()},
+            {"ptrAlignDown", new PointerAlignFunction(false)},
+            {"ptrAlignUp", new PointerAlignFunction(true)},
             
             {"addToArr", new AddToArray()},
 
@@ -704,7 +706,7 @@ namespace STL.LIb
         public Value Execute(Value[] args)
         {
             BuiltinArgs.Require(args, 2, "band");
-            return new DoubleValue(args[0].ToInt() & args[1].ToInt());
+            return SizedTypes.Bitwise("&", args[0], args[1]);
         }
     }
 
@@ -713,7 +715,7 @@ namespace STL.LIb
         public Value Execute(Value[] args)
         {
             BuiltinArgs.Require(args, 2, "bor");
-            return new DoubleValue(args[0].ToInt() | args[1].ToInt());
+            return SizedTypes.Bitwise("|", args[0], args[1]);
         }
     }
 
@@ -722,7 +724,7 @@ namespace STL.LIb
         public Value Execute(Value[] args)
         {
             BuiltinArgs.Require(args, 2, "bxor");
-            return new DoubleValue(args[0].ToInt() ^ args[1].ToInt());
+            return SizedTypes.Bitwise("^", args[0], args[1]);
         }
     }
 
@@ -731,7 +733,7 @@ namespace STL.LIb
         public Value Execute(Value[] args)
         {
             BuiltinArgs.Require(args, 1, "bnot");
-            return new DoubleValue(~args[0].ToInt());
+            return SizedTypes.BitwiseNot(args[0]);
         }
     }
 
@@ -740,7 +742,7 @@ namespace STL.LIb
         public Value Execute(Value[] args)
         {
             BuiltinArgs.Require(args, 2, "bshl");
-            return new DoubleValue(args[0].ToInt() << args[1].ToInt());
+            return SizedTypes.Bitwise("<<", args[0], args[1]);
         }
     }
 
@@ -749,7 +751,18 @@ namespace STL.LIb
         public Value Execute(Value[] args)
         {
             BuiltinArgs.Require(args, 2, "bshr");
-            return new DoubleValue(args[0].ToInt() >> args[1].ToInt());
+            return SizedTypes.Bitwise(">>", args[0], args[1]);
+        }
+    }
+
+    class PointerAlignFunction : Function
+    {
+        private readonly bool up;
+        public PointerAlignFunction(bool up) { this.up = up; }
+        public Value Execute(Value[] args)
+        {
+            BuiltinArgs.Require(args, 2, up ? "ptrAlignUp" : "ptrAlignDown");
+            return SizedTypes.PointerAlign(args[0], args[1], up);
         }
     }
 

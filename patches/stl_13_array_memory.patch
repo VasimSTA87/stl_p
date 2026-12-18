@@ -1,0 +1,621 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index d95354a..5883f81 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -1125,6 +1125,8 @@ namespace STL.Compiler.Native
+                     if (arg.HasValue) types[i] = arg.Value;
+                     else known = false;
+                 }
++                if (IsArrayMemoryIntrinsic(call.NativeName))
++                    return ArrayMemoryKind(call.NativeName, args, known && types.Length != 0 ? (ValueKind?)types[0] : null);
+                 if (IsMachineIntrinsic(call.NativeName))
+                     return MachineResultKind(call.NativeName, args.Count);
+                 FunctionDefineStatement definition;
+@@ -1412,16 +1414,85 @@ namespace STL.Compiler.Native
+             return true;
+         }
+ 
++        private static bool IsArrayMemoryIntrinsic(string name)
++        {
++            return name == "arrayByteSize" || name == "arrayToMem" ||
++                name == "arrayWriteMem" || name == "memToArray";
++        }
++
++        private static ValueKind IntegerArrayElement(ValueKind array)
++        {
++            if (!IsTypedArray(array) || TypedRank(array) != 1 || !IsSizedInteger(ElementKind(array)))
++                throw new CompilerException("Native: binary array transfer requires a rank-one typed integer array.", 0);
++            return ElementKind(array);
++        }
++
++        private static ValueKind ArrayMemoryKind(string name, IList<Expression> args, ValueKind? source)
++        {
++            int expected = name == "memToArray" ? 4 : name == "arrayWriteMem" ? 3 : 1;
++            if (args.Count != expected) throw BuiltinArity(name, expected);
++            if (name == "memToArray")
++            {
++                var marker = args[3] as ExplicitTypeExpression;
++                if (marker == null || !marker.NativeHasLiteral || !SizedTypes.IsInteger(marker.TypeName))
++                    throw new CompilerException("Native: memToArray requires an explicit integer zero type marker.", 0);
++                SizedNumber value;
++                try { value = (SizedNumber)marker.Eval(); }
++                catch (Exception ex)
++                {
++                    throw new CompilerException("Native: invalid memToArray type marker: " + ex.Message, 0);
++                }
++                if (value.Integer != 0)
++                    throw new CompilerException("Native: memToArray type marker must be zero.", 0);
++                return TypedArrayKind(IntegerKind(marker.TypeName));
++            }
++            if (source.HasValue) IntegerArrayElement(source.Value);
++            return ValueKind.uint64;
++        }
++
++        private ValueKind EmitArrayMemoryIntrinsic(FunctionalExpression call)
++        {
++            string name = call.NativeName;
++            var args = call.NativeArguments;
++            ValueKind result = ArrayMemoryKind(name, args, null);
++            if (name == "memToArray")
++            {
++                MachineArgument(args[0], ValueKind.uint64, name);
++                int address = emitter.NewSlot(); emitter.StoreSlot(address);
++                MachineArgument(args[1], ValueKind.uint64, name);
++                int capacity = emitter.NewSlot(); emitter.StoreSlot(capacity);
++                MachineArgument(args[2], ValueKind.uint64, name);
++                emitter.MemoryToArray(address, capacity, TypedArrayTag(ElementKind(result)));
++            }
++            else
++            {
++                ValueKind source = EmitExpression(args[0]);
++                int tag = TypedArrayTag(IntegerArrayElement(source));
++                int array = emitter.NewSlot(); emitter.StoreSlot(array);
++                if (name == "arrayByteSize") emitter.PackedArrayByteSize(array, tag);
++                else if (name == "arrayToMem") emitter.ArrayToMemory(array, tag);
++                else
++                {
++                    MachineArgument(args[1], ValueKind.uint64, name);
++                    int address = emitter.NewSlot(); emitter.StoreSlot(address);
++                    MachineArgument(args[2], ValueKind.uint64, name);
++                    int capacity = emitter.NewSlot(); emitter.StoreSlot(capacity);
++                    emitter.ArrayWriteMemory(array, address, capacity, tag);
++                }
++            }
++            return result;
++        }
++
+         internal static bool IsMachineIntrinsic(string name)
+         {
+-            if (name.StartsWith(":", StringComparison.Ordinal)) return true;
++            if (name.StartsWith(":", StringComparison.Ordinal) || IsArrayMemoryIntrinsic(name)) return true;
+             bool store, bigEndian; ValueKind kind;
+             if (TryMemoryAccess(name, out store, out kind, out bigEndian)) return true;
+             switch (name)
+             {
+                 case "memAlloc": case "memFree": case "memCopy": case "memFill": case "memCompare": case "memFind": case "memEqual":
+                 case "memReverse": case "memCount": case "memFindLast":
+-                case "memRealloc": case "memClone":
++                case "memRealloc": case "memClone": case "ptrIndex":
+                 case "binOpen": case "binClose": case "binRead": case "binWrite":
+                 case "binSeek": case "binTell": case "binSize": case "binFlush":
+                 case "asm64": case "nativeRdtsc": return true;
+@@ -1450,7 +1521,7 @@ namespace STL.Compiler.Native
+             }
+             int expected = name == "nativeRdtsc" ? 0 :
+                 (name == "memReverse" || name == "memRealloc" || name == "memClone" || name == "binOpen") ? 2 :
+-                (name == "binRead" || name == "binWrite" || name == "binSeek" ||
++                (name == "binRead" || name == "binWrite" || name == "binSeek" || name == "ptrIndex" ||
+                  name == "memCopy" || name == "memFill" || name == "memCompare" || name == "memFind" ||
+                  name == "memEqual" || name == "memCount" || name == "memFindLast") ? 3 : 1;
+             if (name == "asm64")
+@@ -1486,6 +1557,7 @@ namespace STL.Compiler.Native
+         {
+             string name = call.NativeName;
+             var args = call.NativeArguments;
++            if (IsArrayMemoryIntrinsic(name)) return EmitArrayMemoryIntrinsic(call);
+             ValueKind result = MachineResultKind(name, args.Count);
+             if (name.StartsWith(":", StringComparison.Ordinal))
+             {
+@@ -1552,7 +1624,15 @@ namespace STL.Compiler.Native
+                 }
+                 return result;
+             }
+-            if (name == "memAlloc") emitter.MachineAlloc();
++            if (name == "ptrIndex")
++            {
++                int address = emitter.NewSlot(); emitter.StoreSlot(address);
++                MachineArgument(args[1], ValueKind.uint64, name);
++                int index = emitter.NewSlot(); emitter.StoreSlot(index);
++                MachineArgument(args[2], ValueKind.uint64, name);
++                emitter.MachinePointerIndex(address, index);
++            }
++            else if (name == "memAlloc") emitter.MachineAlloc();
+             else if (name == "memFree") emitter.MachineFree();
+             else if (name == "memRealloc" || name == "memClone")
+             {
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 29df85b..5564f86 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -403,6 +403,17 @@ namespace STL.Compiler.Native
+             LoadSlot(count); MachineCopy(destination, addressSlot);
+         }
+ 
++        public void MachinePointerIndex(int address, int index)
++        {
++            ValueToRax(); // stride
++            Emit(0x4C, 0x8B, 0x94, 0x24); Int32(index); // mov r10,[rsp+index]
++            Emit(0x49, 0xF7, 0xE2); // mul r10 -> rdx:rax
++            Emit(0x48, 0x85, 0xD2); RuntimeCheck(0x84, "ptrIndex: multiplication overflow");
++            Emit(0x48, 0x03, 0x84, 0x24); Int32(address); // add rax,[rsp+address]
++            RuntimeCheck(0x83, "ptrIndex: address overflow"); // jnc
++            RaxToValue();
++        }
++
+         public void MachineFree()
+         {
+             ValueToRax();
+@@ -2286,6 +2297,101 @@ namespace STL.Compiler.Native
+             Emit(0x66, 0x48, 0x0F, 0x6E, 0xC2); // movq xmm0, rdx
+         }
+ 
++        // Packed transfers expose only the payload, never GC headers or
++        // managed interior pointers. Importing is restricted to integer tags.
++        private void PackedIntegerBytes(int tag)
++        {
++            if (tag < 4 || tag > 12) throw new ArgumentOutOfRangeException(nameof(tag));
++            CompareRaxConstant(10000000);
++            RuntimeCheck(0x86, "binary array: element count exceeds 10000000");
++            int width = PackedWidth(tag);
++            if (width == 0)
++            {
++                Emit(0x48, 0x83, 0xC0, 0x07);
++                Emit(0x48, 0xC1, 0xE8, 0x03); // ceil(count/8)
++            }
++            else if (width != 1)
++                Emit(0x48, 0xC1, 0xE0, (byte)(width == 2 ? 1 : width == 4 ? 2 : 3));
++            CompareRaxConstant(64UL * 1024 * 1024);
++            RuntimeCheck(0x86, "binary array: payload exceeds 64 MiB");
++        }
++
++        public void PackedArrayByteSize(int array, int tag)
++        {
++            LoadPointerRcx(array);
++            CheckRcxNonzero("binary array: null array");
++            Emit(0x83, 0x79, 0xFC, 0x04); RuntimeCheck(0x84, "binary array: packed storage required");
++            Emit(0x48, 0x83, 0x79, 0x08, (byte)tag);
++            RuntimeCheck(0x84, "binary array: element type mismatch");
++            Emit(0x48, 0x8B, 0x01); // mov rax,[rcx] (element count)
++            PackedIntegerBytes(tag);
++            RaxToValue();
++        }
++
++        private void CheckPackedCapacity(int bytes, int capacity)
++        {
++            LoadSlot(bytes); ValueToRax();
++            Emit(0x48, 0x3B, 0x84, 0x24); Int32(capacity);
++            RuntimeCheck(0x86, "binary array: buffer capacity too small");
++        }
++
++        private void CopyPackedToMemory(int array, int address, int bytes)
++        {
++            CheckBinaryBuffer(address, bytes, "binary array");
++            LoadPointerRcx(address); LoadPointerRdx(array);
++            Emit(0x48, 0x83, 0xC2, 0x10); // payload begins at array+16
++            LoadR8(bytes); CallImport(PeWriter.MemmoveIat);
++        }
++
++        public void ArrayToMemory(int array, int tag)
++        {
++            PackedArrayByteSize(array, tag);
++            int bytes = NewSlot(); StoreSlot(bytes);
++            MachineAlloc(); // no managed GC; zero length rejected
++            int address = NewSlot(); StoreSlot(address);
++            CopyPackedToMemory(array, address, bytes);
++            LoadSlot(address);
++        }
++
++        public void ArrayWriteMemory(int array, int address, int capacity, int tag)
++        {
++            PackedArrayByteSize(array, tag);
++            int bytes = NewSlot(); StoreSlot(bytes);
++            CheckPackedCapacity(bytes, capacity);
++            CopyPackedToMemory(array, address, bytes);
++            LoadSlot(bytes);
++        }
++
++        public void MemoryToArray(int address, int capacity, int tag)
++        {
++            ValueToRax();
++            CheckRaxNonzero("binary array: zero element count");
++            int count = SaveRax();
++            PackedIntegerBytes(tag);
++            int bytes = SaveRax();
++            CheckPackedCapacity(bytes, capacity);
++            CheckBinaryBuffer(address, bytes, "binary array");
++
++            LoadSlot(count); ValueToRax(); RaxToNumber(); // bounded count is exact
++            NewArray(tag);
++            int array = NewSlot(); StoreSlot(array); // managed root
++            LoadPointerRcx(array); Emit(0x48, 0x83, 0xC1, 0x10);
++            LoadPointerRdx(address); LoadR8(bytes); CallImport(PeWriter.MemmoveIat);
++            if (tag == 4)
++            {
++                // Canonical uint1 serialization: clear unused high bits.
++                LoadPointerRcx(count);
++                Emit(0x83, 0xE1, 0x07); // remainder = count & 7
++                var aligned = new Label(); JumpCondition(0x84, aligned);
++                Emit(0xB8); Int32(1);
++                Emit(0xD3, 0xE0, 0xFF, 0xC8); // (1 << cl) - 1
++                LoadPointerRdx(array); LoadR8(bytes);
++                Emit(0x42, 0x20, 0x44, 0x02, 0x0F); // and byte [rdx+r8+15],al
++                Mark(aligned);
++            }
++            LoadSlot(array);
++        }
++
+         public void ArrayLength()
+         {
+             Emit(0x66, 0x48, 0x0F, 0x7E, 0xC2); // movq rdx, xmm0
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index 23cdcdd..1b414d7 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -66,7 +66,7 @@ namespace STL.Editor
+         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+diff --git a/docs/STL-ARRAY-MEMORY.md b/docs/STL-ARRAY-MEMORY.md
+new file mode 100644
+index 0000000..489b470
+--- /dev/null
++++ b/docs/STL-ARRAY-MEMORY.md
+@@ -0,0 +1,96 @@
++# STL Native: typed array serialization and raw record addressing (patch 13)
++
++Requires patches 08–12 (10 v2). The new functions are Native x64 intrinsics,
++not interpreter emulation. They do not expose the GC object's address or
++header. All unmanaged addresses remain exact uint64.
++
++## Array/buffer transfers
++
++| Function | Result |
++| --- | --- |
++| arrayByteSize(array) | uint64 payload size, in bytes |
++| arrayToMem(array) | uint64 address of an independently allocated copy |
++| arrayWriteMem(array address capacity) | uint64 count of bytes copied into existing buffer |
++| memToArray(address capacity count typedZero) | Managed, rank-one packed integer array |
++| ptrIndex(base index stride) | uint64 checked address base + index * stride |
++
++The four transfer functions accept rank-one arrays of uint1, int8, uint8,
++int16, uint16, int32, uint32, int64 or uint64. For a multidimensional array,
++a rank-one row may be transferred independently. Legacy, string,
++floating-point and higher-rank arrays are rejected.
++
++The binary format is the packed numerical payload, not an STL object
++header. Multi-byte integers use little endian with two's-complement signed
++values. uint1 uses bit 0 first within each byte; unused high bits of the
++last byte are cleared when importing. The format has no type, count,
++dimension or version metadata: store those in a separate header if needed.
++No conversion through binary64 takes place for integer payloads.
++
++The typedZero parameter is a compile-time explicit zero literal, such as
++uint16 0 or int64 0; it selects the result element type, not a fill value.
++The count is the element count (not byte count). Capacity is the available
++raw-buffer byte count. The payload must fit the stated capacity; the
++functions reject null buffers, wrapped address ranges, more than
++10 million elements or a payload exceeding 64 MiB. memToArray requires a
++positive count, and arrayToMem requires a nonempty payload.
++
++arrayToMem allocates memory that must be released exactly once by memFree.
++arrayWriteMem does not allocate and does not modify bytes beyond the payload.
++memToArray creates a managed array copy, which must not be passed to memFree.
++The source raw buffer must stay valid for the duration of the operation;
++the original array and its raw or managed copy are independent. The caller
++must supply the actual usable capacity and valid live addresses.
++
++## Serialization example
++
++```stl
++a = newArray(uint16 100 200 300)
++n = arrayByteSize(a)
++p = arrayToMem(a)
++
++f = binOpen("array.bin" "wb")
++binWrite(f p n)
++binClose(f)
++
++f = binOpen("array.bin" "rb")
++writeln binRead(f p n)
++binClose(f)
++
++b = memToArray(p n 3 uint16 0)
++writeln b[1]
++memFree(p)
++```
++
++Expected output: 6, then 200.
++
++## Raw record layouts
++
++ptrIndex checks multiplication and addition for unsigned 64-bit overflow.
++It does not check memory allocation or dereference the result. It can be
++used for manually specified array-of-record layouts. For example, two
++records, each 8 bytes, consisting of two uint32 fields at offsets 0 and 4:
++
++```stl
++p = memAlloc(16)
++record = ptrIndex(p 1 8)
++memStore32(record 123)
++memStore32(ptrIndex(record 1 4) 456)
++writeln memLoad32(ptrIndex(p 3 4))
++memFree(p)
++```
++
++Output: 456. STL does not infer C ABI structure layouts, alignment or field
++offsets in this patch; use explicit offsets and existing ptrAlignDown/Up.
++
++## Windows regression tests
++
++After the ordinary STL development build, from the repository root:
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/NativeArrayMemorySmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++```
++
++Use 64-bit Windows PowerShell 5.1 and the actual assembly path.
++Regression programs cover all integer tags, exact uint64 and int64 limits,
++copy independence, serialization bytes, uint1 padding, rank-one rows,
++structure addressing and invalid sizes/types/addresses.
+diff --git a/tests/NativeArrayMemory.expected.txt b/tests/NativeArrayMemory.expected.txt
+new file mode 100644
+index 0000000..6c4a8ed
+--- /dev/null
++++ b/tests/NativeArrayMemory.expected.txt
+@@ -0,0 +1,38 @@
++16
++18446744073709551615
++18364758544493064720
++18446744073709551615
++18364758544493064720
++18446744073709551615
++18446744073709551615
++16
++18446744073709551615
++170
++16
++16
++18364758544493064720
++2
++-128
++127
++4
++-32768
++8
++-2147483648
++16
++-9223372036854775808
++9223372036854775807
++255
++65535
++4294967295
++2
++85
++3
++1
++1
++2
++3
++3
++7
++123
++456
++18446744073709551615
+diff --git a/tests/NativeArrayMemory.stl b/tests/NativeArrayMemory.stl
+new file mode 100644
+index 0000000..25fa345
+--- /dev/null
++++ b/tests/NativeArrayMemory.stl
+@@ -0,0 +1,111 @@
++// Exact integer bytes, independent copies, and function result inference.
++a = newArray(uint64 18446744073709551615 uint64 #FEDCBA9876543210)
++writeln arrayByteSize(a)
++p = arrayToMem(a)
++writeln memLoad64(p)
++writeln memLoad64(ptrIndex(p 1 8))
++
++function restore(address) {
++    return memToArray(address 16 2 uint64 0)
++}
++b = restore(p)
++writeln b[0]
++writeln b[1]
++arrSet(a 0 uint64 7)
++writeln memLoad64(p)
++memStore64(p uint64 9)
++writeln b[0]
++
++q = memAlloc(24)
++memFill(q 170 24)
++writeln arrayWriteMem(b q 24)
++writeln memLoad64(q)
++writeln memLoad8(ptrIndex(q 2 8))
++
++// Binary serialization: payload is not a native object header.
++f = binOpen("array13.bin" "wb")
++writeln binWrite(f q 16)
++binClose(f)
++memFill(q 0 16)
++f = binOpen("array13.bin" "rb")
++writeln binRead(f q 16)
++binClose(f)
++c = memToArray(q 16 2 uint64 0)
++writeln c[1]
++memFree(q)
++memFree(p)
++
++// Signed, unsigned, and bit-packed integer representations.
++s8 = newArray(int8 -128 int8 127)
++p = arrayToMem(s8)
++writeln arrayByteSize(s8)
++r8 = memToArray(p 2 2 int8 0)
++writeln r8[0]
++writeln r8[1]
++memFree(p)
++s16 = newArray(int16 -32768 int16 32767)
++p = arrayToMem(s16)
++writeln arrayByteSize(s16)
++r16 = memToArray(p 4 2 int16 0)
++writeln r16[0]
++memFree(p)
++s32 = newArray(int32 -2147483648 int32 2147483647)
++p = arrayToMem(s32)
++writeln arrayByteSize(s32)
++r32 = memToArray(p 8 2 int32 0)
++writeln r32[0]
++memFree(p)
++s64 = newArray(int64 -9223372036854775808 int64 9223372036854775807)
++p = arrayToMem(s64)
++writeln arrayByteSize(s64)
++r64 = memToArray(p 16 2 int64 0)
++writeln r64[0]
++writeln r64[1]
++memFree(p)
++
++u8 = newArray(uint8 0 uint8 255)
++p = arrayToMem(u8)
++u8copy = memToArray(p 2 2 uint8 0)
++writeln u8copy[1]
++memFree(p)
++u16 = newArray(uint16 0 uint16 65535)
++p = arrayToMem(u16)
++u16copy = memToArray(p 4 2 uint16 0)
++writeln u16copy[1]
++memFree(p)
++u32 = newArray(uint32 0 uint32 4294967295)
++p = arrayToMem(u32)
++u32copy = memToArray(p 8 2 uint32 0)
++writeln u32copy[1]
++memFree(p)
++
++bits = newArray(uint1 1 0 1 0 1 0 1 0 1 1)
++writeln arrayByteSize(bits)
++p = arrayToMem(bits)
++writeln memLoad8(p)
++writeln memLoad8(ptrIndex(p 1 1))
++memStore8(ptrIndex(p 1 1) 255)
++bitsCopy = memToArray(p 2 10 uint1 0)
++writeln bitsCopy[8]
++writeln bitsCopy[9]
++writeln arrayWriteMem(bitsCopy p 2)
++writeln memLoad8(ptrIndex(p 1 1))
++memFree(p)
++
++// A rank-one row can be serialized, but a noncontiguous matrix cannot.
++m = newNDArray(2 3 uint8 7)
++row = arrGetArray(m 1)
++writeln arrayByteSize(row)
++p = arrayToMem(row)
++writeln memLoad8(ptrIndex(p 2 1))
++memFree(p)
++
++// Two raw structures of 8 bytes each: two uint32 fields per record.
++p = memAlloc(16)
++record = ptrIndex(p 1 8)
++memStore32(record 123)
++memStore32(ptrIndex(record 1 4) 456)
++writeln memLoad32(ptrIndex(p 2 4))
++writeln memLoad32(ptrIndex(p 3 4))
++memFree(p)
++writeln ptrIndex(uint64 18446744073709551615 0 999)
+diff --git a/tests/NativeArrayMemorySmoke.ps1 b/tests/NativeArrayMemorySmoke.ps1
+new file mode 100644
+index 0000000..7c8e27a
+--- /dev/null
++++ b/tests/NativeArrayMemorySmoke.ps1
+@@ -0,0 +1,80 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-array-memory-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(10000)) { throw 'Native binary file test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = $out.Result.Trim() -replace "`r`n","`n"
++        if ($p.ExitCode -ne $exitCode -or ($exitCode -eq 0 -and $actual -cne $expected) -or
++            ($exitCode -ne 0 -and !$actual.Contains($expected))) {
++            throw "Expected exit=$exitCode, output=$expected; got exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++try {
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeArrayMemory.stl')
++    $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeArrayMemory.expected.txt')).Trim() -replace "`r`n","`n"
++    Test-Run $source $expected
++    $bytes = [IO.File]::ReadAllBytes((Join-Path $root 'array13.bin'))
++    if ([BitConverter]::ToString($bytes) -cne 'FF-FF-FF-FF-FF-FF-FF-FF-10-32-54-76-98-BA-DC-FE') {
++        throw 'Serialized bytes mismatch.'
++    }
++    Write-Host 'PASS integer payloads, independent copies, serialization, bit padding, row transfer and record addressing'
++
++    Test-Run 'p=memAlloc(8) memToArray(p 1 2 uint64 0)' 'buffer capacity too small' 2
++    Test-Run 'a=newArray(uint32 1 2) p=memAlloc(8) writeln arrayWriteMem(a p 7)' 'buffer capacity too small' 2
++    Test-Run 'a=newArray(uint8 1 2) writeln arrayWriteMem(a 0 2)' 'null buffer' 2
++    Test-Run 'memToArray(1 0 0 uint8 0)' 'zero element count' 2
++    Test-Run 'memToArray(1 1 10000001 uint8 0)' 'element count exceeds' 2
++    Test-Run 'memToArray(1 1 10000000 uint64 0)' 'payload exceeds' 2
++    Test-Run 'memToArray(uint64 18446744073709551615 2 2 uint8 0)' 'address range overflow' 2
++    Test-Run 'writeln ptrIndex(0 uint64 18446744073709551615 2)' 'multiplication overflow' 2
++    Test-Run 'writeln ptrIndex(uint64 18446744073709551615 1 1)' 'address overflow' 2
++
++    foreach ($bad in @('writeln arrayByteSize()', 'writeln arrayToMem(newArray(1 2))',
++        'writeln arrayByteSize(newArray(float32 1 float32 2))',
++        'writeln arrayByteSize(newNDArray(2 3 uint8 0))',
++        'memToArray(1 2 2 uint8 1)', 'memToArray(1 2 2 float32 0)',
++        'memToArray(1 2 2 0)', 'memToArray(1 2 2 uint8 256)', 'ptrIndex(1 2)')) {
++        $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++        $failed = $false
++        try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++        catch {
++            $e = $_.Exception
++            while ($e.InnerException) { $e = $e.InnerException }
++            if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++            $failed = $true
++        }
++        if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
++    }
++    $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@('writeln ptrIndex(0 0 0)',$root,'<main>',$false))
++    if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
++        throw 'Interpreter accepted native-only pointer arithmetic.'
++    }
++    Write-Host 'PASS failure modes and native-only enforcement'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }

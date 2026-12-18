@@ -1,0 +1,51 @@
+// Owner creates synchronization objects before starting either worker.
+function update(ev m p n) {
+    if syncWait(ev uint32 4294967295) != uint8 1 {
+        return uint64 0
+    }
+    i = uint64 0
+    while i < n {
+        if syncWait(m uint32 4294967295) != uint8 1 {
+            return uint64 0
+        }
+        old = atomicLoad64(p)
+        atomicStore64(p old + uint64 1)
+        mutexRelease(m)
+        i = i + uint64 1
+    }
+    return i
+}
+
+function ticket(s) {
+    return uint64 syncWait(s uint32 4294967295)
+}
+
+function timing() {
+    return clockTicks()
+}
+
+ev = eventCreate(1 0)
+m = mutexCreate()
+sem = semaphoreCreate(0 1)
+p = memAlloc(8)
+a = threadStart("update" ev m p 1000)
+b = threadStart("update" ev m p 1000)
+writeln a < uint64 9223372036854775808
+writeln threadReady(a)
+writeln threadReady(b)
+writeln syncCount()
+eventSet(ev)
+writeln threadJoin(a)
+writeln threadJoin(b)
+writeln atomicLoad64(p)
+s = threadStart("ticket" sem)
+writeln threadReady(s)
+writeln semaphoreRelease(sem 1)
+writeln threadJoin(s)
+t = threadStart("timing")
+writeln threadJoin(t) > uint64 0
+writeln threadCount()
+writeln syncCloseAll()
+writeln syncCount()
+memFree(p)
+writeln memLiveCount()

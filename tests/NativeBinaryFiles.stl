@@ -1,0 +1,48 @@
+// Raw buffers survive realloc and clone. Contents after growth are unspecified
+// until initialized; never read the newly added bytes before storing them.
+p = memAlloc(4)
+memStore32BE(p uint32 #00FF8001)
+p = memRealloc(p 12)
+writeln memLoad32BE(p)
+memStore32BE(p + uint64 4 uint32 #12345678)
+memStore32BE(p + uint64 8 uint32 #000000AA)
+q = memClone(p 12)
+writeln memEqual(p q 12)
+p = memRealloc(p 4)
+writeln memLoad32BE(p)
+
+// The binary file stores NUL, FF, and invalid UTF-8 bytes unchanged.
+path = "stl_patch12_дані.bin"
+f = binOpen(path "wb")
+writeln binWrite(f q 12)
+writeln binFlush(f)
+writeln binTell(f)
+writeln binClose(f)
+writeln binSize(path)
+
+f = binOpen(path "r+b")
+writeln binSeek(f int64 -4 2)
+writeln binRead(f p 4)
+writeln memLoad32BE(p)
+writeln binRead(f p 4)
+writeln binSeek(f int64 2147483648 0)
+writeln binTell(f)
+writeln binSeek(f 0 0)
+writeln binRead(f q 12)
+writeln memLoad32BE(q)
+writeln binRead(f q 0)
+writeln binSeek(f int64 -2 2)
+writeln binRead(f p 4)
+writeln binClose(f)
+
+f = binOpen(path "ab")
+writeln binWrite(f q 1)
+writeln binClose(f)
+writeln binSize(path)
+
+r = memRealloc(0 1)
+memStore8(r 77)
+writeln memLoad8(r)
+memFree(r)
+memFree(q)
+memFree(p)

@@ -1,0 +1,104 @@
+// The same declaration still creates an ordinary STL structure.
+struct Record {
+    flag = uint1 0
+    code = uint8 0
+    word = int16 0
+    wide = uint64 42
+    tail = uint8 0
+}
+writeln structSize("Record")
+writeln structAlign("Record")
+writeln structOffset("Record" "flag")
+writeln structOffset("Record" "code")
+writeln structOffset("Record" "word")
+writeln structOffset("Record" "wide")
+writeln structOffset("Record" "tail")
+writeln structFieldSize("Record" "wide")
+writeln Record.wide
+p = structAlloc("Record" 2)
+writeln structRead(p "Record" "wide")
+writeln structWrite(p "Record" "flag" 1)
+writeln structWrite(p "Record" "code" 255)
+writeln structWrite(p "Record" "word" int16 -32768)
+writeln structWrite(p "Record" "wide" uint64 18446744073709551615)
+writeln structWrite(p "Record" "tail" 7)
+writeln memLoad8(p)
+writeln memLoad32(ptrIndex(p 1 4))
+writeln memLoad64(structAddr(p "Record" "wide"))
+writeln structRead(p "Record" "word")
+
+function wideRead(address) {
+    return structRead(address "Record" "wide")
+}
+writeln wideRead(p)
+q = structAt(p "Record" 1)
+writeln q == ptrIndex(p 1 24)
+writeln structRead(q "Record" "wide")
+structWrite(q "Record" "wide" uint64 123)
+writeln wideRead(q)
+writeln wideRead(p)
+
+// Changing an ordinary field does not change its declared binary schema.
+Record.wide = int32 5
+writeln Record.wide
+writeln structSize("Record")
+writeln structFieldSize("Record" "wide")
+memFree(p)
+
+struct AllInts {
+    i8 = int8 0
+    u16 = uint16 0
+    i32 = int32 0
+    u32 = uint32 0
+    i64 = int64 0
+}
+p = structAlloc("AllInts" 1)
+writeln structSize("AllInts")
+writeln structWrite(p "AllInts" "i8" int8 -128)
+writeln structWrite(p "AllInts" "u16" uint16 65535)
+writeln structWrite(p "AllInts" "i32" int32 -2147483648)
+writeln structWrite(p "AllInts" "u32" uint32 4294967295)
+writeln structWrite(p "AllInts" "i64" int64 -9223372036854775808)
+writeln structRead(p "AllInts" "i8")
+writeln structRead(p "AllInts" "u16")
+writeln structRead(p "AllInts" "i32")
+writeln structRead(p "AllInts" "u32")
+writeln structRead(p "AllInts" "i64")
+memFree(p)
+
+struct Reals {
+    f8 = float8 0
+    u8 = ufloat8 0
+    f16 = float16 0
+    u16 = ufloat16 0
+    f32 = float32 0
+    u32 = ufloat32 0
+    f64 = float64 0
+    u64 = ufloat64 0
+}
+writeln structSize("Reals")
+writeln structAlign("Reals")
+writeln structOffset("Reals" "f32")
+writeln structOffset("Reals" "f64")
+p = structAlloc("Reals" 1)
+writeln structWrite(p "Reals" "f8" float8 -1.5)
+writeln structWrite(p "Reals" "u8" ufloat8 2.5)
+writeln structWrite(p "Reals" "f16" float16 -3.25)
+writeln structWrite(p "Reals" "u16" ufloat16 4.5)
+writeln structWrite(p "Reals" "f32" float32 -5.5)
+writeln structWrite(p "Reals" "u32" ufloat32 6.25)
+writeln structWrite(p "Reals" "f64" float64 -7.5)
+writeln structWrite(p "Reals" "u64" ufloat64 8.125)
+writeln structRead(p "Reals" "f8")
+writeln structRead(p "Reals" "u8")
+writeln structRead(p "Reals" "f16")
+writeln structRead(p "Reals" "u16")
+writeln structRead(p "Reals" "f32")
+writeln structRead(p "Reals" "u32")
+writeln structRead(p "Reals" "f64")
+writeln structRead(p "Reals" "u64")
+writeln memLoad8(structAddr(p "Reals" "f8"))
+writeln memLoad16(structAddr(p "Reals" "f16"))
+writeln memLoad32(structAddr(p "Reals" "f32"))
+writeln memLoad64(structAddr(p "Reals" "f64"))
+memFree(p)

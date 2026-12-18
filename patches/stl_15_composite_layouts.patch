@@ -1,0 +1,787 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 96dfdb5..58b77ee 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -497,8 +497,8 @@ namespace STL.Compiler.Native
+         }
+ 
+         // Import modules at compile time by parsing their source, never executing it.
+-        // Restrict modules to public functions until global storage and per-file
+-        // access semantics are shared by both interpreter and native backend.
++        // Restrict modules to public functions and compile-time raw schemas until
++        // global storage and per-file access semantics are shared by both backends.
+         private void ExpandImports(Statement program, BlockStatement destination, string root,
+             HashSet<string> active, HashSet<string> loaded, bool isModule)
+         {
+@@ -532,8 +532,8 @@ namespace STL.Compiler.Native
+                 {
+                     seenStatement = true;
+                     var definition = child as FunctionDefineStatement;
+-                    if (isModule && (definition == null || definition.NativeAccess != AccessModifier.Public))
+-                        throw new CompilerException("Native: imported STL modules may contain only imports and public functions.", 0);
++                    if (isModule && RawDeclaration(child) == null && (definition == null || definition.NativeAccess != AccessModifier.Public))
++                        throw new CompilerException("Native: imported STL modules may contain only imports, raw layouts and public functions.", 0);
+                     destination.Add(child);
+                     continue;
+                 }
+@@ -605,6 +605,12 @@ namespace STL.Compiler.Native
+                 functions.Add(name, definition);
+             }
+             CollectRawStructureLayouts(root);
++            // Raw schema declarations are compile-time only. Remove only the
++            // top-level declaration statements; a call in any expression is invalid.
++            var executableRoot = new BlockStatement();
++            foreach (Statement child in root.NativeStatements)
++                if (RawDeclaration(child) == null) executableRoot.Add(child);
++            root = executableRoot;
+             InferSignatures(root);
+             PrepareParallelImports();
+             var foreignImports = emitter.PrepareForeignImports(foreignOrder);
+@@ -1420,21 +1426,27 @@ namespace STL.Compiler.Native
+         // A raw layout is immutable metadata derived from the explicitly typed
+         // field declarations of an existing top-level STL struct. The ordinary
+         // struct's values and later retyping remain separate from raw memory.
++        private const int MaxRawBytes = 64 * 1024 * 1024;
++        private const int MaxRawDepth = 64;
+         private sealed class RawField
+         {
+             internal ValueKind Kind;
+-            internal int Offset, Size;
++            internal RawLayout Nested;
++            internal int Offset, Size, Stride, Count = 1;
+         }
+ 
+         private sealed class RawLayout
+         {
+-            internal int Size, Alignment;
++            internal int Size, Alignment, Depth = 1;
+             internal readonly Dictionary<string, RawField> Fields =
+                 new Dictionary<string, RawField>(StringComparer.Ordinal);
+         }
+ 
+         private readonly Dictionary<string, RawLayout> rawLayouts =
+             new Dictionary<string, RawLayout>(StringComparer.Ordinal);
++        private readonly Dictionary<string, FunctionalExpression> rawDeclarations =
++            new Dictionary<string, FunctionalExpression>(StringComparer.Ordinal);
++        private readonly HashSet<string> rawResolving = new HashSet<string>(StringComparer.Ordinal);
+ 
+         private static int RawFieldSize(ValueKind kind)
+         {
+@@ -1447,12 +1459,72 @@ namespace STL.Compiler.Native
+             return checked((value + alignment - 1) & ~(alignment - 1));
+         }
+ 
++        private static bool IsRawDeclaration(string name)
++        { return name == "rawStruct" || name == "rawUnion"; }
++
++        private static FunctionalExpression RawDeclaration(Statement child)
++        {
++            var statement = child as FunctionalStatement;
++            var call = statement == null ? null : statement.NativeFunction as FunctionalExpression;
++            return call != null && IsRawDeclaration(call.NativeName) ? call : null;
++        }
++
++        private static bool RawScalar(string name, out ValueKind kind)
++        {
++            return Enum.TryParse<ValueKind>(name, out kind) &&
++                IsSizedNumeric(kind) && kind.ToString() == name;
++        }
++
++        private static bool RawIdentifier(string name)
++        {
++            if (string.IsNullOrEmpty(name) || name.Length > 128) return false;
++            for (int i = 0; i < name.Length; i++)
++            {
++                char c = name[i];
++                if (!(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                    (i > 0 && c >= '0' && c <= '9'))) return false;
++            }
++            return true;
++        }
++
++        private static int RawLiteralInt(Expression expression, int min, int max, string context)
++        {
++            var literal = expression as ValueExpression;
++            var number = literal == null ? null : literal.NativeValue as DoubleValue;
++            if (number == null) throw StructureError(context + " must be an untyped integer literal.");
++            double value = number.ToDouble();
++            if (double.IsNaN(value) || value < min || value > max || value != Math.Truncate(value))
++                throw StructureError(context + " is out of range.");
++            return (int)value;
++        }
++
++        private static void AddRawField(RawLayout layout, string name, RawField field,
++            int naturalAlignment, int packing, bool union, ref int cursor)
++        {
++            int alignment = Math.Min(naturalAlignment, packing);
++            long bytes = (long)field.Stride * field.Count;
++            if (bytes <= 0 || bytes > MaxRawBytes)
++                throw StructureError("raw field exceeds 64 MiB.");
++            field.Size = (int)bytes;
++            field.Offset = union ? 0 : AlignRaw(cursor, alignment);
++            long end = (long)field.Offset + field.Size;
++            if (end > MaxRawBytes) throw StructureError("raw layout exceeds 64 MiB.");
++            cursor = Math.Max(cursor, (int)end);
++            layout.Alignment = Math.Max(layout.Alignment, alignment);
++            if (layout.Fields.ContainsKey(name))
++                throw StructureError("duplicate raw field '" + name + "'.");
++            layout.Fields.Add(name, field);
++        }
++
+         private void CollectRawStructureLayouts(BlockStatement root)
+         {
++            var ordinaryNames = new HashSet<string>(StringComparer.Ordinal);
+             foreach (Statement child in root.NativeStatements)
+             {
+                 var structure = child as StructAssigmentStatement;
+-                if (structure == null || structure.NativeFields.Count == 0) continue;
++                if (structure == null) continue;
++                ordinaryNames.Add(structure.NativeName);
++                if (structure.NativeFields.Count == 0) continue;
+                 var layout = new RawLayout { Alignment = 1 };
+                 int cursor = 0;
+                 bool eligible = true;
+@@ -1462,10 +1534,8 @@ namespace STL.Compiler.Native
+                     if (typed == null) { eligible = false; break; }
+                     ValueKind kind = ExplicitKind(typed.TypeName);
+                     int size = RawFieldSize(kind);
+-                    cursor = AlignRaw(cursor, size);
+-                    layout.Fields.Add(field, new RawField { Kind = kind, Offset = cursor, Size = size });
+-                    cursor = checked(cursor + size);
+-                    layout.Alignment = Math.Max(layout.Alignment, size);
++                    AddRawField(layout, field, new RawField { Kind = kind, Stride = size },
++                        size, 8, false, ref cursor);
+                 }
+                 if (!eligible) continue;
+                 layout.Size = AlignRaw(cursor, layout.Alignment);
+@@ -1473,12 +1543,112 @@ namespace STL.Compiler.Native
+                     throw StructureError("duplicate raw structure '" + structure.NativeName + "'.");
+                 rawLayouts.Add(structure.NativeName, layout);
+             }
++            foreach (Statement child in root.NativeStatements)
++            {
++                var call = RawDeclaration(child);
++                if (call == null) continue;
++                var args = call.NativeArguments;
++                if (args.Count < 5 || (args.Count - 2) % 3 != 0)
++                    throw StructureError(call.NativeName + " expects name, packing and field/type/count triples.");
++                string name = RawName(args[0], "raw layout name");
++                ValueKind unused;
++                if (!RawIdentifier(name) || RawScalar(name, out unused) ||
++                    ordinaryNames.Contains(name) || rawDeclarations.ContainsKey(name))
++                    throw StructureError("invalid, reserved or duplicate raw layout name '" + name + "'.");
++                rawDeclarations.Add(name, call);
++            }
++            foreach (string name in rawDeclarations.Keys) ResolveRawLayout(name);
++        }
++
++        private RawLayout ResolveRawLayout(string name)
++        {
++            RawLayout layout;
++            if (rawLayouts.TryGetValue(name, out layout)) return layout;
++            FunctionalExpression declaration;
++            if (!rawDeclarations.TryGetValue(name, out declaration))
++                throw StructureError("raw layout '" + name + "' requires a rawStruct/rawUnion declaration or a nonempty top-level struct with explicitly typed numeric fields.");
++            if (rawResolving.Count >= MaxRawDepth || !rawResolving.Add(name))
++                throw StructureError("cyclic or excessively deep raw layout '" + name + "'.");
++            try
++            {
++                var args = declaration.NativeArguments;
++                int packing = RawLiteralInt(args[1], 0, 8, "raw packing");
++                if (packing == 0) packing = 8;
++                if (packing != 1 && packing != 2 && packing != 4 && packing != 8)
++                    throw StructureError("raw packing must be 0, 1, 2, 4 or 8.");
++                layout = new RawLayout { Alignment = 1 };
++                int cursor = 0;
++                for (int i = 2; i < args.Count; i += 3)
++                {
++                    string fieldName = RawName(args[i], "raw field name");
++                    string type = RawName(args[i + 1], "raw field type");
++                    if (!RawIdentifier(fieldName)) throw StructureError("invalid raw field name '" + fieldName + "'.");
++                    var field = new RawField { Count = RawLiteralInt(args[i + 2], 1, MaxRawBytes, "raw field count") };
++                    int alignment;
++                    if (RawScalar(type, out field.Kind))
++                        alignment = field.Stride = RawFieldSize(field.Kind);
++                    else
++                    {
++                        field.Nested = ResolveRawLayout(type);
++                        if (field.Nested.Depth >= MaxRawDepth)
++                            throw StructureError("raw layout exceeds maximum nesting depth (64).");
++                        layout.Depth = Math.Max(layout.Depth, field.Nested.Depth + 1);
++                        field.Stride = field.Nested.Size;
++                        alignment = field.Nested.Alignment;
++                    }
++                    AddRawField(layout, fieldName, field, alignment, packing,
++                        declaration.NativeName == "rawUnion", ref cursor);
++                }
++                layout.Size = AlignRaw(cursor, layout.Alignment);
++                rawLayouts.Add(name, layout);
++                return layout;
++            }
++            finally { rawResolving.Remove(name); }
++        }
++
++        // Literal dotted paths can select nested fields and constant indices.
++        // Return a copy: the original layout metadata must remain immutable.
++        private static RawField ResolveRawField(RawLayout layout, string path)
++        {
++            int offset = 0;
++            string[] segments = path.Split('.');
++            if (segments.Length > MaxRawDepth) throw StructureError("raw field path is too deep.");
++            for (int i = 0; i < segments.Length; i++)
++            {
++                string segment = segments[i];
++                int bracket = segment.IndexOf('[');
++                string name = bracket < 0 ? segment : segment.Substring(0, bracket);
++                RawField field;
++                if (layout == null || !layout.Fields.TryGetValue(name, out field))
++                    throw StructureError("unknown raw field '" + path + "'.");
++                offset += field.Offset;
++                int count = field.Count;
++                if (bracket >= 0)
++                {
++                    int index;
++                    if (!segment.EndsWith("]", StringComparison.Ordinal) ||
++                        !int.TryParse(segment.Substring(bracket + 1, segment.Length - bracket - 2),
++                            System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out index) ||
++                        index < 0 || index >= field.Count)
++                        throw StructureError("invalid raw field index in '" + path + "'.");
++                    offset += index * field.Stride;
++                    count = 1;
++                }
++                if (i == segments.Length - 1)
++                    return new RawField { Kind = field.Kind, Nested = field.Nested, Offset = offset,
++                        Count = count, Stride = field.Stride, Size = count * field.Stride };
++                if (count != 1 || field.Nested == null)
++                    throw StructureError("raw field path requires a single nested structure in '" + path + "'.");
++                layout = field.Nested;
++            }
++            throw StructureError("invalid raw field path.");
+         }
+ 
+         private sealed class RawStructureCall
+         {
+             internal RawLayout Layout;
+             internal RawField Field;
++            internal bool Element, Read, Write;
+             internal ValueKind Result = ValueKind.uint64;
+         }
+ 
+@@ -1486,9 +1656,12 @@ namespace STL.Compiler.Native
+         {
+             switch (name)
+             {
++                case "rawStruct": case "rawUnion":
+                 case "structSize": case "structAlign": case "structOffset": case "structFieldSize":
++                case "structFieldCount": case "structFieldStride":
+                 case "structAlloc": case "structAt": case "structAddr":
+-                case "structRead": case "structWrite": return true;
++                case "structRead": case "structWrite":
++                case "structElemAddr": case "structElemRead": case "structElemWrite": return true;
+                 default: return false;
+             }
+         }
+@@ -1505,26 +1678,33 @@ namespace STL.Compiler.Native
+         private RawStructureCall ResolveRawStructureCall(FunctionalExpression call)
+         {
+             string name = call.NativeName;
++            if (IsRawDeclaration(name))
++                throw StructureError(name + " must be a standalone top-level declaration.");
+             var args = call.NativeArguments;
+             bool query = name == "structSize" || name == "structAlign" ||
+-                name == "structOffset" || name == "structFieldSize";
++                name == "structOffset" || name == "structFieldSize" ||
++                name == "structFieldCount" || name == "structFieldStride";
+             bool allocation = name == "structAlloc";
++            bool element = name.StartsWith("structElem", StringComparison.Ordinal);
++            bool read = name == "structRead" || name == "structElemRead";
++            bool write = name == "structWrite" || name == "structElemWrite";
+             int expected = name == "structSize" || name == "structAlign" ? 1 :
+-                query || allocation ? 2 : name == "structWrite" ? 4 : 3;
++                query || allocation ? 2 : 3 + (element ? 1 : 0) + (write ? 1 : 0);
+             if (args.Count != expected) throw BuiltinArity(name, expected);
+ 
+             string schema = RawName(args[query || allocation ? 0 : 1], name + " structure name");
+-            RawLayout layout;
+-            if (!rawLayouts.TryGetValue(schema, out layout))
+-                throw StructureError("raw layout '" + schema + "' requires a nonempty top-level struct with explicitly typed numeric fields.");
+-            var result = new RawStructureCall { Layout = layout };
+-            if (name == "structOffset" || name == "structFieldSize" || name == "structAddr" ||
+-                name == "structRead" || name == "structWrite")
++            var result = new RawStructureCall { Layout = ResolveRawLayout(schema),
++                Element = element, Read = read, Write = write };
++            if (!allocation && name != "structSize" && name != "structAlign" && name != "structAt")
+             {
+                 string field = RawName(args[query ? 1 : 2], name + " field name");
+-                if (!layout.Fields.TryGetValue(field, out result.Field))
+-                    throw StructureError("unknown raw field '" + schema + "." + field + "'.");
+-                if (name == "structRead" || name == "structWrite") result.Result = result.Field.Kind;
++                result.Field = ResolveRawField(result.Layout, field);
++                if (read || write)
++                {
++                    if (result.Field.Nested != null || (!element && result.Field.Count != 1))
++                        throw StructureError(name + " requires a scalar field or scalar array element.");
++                    result.Result = result.Field.Kind;
++                }
+             }
+             return result;
+         }
+@@ -1538,6 +1718,8 @@ namespace STL.Compiler.Native
+             else if (name == "structAlign") emitter.LoadInteger((ulong)info.Layout.Alignment);
+             else if (name == "structOffset") emitter.LoadInteger((ulong)info.Field.Offset);
+             else if (name == "structFieldSize") emitter.LoadInteger((ulong)info.Field.Size);
++            else if (name == "structFieldCount") emitter.LoadInteger((ulong)info.Field.Count);
++            else if (name == "structFieldStride") emitter.LoadInteger((ulong)info.Field.Stride);
+             else if (name == "structAlloc")
+             {
+                 MachineArgument(args[1], ValueKind.uint64, name);
+@@ -1556,31 +1738,45 @@ namespace STL.Compiler.Native
+                     emitter.MachinePointerIndex(address, index);
+                     emitter.RawStructureAddress(0, info.Layout.Size);
+                 }
+-                else if (name == "structWrite")
+-                {
+-                    // Evaluate the value before accessing the address, just
+-                    // as for an ordinary function call.
+-                    ValueKind kind = info.Field.Kind;
+-                    if (!EmitRuntimeRead(args[3], source => ConvertTyped(source, kind, false, "structWrite")))
+-                        ConvertTyped(EmitExpression(args[3]), kind, false, "structWrite");
+-                    int value = emitter.NewSlot(); emitter.StoreSlot(value);
+-                    emitter.LoadSlot(address);
+-                    emitter.RawStructureAddress(info.Field.Offset, info.Field.Size);
+-                    int field = emitter.NewSlot(); emitter.StoreSlot(field);
+-                    emitter.LoadSlot(value);
+-                    emitter.RawStructureWrite(field, TypedArrayTag(kind));
+-                }
+                 else
+                 {
++                    int index = -1, value = -1;
++                    if (info.Element)
++                    {
++                        MachineArgument(args[3], ValueKind.uint64, name);
++                        index = emitter.NewSlot(); emitter.StoreSlot(index);
++                    }
++                    if (info.Write)
++                    {
++                        // Evaluate all arguments in order before touching raw memory.
++                        ValueKind kind = info.Field.Kind;
++                        Expression source = args[info.Element ? 4 : 3];
++                        if (!EmitRuntimeRead(source, k => ConvertTyped(k, kind, false, name)))
++                            ConvertTyped(EmitExpression(source), kind, false, name);
++                        value = emitter.NewSlot(); emitter.StoreSlot(value);
++                    }
+                     emitter.LoadSlot(address);
+                     emitter.RawStructureAddress(info.Field.Offset, info.Field.Size);
+-                    if (name == "structRead")
++                    if (info.Element)
++                    {
++                        int array = emitter.NewSlot(); emitter.StoreSlot(array);
++                        emitter.LoadSlot(index);
++                        emitter.CheckRawElementIndex(info.Field.Count);
++                        emitter.LoadInteger((ulong)info.Field.Stride);
++                        emitter.MachinePointerIndex(array, index);
++                        emitter.RawStructureAddress(0, info.Field.Stride);
++                    }
++                    if (info.Write)
++                    {
++                        int field = emitter.NewSlot(); emitter.StoreSlot(field);
++                        emitter.LoadSlot(value);
++                        emitter.RawStructureWrite(field, TypedArrayTag(info.Field.Kind));
++                    }
++                    else if (info.Read)
+                     {
+                         emitter.RawStructureRead(TypedArrayTag(info.Field.Kind));
+-                        // Invalid raw float representations and unsigned
+-                        // float negatives must not enter typed expressions.
+                         if (IsSizedFloat(info.Field.Kind))
+-                            ConvertTyped(info.Field.Kind, info.Field.Kind, false, "structRead");
++                            ConvertTyped(info.Field.Kind, info.Field.Kind, false, name);
+                     }
+                 }
+             }
+@@ -3691,7 +3887,7 @@ namespace STL.Compiler.Native
+                 case "int32": return ForeignKind.TypedInt32;
+                 case "uint32": return ForeignKind.TypedUInt32;
+                 case "int64": return ForeignKind.TypedInt64;
+-                case "uint64": return ForeignKind.TypedUInt64;
++                case "ptr": case "uint64": return ForeignKind.TypedUInt64;
+                 case "float32": return ForeignKind.TypedFloat32;
+                 case "float64": return ForeignKind.TypedFloat64;
+                 case "i32": return ForeignKind.I32;
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index da5c90c..7ad6c54 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -450,6 +450,13 @@ namespace STL.Compiler.Native
+             RaxToValue();
+         }
+ 
++        public void CheckRawElementIndex(int count)
++        {
++            ValueToRax();
++            CompareRaxConstant((ulong)count);
++            RuntimeCheck(0x82, "raw structure: element index out of bounds"); // jb, unsigned
++        }
++
+         public void RawStructureRead(int tag)
+         {
+             ValueToRax();
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index dd8002c..62999f9 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -66,7 +66,7 @@ namespace STL.Editor
+         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex structSize structAlign structOffset structFieldSize structAlloc structAt structAddr structRead structWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structAddr structRead structWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+diff --git a/docs/STL-COMPOSITE-LAYOUTS.md b/docs/STL-COMPOSITE-LAYOUTS.md
+new file mode 100644
+index 0000000..c40738b
+--- /dev/null
++++ b/docs/STL-COMPOSITE-LAYOUTS.md
+@@ -0,0 +1,117 @@
++# STL Native — composite raw layouts (patch 15)
++
++Requires patch 14 (and its prerequisites). The original scalar layout support
++from a top-level ordinary `struct` is unchanged. This adds compile-time-only raw
++schemas; unlike an ordinary STL structure they create no variables, values or
++managed objects.
++
++## Declaration
++
++```stl
++rawStruct("Header" 0 "code" "uint8" 1 "length" "uint32" 1)
++rawUnion("Value" 0 "word" "uint32" 1 "bytes" "uint8" 4)
++rawStruct("Packet" 1 "header" "Header" 1 "payload" "uint8" 16 "values" "Value" 2)
++```
++
++First argument: unique schema name (ASCII identifier); second: packing.
++Remaining arguments form field-name, type-name, count triples. Names and types
++are string literals. Packing and counts must be untyped integer literals.
++Counts are positive; 1 denotes a single value. Types may be any of STL's 17
++explicit scalar numeric types or another raw layout, including an eligible
++ordinary top-level struct. Forward references are allowed. Duplicate, unknown,
++cyclic and excessively deep (over 64 levels) schemas are rejected. Layouts and
++fields must fit 64 MiB; the allocation limit is unchanged.
++
++Declarations must be standalone at the top level. Imported STL modules can
++also declare raw layouts; they share the same schema namespace as the main
++file, so names must be globally unique. Imports and extern declarations remain
++before executable statements and raw declarations as in the existing compiler.
++
++## Layout
++
++- Packing 0 or 8 uses natural alignment; 1, 2 and 4 cap each member's alignment.
++- Packing caps the alignment of a nested record, but **does not repack its
++  internal layout**. Its complete size is the array stride.
++- Struct fields occupy consecutive non-overlapping ranges with necessary
++  padding; union members all start at offset zero and share the same storage.
++- Size includes tail padding to the maximum effective member alignment.
++- Arrays store elements inline, including arrays of nested schemas.
++- uint1 still uses one byte in every raw layout.
++- Union accesses reinterpret the same bytes; there is no active-member tag.
++  Existing scalar checks still reject invalid uint1 and float bit patterns.
++
++## Field access
++
++All existing functions from patch 14 accept literal dotted paths such as
++`"header.length"` and literal zero-based indices, e.g. `"values[1].bytes[2]"`.
++The index is checked at compile time. Traversing an array of nested records
++requires selecting one element first. Metadata queries return the selected
++field's total byte size (one element if indexed).
++
++New intrinsics:
++
++| Function | Result |
++| --- | --- |
++| structFieldCount(name field) | uint64 number of elements |
++| structFieldStride(name field) | uint64 bytes per element |
++| structElemAddr(base name field index) | uint64 element address |
++| structElemRead(base name field index) | scalar element value |
++| structElemWrite(base name field index value) | converted scalar element value |
++
++Element functions accept runtime integer indices and check bounds (including
++negative indices through the existing uint64 conversion). Use ordinary
++structRead/structWrite for single scalar fields; aggregate values cannot be
++read or assigned wholesale. For a dynamic array of records get the element
++address, then use that record's schema.
++
++```stl
++p = structAlloc("Packet" 1)
++structWrite(p "Packet" "header.length" uint32 16)
++i = uint32 3
++structElemWrite(p "Packet" "payload" i uint8 255)
++writeln structElemRead(p "Packet" "payload" i)
++v = structElemAddr(p "Packet" "values" 1)
++structWrite(v "Value" "word" uint32 #11223344)
++writeln structRead(v "Value" "bytes[0]")
++memFree(p)
++```
++
++Expected output: 255 then 68. All indices are zero-based. Raw memory is
++zero-filled and manually owned. Null, arithmetic overflow and field/element
++range overflow are checked, but not actual allocation ownership, lifetime or
++buffer length. Free only the original allocation once.
++
++## DLLs by pointer
++
++The new extern signature spelling `ptr` is an alias for the existing exact
++`uint64` ABI representation on Win64. It accepts and returns full-width
++addresses without routing them through the legacy double-based number path.
++The DLL receives the raw pointer, not a copy or a managed array.
++
++```stl
++extern("getTime" "kernel32.dll" "GetSystemTime" "void" "ptr")
++rawStruct("SystemTime" 0 "parts" "uint16" 8)
++p = structAlloc("SystemTime" 1)
++getTime(p)
++writeln structElemRead(p "SystemTime" "parts" 0)
++memFree(p)
++```
++
++The caller must choose a correct schema, lifetime, ABI signature and buffer
++length. `ptr` is not a distinct STL pointer value type and has no automatic
++ownership tracking. Existing restricted DLL signatures are unchanged.
++Passing or returning aggregates by value, C bitfields, custom alignment
++larger than 8, flexible arrays and automatic marshalling remain unsupported.
++
++## Regression
++
++Run the ordinary development build, then from the repository root:
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/NativeCompositeLayoutsSmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++```
++
++Use the real assembly path and 64-bit Windows PowerShell 5.1. The suite runs the
++patch 14 scalar success cases, composite runtime cases, imported layouts,
++a pointer-based DLL call and rejection cases. It is supplied for Windows
++verification; this patch was not compiled or executed under Windows here.
+diff --git a/tests/NativeCompositeLayouts.expected.txt b/tests/NativeCompositeLayouts.expected.txt
+new file mode 100644
+index 0000000..248d7bb
+--- /dev/null
++++ b/tests/NativeCompositeLayouts.expected.txt
+@@ -0,0 +1,39 @@
++8
++4
++31
++1
++5
++9
++20
++25
++2
++16
++8
++8
++1
++10
++12
++6
++2
++0
++0
++1000
++1000
++68
++17
++18446744073709551615
++287454020
++99
++99
++99
++1
++0
++12
++-2.5
++-2.5
++1
++1
++0
++16
++1
++1
+diff --git a/tests/NativeCompositeLayouts.stl b/tests/NativeCompositeLayouts.stl
+new file mode 100644
+index 0000000..6e53317
+--- /dev/null
++++ b/tests/NativeCompositeLayouts.stl
+@@ -0,0 +1,67 @@
++extern("getTime" "kernel32.dll" "GetSystemTime" "void" "ptr")
++
++// Forward references; nested ordinary struct layouts remain immutable.
++rawStruct("Packet" 1 "tag" "uint8" 1 "header" "Header" 1 "values" "Value" 2 "payload" "uint8" 6)
++rawUnion("Value" 0 "dword" "uint32" 1 "bytes" "uint8" 4 "wide" "uint64" 1)
++struct Header { code = uint8 0 value = uint32 0 }
++rawStruct("Pack2" 2 "a" "uint8" 1 "b" "uint64" 1)
++rawStruct("Pack4" 4 "a" "uint8" 1 "b" "uint64" 1)
++rawUnion("Tail" 2 "bytes" "uint8" 5 "word" "uint16" 1)
++writeln structSize("Header")
++writeln structAlign("Header")
++writeln structSize("Packet")
++writeln structAlign("Packet")
++writeln structOffset("Packet" "header.value")
++writeln structOffset("Packet" "values")
++writeln structOffset("Packet" "values[1].bytes[3]")
++writeln structOffset("Packet" "payload")
++writeln structFieldCount("Packet" "values")
++writeln structFieldSize("Packet" "values")
++writeln structFieldStride("Packet" "values")
++writeln structFieldSize("Packet" "values[1]")
++writeln structFieldCount("Packet" "values[1]")
++writeln structSize("Pack2")
++writeln structSize("Pack4")
++writeln structSize("Tail")
++writeln structAlign("Tail")
++writeln structOffset("Tail" "word")
++p = structAlloc("Packet" 2)
++writeln structRead(p "Packet" "header.value")
++writeln structWrite(p "Packet" "header.value" uint32 1000)
++writeln structRead(p "Packet" "header.value")
++structWrite(p "Packet" "values[1].dword" uint32 #11223344)
++writeln structRead(p "Packet" "values[1].bytes[0]")
++writeln structRead(p "Packet" "values[1].bytes[3]")
++q = structElemAddr(p "Packet" "values" 0)
++structWrite(q "Value" "wide" uint64 18446744073709551615)
++writeln structRead(p "Packet" "values[0].wide")
++writeln structRead(p "Packet" "values[1].dword")
++function setElement(address index value) {
++    return structElemWrite(address "Packet" "payload" index value)
++}
++i = uint32 4
++writeln setElement(p i uint8 99)
++writeln structElemRead(p "Packet" "payload" i)
++writeln structRead(p "Packet" "payload[4]")
++writeln structElemAddr(p "Packet" "payload" i) == structAddr(p "Packet" "payload[4]")
++r = structAt(p "Packet" 1)
++writeln structRead(r "Packet" "header.value")
++memFree(p)
++rawStruct("Floats" 1 "lead" "uint8" 1 "samples" "float32" 2 "bits" "uint1" 3)
++p = structAlloc("Floats" 1)
++writeln structSize("Floats")
++writeln structElemWrite(p "Floats" "samples" 1 float32 -2.5)
++writeln structElemRead(p "Floats" "samples" 1)
++writeln structElemWrite(p "Floats" "bits" 2 1)
++writeln structRead(p "Floats" "bits[2]")
++writeln memLoad8(structAddr(p "Floats" "bits[1]"))
++memFree(p)
++
++// Passing a raw record by exact pointer; the DLL writes directly to it.
++rawStruct("SystemTime" 0 "year" "uint16" 1 "month" "uint16" 1 "weekday" "uint16" 1 "day" "uint16" 1 "hour" "uint16" 1 "minute" "uint16" 1 "second" "uint16" 1 "milliseconds" "uint16" 1)
++p = structAlloc("SystemTime" 1)
++getTime(p)
++writeln structSize("SystemTime")
++writeln structRead(p "SystemTime" "year") > uint16 1900
++writeln structRead(p "SystemTime" "month") >= uint16 1 && structRead(p "SystemTime" "month") <= uint16 12
++memFree(p)
+diff --git a/tests/NativeCompositeLayoutsSmoke.ps1 b/tests/NativeCompositeLayoutsSmoke.ps1
+new file mode 100644
+index 0000000..957e447
+--- /dev/null
++++ b/tests/NativeCompositeLayoutsSmoke.ps1
+@@ -0,0 +1,99 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-composite-layout-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(10000)) { throw 'Native composite layout test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = $out.Result.Trim() -replace "`r`n","`n"
++        if ($p.ExitCode -ne $exitCode -or ($exitCode -eq 0 -and $actual -cne $expected) -or
++            ($exitCode -ne 0 -and !$actual.Contains($expected))) {
++            throw "Expected exit=$exitCode, output=$expected; got exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++function Test-Rejected([string]$bad) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $failed = $false
++    try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++    catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++        $failed = $true
++    }
++    if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
++}
++try {
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeCompositeLayouts.stl')
++    $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeCompositeLayouts.expected.txt')).Trim() -replace "`r`n","`n"
++    Test-Run $source $expected
++    # Re-run the original scalar suite to detect layout regressions.
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeRawStructures.stl')
++    $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeRawStructures.expected.txt')).Trim() -replace "`r`n","`n"
++    Test-Run $source $expected
++    Write-Host 'PASS scalar compatibility, composite layouts, packing and pointer FFI'
++    [IO.File]::WriteAllText((Join-Path $root 'layouts.stl'),
++        'rawStruct("Imported" 0 "values" "uint16" 5)' + "`n" + 'public function layoutSize() { return structSize("Imported") }')
++    Test-Run ('import stl layouts' + "`n" + 'writeln layoutSize() writeln structFieldCount("Imported" "values")') ("10`n5")
++    $schema = 'rawStruct("R" 0 "a" "uint32" 3 "b" "uint1" 2)' + "`n"
++    Test-Run ($schema + 'p=structAlloc("R" 1) writeln structElemRead(p "R" "a" 3)') 'element index out of bounds' 2
++    Test-Run ($schema + 'p=structAlloc("R" 1) structElemWrite(p "R" "a" uint64 18446744073709551615 1)') 'element index out of bounds' 2
++    Test-Run ($schema + 'writeln structElemAddr(0 "R" "a" 0)') 'null address' 2
++    Test-Run ($schema + 'writeln structElemAddr(uint64 18446744073709551615 "R" "a" 0)') 'address range overflow' 2
++    Test-Run ($schema + 'p=structAlloc("R" 1) memStore8(structAddr(p "R" "b") 2) writeln structElemRead(p "R" "b" 0)') 'invalid uint1 byte' 2
++    foreach ($bad in @(
++        'rawStruct("Empty" 0)',
++        'rawStruct("A" 3 "x" "uint8" 1)',
++        'rawStruct("A" 0 "x" "uint8" 0)',
++        'rawStruct("A" 0 "x" "uint8" 1.5)',
++        'rawStruct("A" 0 "x" "uint64" 67108864)',
++        'rawStruct("A" 0 "x" "uint8" 67108864 "y" "uint8" 1)',
++        'rawUnion("A" 0 "x" "uint8" 1 "x" "uint16" 1)',
++        'rawStruct("uint8" 0 "x" "uint8" 1)',
++        'rawStruct("A" 0 "x" "Missing" 1)',
++        'rawStruct("A" 0 "x" "A" 1)',
++        'rawStruct("A" 0 "x" "B" 1) rawUnion("B" 0 "y" "A" 1)',
++        'rawStruct("A" 0 "x" "uint8" 1) rawUnion("A" 0 "x" "uint8" 1)',
++        'struct A { x = 1 } rawStruct("A" 0 "x" "uint8" 1)',
++        'if 1 { rawStruct("A" 0 "x" "uint8" 1) }',
++        'a = rawStruct("A" 0 "x" "uint8" 1)',
++        ($schema + 'writeln structRead(1 "R" "a")'),
++        ($schema + 'writeln structRead(1 "R" "a[3]")'),
++        ($schema + 'writeln structRead(1 "R" "a[-1]")'),
++        ($schema + 'writeln structRead(1 "R" "a[0].z")'),
++        ($schema + 'writeln structElemRead(1 "R" "a")'),
++        'rawStruct("A" 0 "x" "B" 2) rawStruct("B" 0 "y" "uint8" 1) writeln structOffset("A" "x.y")',
++        'rawStruct("A" 0 "x" "B" 1) rawStruct("B" 0 "y" "uint8" 1) writeln structRead(1 "A" "x")'
++    )) { Test-Rejected $bad }
++    $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@('rawStruct("A" 0 "x" "uint8" 1)',$root,'<main>',$false))
++    if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
++        throw 'Interpreter accepted native-only schema declaration.'
++    }
++    Write-Host 'PASS module schema, bounds, declaration, recursive type and path rejection'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }

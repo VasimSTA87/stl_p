@@ -1,0 +1,40 @@
+diff --git a/tests/roadmap/int64_boundaries.expected.txt b/tests/roadmap/int64_boundaries.expected.txt
+new file mode 100644
+index 0000000..6ed281c
+--- /dev/null
++++ b/tests/roadmap/int64_boundaries.expected.txt
+@@ -0,0 +1,2 @@
++1
++1
+diff --git a/tests/roadmap/int64_boundaries.stl b/tests/roadmap/int64_boundaries.stl
+new file mode 100644
+index 0000000..37343a8
+--- /dev/null
++++ b/tests/roadmap/int64_boundaries.stl
+@@ -0,0 +1,6 @@
++a = int64 9223372036854775807
++b = int64 9223372036854775806
++writeln a - b
++c = uint64 0
++d = uint64 1
++writeln c + d
+diff --git a/tests/roadmap/int64_precision.expected.txt b/tests/roadmap/int64_precision.expected.txt
+new file mode 100644
+index 0000000..6ed281c
+--- /dev/null
++++ b/tests/roadmap/int64_precision.expected.txt
+@@ -0,0 +1,2 @@
++1
++1
+diff --git a/tests/roadmap/int64_precision.stl b/tests/roadmap/int64_precision.stl
+new file mode 100644
+index 0000000..11017fa
+--- /dev/null
++++ b/tests/roadmap/int64_precision.stl
+@@ -0,0 +1,6 @@
++a = int64 9007199254740993
++b = int64 9007199254740992
++writeln a - b
++c = uint64 18446744073709551615
++d = uint64 18446744073709551614
++writeln c - d

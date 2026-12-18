@@ -1,0 +1,1590 @@
+diff --git a/ROADMAP.md b/ROADMAP.md
+index 562d354..31a6060 100644
+--- a/ROADMAP.md
++++ b/ROADMAP.md
+@@ -37,7 +37,11 @@
+   C-сумісних структур за Win64 ABI та явні бітові зрізи (17).
+ - Додано атомарні операції пам'яті, бар'єр та бітові функції для 8/16/32/64-бітних
+   слів (18). Реєстр ручної пам'яті й GC залишаються однопотоковими; API
+-  довільних потоків не реалізовано.
++  довільних потоків ще не було реалізовано у патчі 18.
++- Патч 19 починає етап 0.3: окремі Win32-потоки (до 64 неприєднаних),
++  точні uint64 аргументи/результати, очікування та атомарний обмін. Доступ
++  потоків до GC, ручного алокатора, довільних DLL і керування іншими
++  потоками не дозволено. Повноцінний API потоків ще не завершено.
+ - Розширено загальний запуск регресій. Потрібна перевірка на Windows x64
+   після звичайного збирання; ізольовані тести машинних послідовностей не є
+   підтвердженням повної інтеграції. Етап 0.2 не вважається завершеним.
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 2b9585d..3f5e588 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -337,6 +337,93 @@ namespace STL.Compiler.Native
+         private readonly Dictionary<string, X64Emitter.Label> parallelMapEntries =
+             new Dictionary<string, X64Emitter.Label>(StringComparer.Ordinal);
+ 
++        private readonly Dictionary<string, X64Emitter.Label> threadEntries =
++            new Dictionary<string, X64Emitter.Label>(StringComparer.Ordinal);
++        private bool threadApiUsed, threadLifecycleUsed;
++        private ForeignSignature threadCreate, threadWait, threadClose, threadGetId, threadSleep;
++
++        private static bool IsThreadIntrinsic(string name)
++        {
++            switch (name)
++            {
++                case "threadStart": case "threadWait": case "threadReady": case "threadJoin":
++                case "threadJoinAll": case "threadCount": case "threadId": case "threadSleep": return true;
++                default: return false;
++            }
++        }
++
++        private static ValueKind[] ThreadParameterKinds(int count)
++        {
++            var kinds = new ValueKind[count];
++            for (int i = 0; i < count; i++) kinds[i] = ValueKind.uint64;
++            return kinds;
++        }
++
++        private static ValueKind ThreadResultKind(string name, int count)
++        {
++            if (name == "threadStart")
++            {
++                if (count < 1 || count > 5)
++                    throw new CompilerException("Native threadStart: expects a literal worker name and 0..4 arguments.", 0);
++                return ValueKind.uint64;
++            }
++            int arity = name == "threadWait" ? 2 :
++                (name == "threadReady" || name == "threadJoin" || name == "threadSleep") ? 1 : 0;
++            if (count != arity) throw BuiltinArity(name, arity);
++            if (name == "threadWait" || name == "threadReady") return ValueKind.uint1;
++            if (name == "threadId") return ValueKind.uint32;
++            return ValueKind.uint64;
++        }
++
++        private ValueKind InferThreadIntrinsic(FunctionalExpression call)
++        {
++            string name = call.NativeName;
++            var args = call.NativeArguments;
++            ValueKind result = ThreadResultKind(name, args.Count);
++            threadApiUsed = true;
++            if (name != "threadId" && name != "threadSleep") threadLifecycleUsed = true;
++            if (name == "threadStart")
++            {
++                string workerName = ForeignSignature.CallbackName(args[0]);
++                FunctionDefineStatement worker;
++                if (!functions.TryGetValue(workerName, out worker) || worker.NativeParameters.Count != args.Count - 1)
++                    throw new CompilerException("Native threadStart: worker must name a user function with the same number of arguments.", 0);
++                if (!threadEntries.ContainsKey(workerName))
++                {
++                    // A separate, exact-word worker subset. It cannot call user
++                    // functions, the GC, allocator, arbitrary DLLs, or the registry.
++                    RequireWorkerBody(worker.NativeBody, true);
++                    threadEntries.Add(workerName, new X64Emitter.Label());
++                }
++                GetSpecialization(worker, ThreadParameterKinds(args.Count - 1));
++            }
++            return result;
++        }
++
++        private ForeignSignature ThreadImport(string library, string export)
++        {
++            var signature = new ForeignSignature { Alias = "<thread-" + export + ">",
++                Library = library, Export = export, Result = ForeignKind.Void, Parameters = new ForeignKind[0] };
++            foreignOrder.Add(signature);
++            return signature;
++        }
++
++        private void PrepareThreadImports()
++        {
++            if (!threadApiUsed) return;
++            threadGetId = ThreadImport("kernel32.dll", "GetCurrentThreadId");
++            threadSleep = ThreadImport("kernel32.dll", "Sleep");
++            if (!threadLifecycleUsed) return;
++            threadCreate = ThreadImport("kernel32.dll", "CreateThread");
++            threadWait = ThreadImport("kernel32.dll", "WaitForSingleObject");
++            threadClose = ThreadImport("kernel32.dll", "CloseHandle");
++            // Dedicated workers make no CRT calls, even on a checked failure.
++            // Keep their fatal diagnostic on a Win32-only path.
++            if (threadEntries.Count != 0)
++                emitter.ConfigureNativeThreadFailure(ThreadImport("kernel32.dll", "GetStdHandle"),
++                    ThreadImport("kernel32.dll", "WriteFile"), ThreadImport("kernel32.dll", "ExitProcess"));
++        }
++
+         private static int ParallelMapMaximum(Expression expression)
+         {
+             var literal = expression as ValueExpression;
+@@ -614,9 +701,14 @@ namespace STL.Compiler.Native
+             root = executableRoot;
+             InferSignatures(root);
+             PrepareParallelImports();
++            PrepareThreadImports();
+             var foreignImports = emitter.PrepareForeignImports(foreignOrder);
++            if (threadLifecycleUsed) emitter.InitializeNativeThreads(threadGetId);
+             foreach (Statement child in root.NativeStatements)
+                 if (!(child is FunctionDefineStatement)) EmitStatement(child);
++            // Structured normal shutdown: no background worker can outlive
++            // the STL process's normal main path. Errors still terminate.
++            if (threadLifecycleUsed) emitter.MachineThreadJoinAll(threadGetId);
+             emitter.EndFrame(true);
+             foreach (FunctionInfo info in functionOrder) EmitFunction(info);
+             foreach (var callback in callbackEntries)
+@@ -644,6 +736,13 @@ namespace STL.Compiler.Native
+                 var info = specializations[Signature(worker.Key, new[] { ValueKind.Number })];
+                 emitter.EmitParallelMapWorker(worker.Value, info.Entry);
+             }
++            foreach (var worker in threadEntries)
++            {
++                int count = functions[worker.Key].NativeParameters.Count;
++                var info = specializations[Signature(worker.Key, ThreadParameterKinds(count))];
++                emitter.EmitNativeThreadEntry(worker.Value, info.Entry);
++            }
++            if (threadLifecycleUsed) emitter.EmitNativeThreadRuntime(threadWait, threadClose);
+             emitter.EmitHeapRuntime();
+             return foreignImports;
+         }
+@@ -656,11 +755,13 @@ namespace STL.Compiler.Native
+             returnTarget = new X64Emitter.Label();
+             activeReturnKind = info.ReturnKind.Value;
+             emitter.Mark(info.Entry);
+-            // Only verified, numeric-only one-argument specializations can run
+-            // without registering a root frame. The worker never touches GC state.
+-            bool worker = info.ParameterKinds.Length == 1 && info.ParameterKinds[0] == ValueKind.Number &&
+-                parallelEntries.ContainsKey(info.Definition.NativeName);
+-            emitter.BeginFrame(!worker);
++            // Only verified numeric worker specializations bypass the root
++            // registry. Dedicated workers also use a Win32-only failure path.
++            bool nativeThread = threadEntries.ContainsKey(info.Definition.NativeName) &&
++                Array.TrueForAll(info.ParameterKinds, kind => kind == ValueKind.uint64);
++            bool worker = nativeThread || (info.ParameterKinds.Length == 1 &&
++                info.ParameterKinds[0] == ValueKind.Number && parallelEntries.ContainsKey(info.Definition.NativeName));
++            emitter.BeginFrame(!worker, nativeThread);
+             var parameters = info.Definition.NativeParameters;
+             for (int i = 0; i < parameters.Count; i++)
+             {
+@@ -751,6 +852,12 @@ namespace STL.Compiler.Native
+             foreach (var worker in parallelEntries)
+                 if (specializations[Signature(worker.Key, new[] { ValueKind.Number })].ReturnKind != ValueKind.Number)
+                     throw new CompilerException("Native parallelPair: worker must return a number.", 0);
++            foreach (var worker in threadEntries)
++            {
++                int count = functions[worker.Key].NativeParameters.Count;
++                if (specializations[Signature(worker.Key, ThreadParameterKinds(count))].ReturnKind != ValueKind.uint64)
++                    throw new CompilerException("Native threadStart: worker must explicitly return uint64 on every path: '" + worker.Key + "'.", 0);
++            }
+             foreach (var callback in callbackEntries)
+                 if (specializations[Signature(callback.Key, new[] { ValueKind.Number, ValueKind.Number })].ReturnKind != ValueKind.Number)
+                     throw new CompilerException("Native: callback must return a number: '" + callback.Key + "'.", 0);
+@@ -794,52 +901,93 @@ namespace STL.Compiler.Native
+             compiler.EmitFunction(info);
+         }
+ 
+-        private static void RequireWorkerExpression(Expression expression)
++        private static bool IsNativeThreadWorkerIntrinsic(string name)
++        {
++            if (name == "threadId" || name == "threadSleep" || name == "atomicFence" ||
++                name == "cpuPause" || name == "nativeRdtsc") return true;
++            string operation; int width, arity;
++            return TryFixedWordIntrinsic(name, out operation, out width, out arity);
++        }
++
++        private static void RequireWorkerExpression(Expression expression, bool nativeThread = false)
+         {
+             var literal = expression as ValueExpression;
+             if (literal != null && literal.NativeValue is DoubleValue) return;
+             var variable = expression as VariableExpression;
+             if (variable != null) return;
+             var binary = expression as BinaryExpression;
+-            if (binary != null) { RequireWorkerExpression(binary.NativeLeft); RequireWorkerExpression(binary.NativeRight); return; }
++            if (binary != null)
++            { RequireWorkerExpression(binary.NativeLeft, nativeThread); RequireWorkerExpression(binary.NativeRight, nativeThread); return; }
+             var comparison = expression as ConditionalExpression;
+-            if (comparison != null) { RequireWorkerExpression(comparison.NativeLeft); RequireWorkerExpression(comparison.NativeRight); return; }
++            if (comparison != null)
++            { RequireWorkerExpression(comparison.NativeLeft, nativeThread); RequireWorkerExpression(comparison.NativeRight, nativeThread); return; }
+             var unary = expression as UnaryExpression;
+-            if (unary != null) { RequireWorkerExpression(unary.NativeOperand); return; }
+-            throw new CompilerException("Native parallelPair: worker expressions must be numeric and contain no calls or references.", 0);
++            if (unary != null) { RequireWorkerExpression(unary.NativeOperand, nativeThread); return; }
++            if (nativeThread)
++            {
++                var conversion = expression as ExplicitTypeExpression;
++                if (conversion != null && SizedTypes.IsInteger(conversion.TypeName))
++                {
++                    if (!conversion.NativeHasLiteral) RequireWorkerExpression(conversion.NativeOperand, true);
++                    return;
++                }
++                var call = expression as FunctionalExpression;
++                if (call != null && IsNativeThreadWorkerIntrinsic(call.NativeName))
++                {
++                    foreach (Expression arg in call.NativeArguments) RequireWorkerExpression(arg, true);
++                    return;
++                }
++            }
++            throw new CompilerException(nativeThread ?
++                "Native threadStart: worker expressions require local numbers and approved atomic/bit/thread intrinsics." :
++                "Native parallelPair: worker expressions must be numeric and contain no calls or references.", 0);
+         }
+ 
+-        private static void RequireWorkerBody(Statement statement)
++        private static void RequireWorkerBody(Statement statement, bool nativeThread = false)
+         {
+             var block = statement as BlockStatement;
+-            if (block != null) { foreach (Statement child in block.NativeStatements) RequireWorkerBody(child); return; }
++            if (block != null) { foreach (Statement child in block.NativeStatements) RequireWorkerBody(child, nativeThread); return; }
+             var assignment = statement as AssigmentStatement;
+             if (assignment != null)
+             {
+-                RequireWorkerExpression(assignment.NativeExpression);
++                RequireWorkerExpression(assignment.NativeExpression, nativeThread);
+                 return;
+             }
+             var returned = statement as ReturnStatement;
+-            if (returned != null) { RequireWorkerExpression(returned.NativeExpression); return; }
++            if (returned != null) { RequireWorkerExpression(returned.NativeExpression, nativeThread); return; }
++            var called = statement as FunctionalStatement;
++            if (nativeThread && called != null)
++            {
++                RequireWorkerExpression(called.NativeFunction, true);
++                return;
++            }
+             var conditional = statement as IfStatement;
+             if (conditional != null)
+             {
+-                RequireWorkerExpression(conditional.NativeCondition); RequireWorkerBody(conditional.NativeThen);
+-                if (conditional.NativeElse != null) RequireWorkerBody(conditional.NativeElse);
++                RequireWorkerExpression(conditional.NativeCondition, nativeThread);
++                RequireWorkerBody(conditional.NativeThen, nativeThread);
++                if (conditional.NativeElse != null) RequireWorkerBody(conditional.NativeElse, nativeThread);
+                 return;
+             }
+             var loop = statement as WhileStatement;
+-            if (loop != null) { RequireWorkerExpression(loop.NativeCondition); RequireWorkerBody(loop.NativeBody); return; }
++            if (loop != null)
++            { RequireWorkerExpression(loop.NativeCondition, nativeThread); RequireWorkerBody(loop.NativeBody, nativeThread); return; }
+             var post = statement as DoWhileStatement;
+-            if (post != null) { RequireWorkerExpression(post.NativeCondition); RequireWorkerBody(post.NativeBody); return; }
++            if (post != null)
++            { RequireWorkerExpression(post.NativeCondition, nativeThread); RequireWorkerBody(post.NativeBody, nativeThread); return; }
+             var counted = statement as ForStatement;
+             if (counted != null)
+             {
+-                RequireWorkerBody(counted.NativeInitialization); RequireWorkerExpression(counted.NativeCondition);
+-                RequireWorkerBody(counted.NativeBody); RequireWorkerBody(counted.NativeIncrement); return;
++                RequireWorkerBody(counted.NativeInitialization, nativeThread);
++                RequireWorkerExpression(counted.NativeCondition, nativeThread);
++                RequireWorkerBody(counted.NativeBody, nativeThread);
++                RequireWorkerBody(counted.NativeIncrement, nativeThread);
++                return;
+             }
+             if (statement is BreakStatement || statement is ContinueStatement) return;
+-            throw new CompilerException("Native parallelPair: worker must contain only local numeric computation and control flow.", 0);
++            throw new CompilerException(nativeThread ?
++                "Native threadStart: worker must contain only local numeric computation, control flow and approved native calls." :
++                "Native parallelPair: worker must contain only local numeric computation and control flow.", 0);
+         }
+ 
+         private static ValueKind[] DialogParameterKinds()
+@@ -1137,6 +1285,8 @@ namespace STL.Compiler.Native
+                     return ResolveRawStructureCall(call).Result;
+                 if (IsArrayMemoryIntrinsic(call.NativeName))
+                     return ArrayMemoryKind(call.NativeName, args, known && types.Length != 0 ? (ValueKind?)types[0] : null);
++                if (IsThreadIntrinsic(call.NativeName))
++                    return InferThreadIntrinsic(call);
+                 if (IsMachineIntrinsic(call.NativeName))
+                     return MachineResultKind(call.NativeName, args.Count);
+                 FunctionDefineStatement definition;
+@@ -1975,7 +2125,7 @@ namespace STL.Compiler.Native
+         internal static bool IsMachineIntrinsic(string name)
+         {
+             if (name.StartsWith(":", StringComparison.Ordinal) || IsArrayMemoryIntrinsic(name) ||
+-                IsRawStructureIntrinsic(name)) return true;
++                IsRawStructureIntrinsic(name) || IsThreadIntrinsic(name)) return true;
+             bool store, bigEndian; ValueKind kind;
+             if (TryMemoryAccess(name, out store, out kind, out bigEndian)) return true;
+             string operation; int width, arity;
+@@ -2055,12 +2205,56 @@ namespace STL.Compiler.Native
+             ConvertInteger(source, target, false, context);
+         }
+ 
++        private ValueKind EmitThreadIntrinsic(FunctionalExpression call)
++        {
++            string name = call.NativeName;
++            var args = call.NativeArguments;
++            ValueKind result = ThreadResultKind(name, args.Count);
++            if (name == "threadId") emitter.MachineThreadId(threadGetId);
++            else if (name == "threadSleep")
++            {
++                MachineArgument(args[0], ValueKind.uint32, name);
++                emitter.MachineThreadSleep(threadSleep);
++            }
++            else if (name == "threadStart")
++            {
++                string worker = ForeignSignature.CallbackName(args[0]);
++                var values = new int[args.Count - 1];
++                for (int i = 0; i < values.Length; i++)
++                {
++                    MachineArgument(args[i + 1], ValueKind.uint64, name);
++                    values[i] = emitter.NewSlot(); emitter.StoreSlot(values[i]);
++                }
++                emitter.MachineThreadStart(threadEntries[worker], values, threadGetId, threadCreate);
++            }
++            else if (name == "threadJoinAll") emitter.MachineThreadJoinAll(threadGetId);
++            else if (name == "threadCount") emitter.MachineThreadCount(threadGetId);
++            else
++            {
++                MachineArgument(args[0], ValueKind.uint64, name);
++                int token = emitter.NewSlot(); emitter.StoreSlot(token);
++                if (name == "threadJoin") emitter.MachineThreadJoin(token, threadGetId);
++                else
++                {
++                    int timeout = -1; // threadReady is a zero-duration wait
++                    if (name == "threadWait")
++                    {
++                        MachineArgument(args[1], ValueKind.uint32, name);
++                        timeout = emitter.NewSlot(); emitter.StoreSlot(timeout);
++                    }
++                    emitter.MachineThreadWait(token, timeout, threadGetId, threadWait);
++                }
++            }
++            return result;
++        }
++
+         private ValueKind EmitMachineIntrinsic(FunctionalExpression call)
+         {
+             string name = call.NativeName;
+             var args = call.NativeArguments;
+             if (IsRawStructureIntrinsic(name)) return EmitRawStructureIntrinsic(call);
+             if (IsArrayMemoryIntrinsic(name)) return EmitArrayMemoryIntrinsic(call);
++            if (IsThreadIntrinsic(name)) return EmitThreadIntrinsic(call);
+             ValueKind result = MachineResultKind(name, args.Count);
+             if (name.StartsWith(":", StringComparison.Ordinal))
+             {
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 8792c9a..77a2b10 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -45,6 +45,32 @@ namespace STL.Compiler.Native
+             if (rawTracker < 0) rawTracker = ReserveData(new byte[24], 8);
+             return rawTracker;
+         }
++        // Owner-thread-only registry for dedicated native workers. Stable
++        // slots live in PE data, not a stack frame, GC object or manual heap.
++        // Header: owner DWORD (offset 0), next token (8), live count (16).
++        // Each 64-byte slot: four arguments (0..31), result (32), token (40),
++        // Win32 thread handle (48), reserved (56). Only the worker writes result.
++        private const int ThreadCapacity = 64, ThreadSlotSize = 64, ThreadHeaderSize = 32;
++        private readonly Label threadFind = new Label();
++        private readonly Label threadJoinSlot = new Label();
++        private readonly Label threadJoinAll = new Label();
++        private int threadRegistry = -1;
++        private bool nativeThreadFrame;
++        private ForeignSignature threadStdHandle, threadWriteFile, threadExitProcess;
++        private readonly Dictionary<string, int> threadRuntimeMessages = new Dictionary<string, int>(StringComparer.Ordinal);
++
++        public void ConfigureNativeThreadFailure(ForeignSignature stdHandle, ForeignSignature write, ForeignSignature exit)
++        {
++            threadStdHandle = stdHandle; threadWriteFile = write; threadExitProcess = exit;
++        }
++
++        private int ThreadRegistry()
++        {
++            if (threadRegistry < 0)
++                threadRegistry = ReserveData(new byte[ThreadHeaderSize + ThreadCapacity * ThreadSlotSize], 16);
++            return threadRegistry;
++        }
++
+         private const int SlotBase = 112; // 12 outgoing ABI slots + 16-byte root frame header
+         private readonly List<Frame> frames = new List<Frame>();
+         internal int ForeignIatStart { get; private set; }
+@@ -179,7 +205,7 @@ namespace STL.Compiler.Native
+ 
+         public X64Emitter() { BeginFrame(); }
+ 
+-        public void BeginFrame(bool roots = true)
++        public void BeginFrame(bool roots = true, bool nativeThread = false)
+         {
+             if (frameStart >= 0) throw new InvalidOperationException("Previous frame is open.");
+             frameStart = code.Count;
+@@ -189,6 +215,7 @@ namespace STL.Compiler.Native
+             packedLocals.Clear(); packedReferences.Clear();
+             packedBytes = 0; flagByte = 0; nextFlagBit = 8;
+             registerFrame = roots;
++            nativeThreadFrame = nativeThread;
+             Emit(0x48, 0x81, 0xEC); // sub rsp, imm32
+             Int32(0);
+             if (roots)
+@@ -2113,6 +2140,204 @@ namespace STL.Compiler.Native
+             Mark(done);
+         }
+ 
++        // Dedicated Win32 threads. The private worker ABI
++        // receives an RCX pointer to the slot's first four uint64 arguments.
++        // The exposed token is monotonic, never a handle or dereferenceable pointer.
++        public void InitializeNativeThreads(ForeignSignature id)
++        {
++            CallImport(id.IatOffset);
++            Emit(0x89, 0x05); DataReference(ThreadRegistry()); // store owner DWORD
++        }
++
++        private void CheckThreadOwner(ForeignSignature id)
++        {
++            CallImport(id.IatOffset);
++            Emit(0x3B, 0x05); DataReference(ThreadRegistry());
++            RuntimeCheck(0x84, "thread: lifecycle operation requires the owner thread");
++        }
++
++        public void MachineThreadId(ForeignSignature id)
++        {
++            CallImport(id.IatOffset);
++            Emit(0x89, 0xC0); // zero-extend DWORD result
++            RaxToValue();
++        }
++
++        public void MachineThreadSleep(ForeignSignature sleep)
++        {
++            ValueToRax();
++            CompareRaxConstant(60000UL);
++            RuntimeCheck(0x86, "threadSleep: milliseconds must be 0..60000");
++            Emit(0x89, 0xC1); // mov ecx,eax
++            CallImport(sleep.IatOffset);
++            LoadInteger(0);
++        }
++
++        public void MachineThreadStart(Label thunk, int[] args, ForeignSignature id, ForeignSignature create)
++        {
++            if (args.Length > 4) throw new InvalidOperationException("Native thread argument limit.");
++            CheckThreadOwner(id);
++            int registry = ThreadRegistry();
++            // Find a free slot without exposing its address as the token.
++            Emit(0x48, 0x8D, 0x05); DataReference(registry + ThreadHeaderSize);
++            Emit(0xBA); Int32(ThreadCapacity);
++            var loop = new Label(); var found = new Label();
++            Mark(loop);
++            Emit(0x48, 0x83, 0x78, 0x28, 0x00); // cmp qword [rax+40],0
++            JumpCondition(0x84, found);
++            Emit(0x48, 0x83, 0xC0, ThreadSlotSize);
++            Emit(0xFF, 0xCA); JumpCondition(0x85, loop);
++            RuntimeFailure("thread: limit of 64 unjoined workers exceeded");
++            Mark(found);
++            int context = SaveRax();
++            LoadPointerRcx(context);
++            for (int i = 0; i < 4; i++)
++            {
++                byte offset = (byte)(i * 8);
++                if (i < args.Length)
++                {
++                    LoadSlot(args[i]); ValueToRax();
++                    Emit(0x48, 0x89, 0x41, offset);
++                }
++                else { Emit(0x48, 0xC7, 0x41, offset); Int32(0); }
++            }
++            Emit(0x48, 0xC7, 0x41, 0x20); Int32(0); // clear result
++            // Never recycle a token (even if the same static slot is reused).
++            Emit(0x48, 0x8B, 0x05); DataReference(registry + 8);
++            Emit(0x48, 0xFF, 0xC0);
++            RuntimeCheck(0x85, "thread: token space exhausted");
++            Emit(0x48, 0x89, 0x05); DataReference(registry + 8);
++            Emit(0x48, 0x89, 0x41, 0x28); // publish nonzero slot token
++            // HANDLE CreateThread(NULL,0,entry,context,0,NULL).
++            // Complete argument initialization before the worker can start.
++            Emit(0x31, 0xC9, 0x31, 0xD2);
++            Emit(0x4C, 0x8D, 0x05); BranchReference(thunk); // r8 = entry
++            LoadR9(context);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0); // initflag
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0); // thread id pointer
++            CallImport(create.IatOffset);
++            CheckRaxNonzero("thread: CreateThread failed");
++            LoadPointerRcx(context);
++            Emit(0x48, 0x89, 0x41, 0x30); // handle; worker never accesses it
++            Emit(0x48, 0xFF, 0x05); DataReference(registry + 16); // ++live count
++            Emit(0x48, 0x8B, 0x41, 0x28); RaxToValue();
++        }
++
++        public void MachineThreadWait(int token, int timeout, ForeignSignature id, ForeignSignature wait)
++        {
++            CheckThreadOwner(id);
++            LoadPointerRcx(token); CallRaw(threadFind);
++            Emit(0x48, 0x8B, 0x48, 0x30); // rcx = validated thread handle
++            if (timeout < 0) Emit(0x31, 0xD2); // threadReady: poll
++            else LoadPointerRdx(timeout);
++            CallImport(wait.IatOffset);
++            var ready = new Label(); var done = new Label();
++            Emit(0x85, 0xC0); JumpCondition(0x84, ready); // WAIT_OBJECT_0
++            Emit(0x3D); Int32(258); // WAIT_TIMEOUT
++            RuntimeCheck(0x84, "thread: WaitForSingleObject failed");
++            LoadInteger(0); Jump(done);
++            Mark(ready); LoadInteger(1);
++            Mark(done);
++        }
++
++        public void MachineThreadJoin(int token, ForeignSignature id)
++        {
++            CheckThreadOwner(id);
++            LoadPointerRcx(token); CallRaw(threadFind);
++            Emit(0x48, 0x89, 0xC1); CallRaw(threadJoinSlot);
++        }
++
++        public void MachineThreadJoinAll(ForeignSignature id)
++        {
++            CheckThreadOwner(id);
++            CallRaw(threadJoinAll);
++        }
++
++        public void MachineThreadCount(ForeignSignature id)
++        {
++            CheckThreadOwner(id);
++            Emit(0x48, 0x8B, 0x05); DataReference(ThreadRegistry() + 16);
++            RaxToValue();
++        }
++
++        // DWORD WINAPI entry(void *context), Win64. The worker has no CRT
++        // dependencies. Its uint64 result is recorded separately; the OS
++        // thread exit status is zero when it returns normally.
++        public void EmitNativeThreadEntry(Label thunk, Label target)
++        {
++            Mark(thunk); BeginFrame(false);
++            int context = NewSlot();
++            Emit(0x48, 0x89, 0x8C, 0x24); Int32(context);
++            CallRaw(target);
++            LoadPointerRcx(context);
++            Emit(0xF2, 0x0F, 0x11, 0x41, 0x20); // movsd [rcx+32],xmm0
++            Emit(0x31, 0xC0);
++            EndFrame(false);
++        }
++
++        public void EmitNativeThreadRuntime(ForeignSignature wait, ForeignSignature close)
++        {
++            int registry = ThreadRegistry();
++
++            // RCX=token, RAX=slot. Owner has already been checked. Lookup
++            // by identity before any OS handle use; stale tokens are fatal.
++            Mark(threadFind); BeginFrame(false);
++            Emit(0x48, 0x85, 0xC9);
++            RuntimeCheck(0x85, "thread: invalid or consumed token");
++            Emit(0x48, 0x8D, 0x05); DataReference(registry + ThreadHeaderSize);
++            Emit(0xBA); Int32(ThreadCapacity);
++            var scan = new Label(); var found = new Label();
++            Mark(scan);
++            Emit(0x48, 0x39, 0x48, 0x28);
++            JumpCondition(0x84, found);
++            Emit(0x48, 0x83, 0xC0, ThreadSlotSize);
++            Emit(0xFF, 0xCA); JumpCondition(0x85, scan);
++            RuntimeFailure("thread: invalid or consumed token");
++            Mark(found); EndFrame(false);
++
++            // RCX=live slot. Join first, then close exactly once. The result
++            // is read only after the Windows thread object is signaled.
++            Mark(threadJoinSlot); BeginFrame(false);
++            int context = NewSlot();
++            Emit(0x48, 0x89, 0x8C, 0x24); Int32(context);
++            Emit(0x48, 0x8B, 0x49, 0x30);
++            Emit(0xBA); Int32(-1); // INFINITE
++            CallImport(wait.IatOffset);
++            Emit(0x85, 0xC0); RuntimeCheck(0x84, "thread: join failed");
++            LoadPointerRcx(context);
++            Emit(0x48, 0x8B, 0x49, 0x30);
++            CallImport(close.IatOffset);
++            Emit(0x85, 0xC0); RuntimeCheck(0x85, "thread: CloseHandle failed");
++            LoadPointerRcx(context);
++            Emit(0xF2, 0x0F, 0x10, 0x41, 0x20); // uint64 payload in XMM0
++            Emit(0x48, 0xC7, 0x41, 0x28); Int32(0);
++            Emit(0x48, 0xC7, 0x41, 0x30); Int32(0);
++            Emit(0x48, 0xFF, 0x0D); DataReference(registry + 16); // --live count
++            EndFrame(false);
++
++            // Owner-only join-all; no worker can create new slots. The
++            // cursor, remaining count and joined count survive arbitrary waits.
++            Mark(threadJoinAll); BeginFrame(false);
++            Emit(0x48, 0x8D, 0x05); DataReference(registry + ThreadHeaderSize);
++            int cursor = SaveRax();
++            LoadInteger(ThreadCapacity);
++            int remaining = NewSlot(); StoreSlot(remaining);
++            LoadInteger(0);
++            int joined = NewSlot(); StoreSlot(joined);
++            var next = new Label(); var skip = new Label();
++            Mark(next);
++            LoadPointerRcx(cursor);
++            Emit(0x48, 0x83, 0x79, 0x28, 0x00);
++            JumpCondition(0x84, skip);
++            CallRaw(threadJoinSlot);
++            Emit(0x48, 0xFF, 0x84, 0x24); Int32(joined);
++            Mark(skip);
++            Emit(0x48, 0x83, 0x84, 0x24); Int32(cursor); Emit(ThreadSlotSize);
++            Emit(0x48, 0xFF, 0x8C, 0x24); Int32(remaining);
++            JumpCondition(0x85, next);
++            LoadSlot(joined); EndFrame(false);
++        }
++
+         // Use the process's default Windows thread pool. The work object is
+         // scoped to this invocation; the OS owns and can reuse worker threads.
+         private void CreateParallelWork(Label thunk, ForeignSignature create, int context, int work)
+@@ -2633,6 +2858,32 @@ namespace STL.Compiler.Native
+ 
+         public void RuntimeFailure(string message)
+         {
++            if (nativeThreadFrame)
++            {
++                // CreateThread workers deliberately never enter the CRT or
++                // managed collector. Report a fatal guard via Win32 stdout
++                // (best effort if the process has no console/output handle).
++                byte[] bytes = Encoding.UTF8.GetBytes("STL runtime error: " + message + "\r\n");
++                int threadOffset;
++                if (!threadRuntimeMessages.TryGetValue(message, out threadOffset))
++                {
++                    threadOffset = ReserveData(bytes, 1);
++                    threadRuntimeMessages.Add(message, threadOffset);
++                }
++                Emit(0xB9); Int32(-11); // STD_OUTPUT_HANDLE
++                CallImport(threadStdHandle.IatOffset);
++                Emit(0x48, 0x89, 0xC1); // handle
++                Emit(0x48, 0x8D, 0x15); DataReference(threadOffset); // buffer
++                Emit(0x41, 0xB8); Int32(bytes.Length);
++                // Rootless frames have an unused 16-byte root header.
++                Emit(0x4C, 0x8D, 0x4C, 0x24, 0x60); // &bytesWritten (DWORD)
++                Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0); // lpOverlapped
++                CallImport(threadWriteFile.IatOffset);
++                Emit(0xB9); Int32(2);
++                CallImport(threadExitProcess.IatOffset);
++                Emit(0x0F, 0x0B);
++                return;
++            }
+             int offset;
+             if (!runtimeMessages.TryGetValue(message, out offset))
+             {
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index 1a3f456..a7815c8 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -66,7 +66,7 @@ namespace STL.Editor
+         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount threadStart threadWait threadReady threadJoin threadJoinAll threadCount threadId threadSleep atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+diff --git a/docs/STL-ATOMIC-WORDS.md b/docs/STL-ATOMIC-WORDS.md
+index 6a0f6d7..c4617a2 100644
+--- a/docs/STL-ATOMIC-WORDS.md
++++ b/docs/STL-ATOMIC-WORDS.md
+@@ -63,10 +63,11 @@ it as a boolean.
+ `atomicFence()` emits MFENCE. `cpuPause()` emits PAUSE (a spin-loop hint,
+ not a delay or OS sleep). Both return uint64 zero.
+ 
+-This is a memory-operation foundation, not a new thread API. Existing
+-parallelPair/parallelMap workers intentionally remain restricted to
+-local numeric computation; they cannot call these intrinsics. The GC
+-and manual allocation registry are not made concurrent by this patch.
++Patch 18 provides the memory-operation foundation. Patch 19 introduces
++[dedicated native workers](STL-NATIVE-THREADS.md) that can use these
++operations; existing parallelPair/parallelMap workers intentionally
++remain restricted to local numeric computation. The GC and manual
++allocation registry are still not concurrent.
+ 
+ ## Unsigned bit words
+ 
+diff --git a/docs/STL-NATIVE-THREADS.md b/docs/STL-NATIVE-THREADS.md
+new file mode 100644
+index 0000000..8bd52e8
+--- /dev/null
++++ b/docs/STL-NATIVE-THREADS.md
+@@ -0,0 +1,147 @@
++# STL Native — dedicated threads (patch 19)
++
++Apply after patch 18. This is a separate Native x64 interface; the original
++parallelPair/parallelMap interfaces keep their numeric worker subset.
++The interpreter rejects the new intrinsics instead of emulating threads.
++
++## API
++
++| Intrinsic | Result |
++| --- | --- |
++| threadStart("function" a b c d) | uint64 opaque token; 0–4 arguments after the literal worker name |
++| threadWait(token milliseconds) | uint1: 1 if finished, 0 if timed out |
++| threadReady(token) | uint1: nonblocking threadWait(token 0) |
++| threadJoin(token) | uint64 result, waits indefinitely and consumes the token |
++| threadJoinAll() | uint64 number of remaining tokens joined; results discarded |
++| threadCount() | uint64 number of unjoined threads, including finished threads |
++| threadId() | uint32 Windows thread ID of the caller |
++| threadSleep(milliseconds) | uint64 zero; delay in 0..60000 ms (zero yields) |
++
++The token is **not** an address, OS thread ID or Windows handle. Each
++successful start gets a unique, monotonically increasing nonzero token.
++Only the main thread can start, wait for, join or count these workers.
++A token is invalid after join/joinAll, even if the underlying slot has
++been reused. Unknown tokens, repeated joins, failed creation or failed
++OS waits/closes are runtime errors. threadWait takes a uint32 duration;
++UINT32_MAX (4294967295) waits indefinitely. It never consumes the token.
++
++The maximum is 64 outstanding (unjoined) tokens per generated process.
++This is a deliberate first-stage bound, not a Windows thread limit.
++Each worker is a separate native Windows thread, rather than queued work
++in the existing parallelPair/parallelMap pool. A finished thread still
++occupies its slot until joined. Normal main-program exit implicitly joins
++all remaining workers; errors remain process-fatal. No detach, forced
++termination, cancellation, priority or affinity API is provided.
++Use an atomic shared flag and join for cooperative stopping. A worker
++waiting forever can prevent both join and normal shutdown.
++
++## Worker subset and exact results
++
++A worker must be a user function with 0–4 parameters, matching the number
++of arguments at its call site. Arguments must be integers representable
++as uint64; the worker specialization receives uint64 for each parameter.
++Every path must return a uint64 (e.g. return uint64 1, or return a uint64
++parameter). Return values are stored as full 64-bit words, not binary64
++numbers or DWORD OS exit statuses. The compiler also validates normal
++local-variable, branch and numeric rules.
++
++Workers may use:
++
++- Local numeric assignments, arithmetic, comparisons, integer conversions,
++  branches, loops, break, continue and return.
++- The fixed-width atomic and bit operations of patch 18.
++- atomicFence(), cpuPause(), nativeRdtsc(), threadId(), threadSleep().
++
++They may not call other user functions (including recursive calls), raw
++non-atomic memory intrinsics, register/machine blocks, arbitrary DLLs,
++console/file/GUI I/O, constructors, structure helpers, array/string
++operations, GC, the manual allocator or thread lifecycle operations.
++
++This conservative whitelist keeps worker frames off the global GC root
++registry. It does not make GC or the manual allocation registry thread-safe.
++Pointers passed to workers must refer to valid caller-owned shared data.
++Share only naturally aligned ordinary cacheable words of a consistent
++width and access them atomically; create/free/reallocate on the owner, and
++never release an allocation before its final worker has joined. The
++compiler cannot prove raw pointer lifetime or guard against malicious
++raw pointers. Do not pass pointers into managed objects.
++
++## Example
++
++```stl
++function addMany(p n amount) {
++    i = uint64 0
++    while i < n {
++        atomicFetchAdd64(p amount)
++        i = i + uint64 1
++    }
++    return n
++}
++
++p = memAlloc(8)
++a = threadStart("addMany" p uint64 1000 uint64 2)
++b = threadStart("addMany" p uint64 1000 uint64 3)
++
++writeln threadJoin(a)
++writeln threadJoin(b)
++writeln atomicLoad64(p)
++memFree(p)
++```
++
++Expected: 1000, 1000, 5000. Only the owner prints and frees memory.
++
++## Backend
++
++The registry lives in static PE data, with 64 stable 64-byte slots plus a
++small header. Worker arguments, exact result, token and OS handle have
++separate fields. Workers only read their arguments and write their own
++result. The owner alone updates the token, handle and count. The stack
++frame from which threadStart was called can return immediately.
++
++Native start uses kernel32 CreateThread with the standard six-argument
++Win64 ABI. The callback converts the incoming context pointer to the
++existing private STL argument convention and writes the XMM0 result
++bits into its static record. Completion and reclamation use
++WaitForSingleObject and CloseHandle; the owner reads the result only
++after the thread is terminated. Normal exit joins all active records in
++slot order.
++
++These new worker paths do not introduce a CRT dependency: the restricted
++worker has no normal CRT calls and fatal guards print directly to Win32
++stdout (best effort) via GetStdHandle/WriteFile and call ExitProcess(2).
++This changes only the new worker's error path, not the rest of the
++existing native compiler's CRT usage. Thread imports are added only if a
++thread intrinsic is used; the registry is reserved only for lifecycle APIs.
++
++Microsoft API references:
++- https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createthread
++- https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject
++- https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-writefile
++
++## Tests
++
++After your normal Windows development build, run in 64-bit PowerShell 5.1:
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/NativeThreadsSmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/RunNativeValidation.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++```
++
++Windows tests include gated concurrent atomic addition, real thread IDs,
++zero/four arguments, exact uint64 results, wait/poll, owner GC during
++worker execution, lifecycle limits, stale token rejection, implicit
++shutdown wait, invalid values and static worker restrictions.
++
++Independent machine-ABI checks on Linux x86-64 with GCC and pthreads:
++
++```bash
++gcc -std=c11 -O2 -Wall -Wextra -Werror -pthread tests/NativeThreadAbiFixture.c tests/NativeThreadAbiFixture.S -o /tmp/stl-thread-abi
++/tmp/stl-thread-abi
++```
++
++The fixture uses a hand-written assembly mirror of the Win64 ABI argument
++setup, entry thunk and registry access, with host-side pthread shims for
++the Win32 APIs (including wait/close). It checks 514 actual worker
++lifecycles and 20000 atomic additions, slot reuse, owner validation,
++timeout, token identity, and the worker error-call ABI. It is not a full
++STL compiler or Windows PE run. Full Windows verification remains required.
+diff --git a/docs/STL-TRACKED-MEMORY.md b/docs/STL-TRACKED-MEMORY.md
+index d03bcb3..8712b9b 100644
+--- a/docs/STL-TRACKED-MEMORY.md
++++ b/docs/STL-TRACKED-MEMORY.md
+@@ -90,8 +90,10 @@ after external code has deallocated tracked memory.
+ 
+ Patch 18 adds naturally aligned atomic word access without consulting this
+ registry. See [atomic memory and words](STL-ATOMIC-WORDS.md) for the separate
+-lifetime and concurrency rules. It does not make allocation, release or
+-the existing registry operations thread-safe.
++lifetime and concurrency rules. Patch 19's [dedicated native workers](STL-NATIVE-THREADS.md)
++can share owner-allocated raw words via that atomic interface, but cannot
++call allocation or registry functions. The owner must keep the blocks live
++until the last worker joins. Neither patch makes the registry thread-safe.
+ 
+ ## Regression
+ 
+diff --git a/tests/NativeThreadAbiFixture.S b/tests/NativeThreadAbiFixture.S
+new file mode 100644
+index 0000000..aa8a494
+--- /dev/null
++++ b/tests/NativeThreadAbiFixture.S
+@@ -0,0 +1,265 @@
++/* Linux SysV test adapters + Win64 ABI callback, using the same register,
++   context, stack-argument and registry sequences as the Native emitter.
++   Error paths return sentinels here instead of terminating the test process. */
++.intel_syntax noprefix
++.text
++.globl thread_init
++thread_init:
++    sub rsp, 152
++    call fake_id
++    mov dword ptr [rip+owner], eax
++    add rsp, 152
++    ret
++
++/* SysV uint64_t thread_start(const uint64_t args[4]) */
++.globl thread_start
++thread_start:
++    sub rsp, 152
++    mov [rsp+112], rdi
++    call fake_id
++    cmp eax, dword ptr [rip+owner]
++    jne start_fail
++    lea rax, [rip+table]
++    mov edx, 64
++start_scan:
++    cmp qword ptr [rax+40], 0
++    je start_found
++    add rax, 64
++    dec edx
++    jne start_scan
++    jmp start_fail
++start_found:
++    mov [rsp+120], rax
++    mov rcx, [rsp+120]
++    mov rdx, [rsp+112]
++    mov rax, [rdx]
++    mov [rcx], rax
++    mov rax, [rdx+8]
++    mov [rcx+8], rax
++    mov rax, [rdx+16]
++    mov [rcx+16], rax
++    mov rax, [rdx+24]
++    mov [rcx+24], rax
++    mov qword ptr [rcx+32], 0
++    mov rax, [rip+sequence]
++    inc rax
++    jz start_fail
++    mov [rip+sequence], rax
++    mov [rcx+40], rax
++    xor ecx, ecx
++    xor edx, edx
++    lea r8, [rip+entry]
++    mov r9, [rsp+120]
++    mov qword ptr [rsp+32], 0
++    mov qword ptr [rsp+40], 0
++    call fake_create
++    test rax, rax
++    jz start_failed_create
++    mov rcx, [rsp+120]
++    mov [rcx+48], rax
++    inc qword ptr [rip+live]
++    mov rax, [rcx+40]
++    add rsp, 152
++    ret
++start_failed_create:
++    mov rcx, [rsp+120]
++    mov qword ptr [rcx+40], 0
++start_fail:
++    xor eax, eax
++    add rsp, 152
++    ret
++
++/* Win64 callback receives RCX=context; private STL target returns XMM0. */
++entry:
++    sub rsp, 120
++    mov [rsp+112], rcx
++    call worker_target
++    mov rcx, [rsp+112]
++    movsd [rcx+32], xmm0
++    xor eax, eax
++    add rsp, 120
++    ret
++
++worker_target:
++    /* args: gate+counter pointer, iterations, delta, exact return word */
++    mov rax, [rcx]
++worker_spin:
++    cmp qword ptr [rax], 0
++    jne worker_loop_setup
++    pause
++    jmp worker_spin
++worker_loop_setup:
++    mov rdx, [rcx+8]
++    mov r8, [rcx+16]
++    test rdx, rdx
++    jz worker_done
++worker_loop:
++    lock add [rax+8], r8
++    dec rdx
++    jne worker_loop
++worker_done:
++    movq xmm0, [rcx+24]
++    ret
++
++/* Private RCX=token; RAX=slot, or zero. */
++lookup:
++    test rcx, rcx
++    jz lookup_fail
++    lea rax, [rip+table]
++    mov edx, 64
++lookup_scan:
++    cmp [rax+40], rcx
++    je lookup_done
++    add rax, 64
++    dec edx
++    jne lookup_scan
++lookup_fail:
++    xor eax, eax
++lookup_done:
++    ret
++
++/* SysV int thread_wait(token, milliseconds), returns -1 if invalid. */
++.globl thread_wait
++thread_wait:
++    sub rsp, 152
++    mov [rsp+112], rdi
++    mov [rsp+120], rsi
++    call fake_id
++    cmp eax, dword ptr [rip+owner]
++    jne wait_fail
++    mov rcx, [rsp+112]
++    call lookup
++    test rax, rax
++    jz wait_fail
++    mov rcx, [rax+48]
++    mov rdx, [rsp+120]
++    call fake_wait
++    test eax, eax
++    jz wait_ready
++    cmp eax, 258
++    jne wait_fail
++    xor eax, eax
++    jmp wait_done
++wait_ready:
++    mov eax, 1
++    jmp wait_done
++wait_fail:
++    mov eax, -1
++wait_done:
++    add rsp, 152
++    ret
++
++/* Private RCX=slot, XMM0=raw result, only after wait + close. */
++join_slot:
++    sub rsp, 120
++    mov [rsp+112], rcx
++    mov rcx, [rcx+48]
++    mov edx, -1
++    call fake_wait
++    test eax, eax
++    jne join_abort
++    mov rcx, [rsp+112]
++    mov rcx, [rcx+48]
++    call fake_close
++    test eax, eax
++    jz join_abort
++    mov rcx, [rsp+112]
++    movsd xmm0, [rcx+32]
++    mov qword ptr [rcx+40], 0
++    mov qword ptr [rcx+48], 0
++    dec qword ptr [rip+live]
++    add rsp, 120
++    ret
++join_abort:
++    ud2
++
++/* SysV int thread_join(token, uint64_t *result), returns success flag. */
++.globl thread_join
++thread_join:
++    sub rsp, 152
++    mov [rsp+112], rdi
++    mov [rsp+120], rsi
++    call fake_id
++    cmp eax, dword ptr [rip+owner]
++    jne join_fail
++    mov rcx, [rsp+112]
++    call lookup
++    test rax, rax
++    jz join_fail
++    mov rcx, rax
++    call join_slot
++    mov rcx, [rsp+120]
++    movsd [rcx], xmm0
++    mov eax, 1
++    jmp join_done
++join_fail:
++    xor eax, eax
++join_done:
++    add rsp, 152
++    ret
++
++.globl thread_count
++thread_count:
++    mov rax, [rip+live]
++    ret
++
++/* SysV uint64_t thread_join_all(): owner only. */
++.globl thread_join_all
++thread_join_all:
++    sub rsp, 152
++    call fake_id
++    cmp eax, dword ptr [rip+owner]
++    jne all_fail
++    lea rax, [rip+table]
++    mov [rsp+112], rax
++    mov qword ptr [rsp+120], 64
++    mov qword ptr [rsp+128], 0
++all_next:
++    mov rcx, [rsp+112]
++    cmp qword ptr [rcx+40], 0
++    je all_skip
++    call join_slot
++    inc qword ptr [rsp+128]
++all_skip:
++    add qword ptr [rsp+112], 64
++    dec qword ptr [rsp+120]
++    jne all_next
++    mov rax, [rsp+128]
++    add rsp, 152
++    ret
++all_fail:
++    mov rax, -1
++    add rsp, 152
++    ret
++
++
++/* Worker error path uses only Win32-style APIs. The fixture's child
++   process actually exits with status 2 after writing the diagnostic. */
++.globl thread_fatal_probe
++thread_fatal_probe:
++    sub rsp, 120
++    mov ecx, -11
++    call fake_stdhandle
++    mov rcx, rax
++    lea rdx, [rip+message]
++    mov r8d, OFFSET FLAT:message_end-message
++    lea r9, [rsp+96]
++    mov qword ptr [rsp+32], 0
++    call fake_write
++    mov ecx, 2
++    call fake_exit
++    ud2
++
++.section .rodata
++message: .ascii "STL runtime error: probe\r\n"
++message_end:
++
++.bss
++.align 16
++owner: .zero 8
++sequence: .zero 8
++live: .zero 8
++.zero 8
++table: .zero 4096
++
++.section .note.GNU-stack,"",@progbits
+diff --git a/tests/NativeThreadAbiFixture.c b/tests/NativeThreadAbiFixture.c
+new file mode 100644
+index 0000000..bf2bcdb
+--- /dev/null
++++ b/tests/NativeThreadAbiFixture.c
+@@ -0,0 +1,219 @@
++/* Test Win64 CreateThread/WaitForSingleObject/CloseHandle calling sequences
++   against actual Linux pthreads. Not a Windows or STL compilation test. */
++#define _POSIX_C_SOURCE 200809L
++#include <assert.h>
++#include <errno.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/wait.h>
++
++#define WINABI __attribute__((ms_abi))
++typedef uint32_t (WINABI *entry_fn)(void *);
++
++struct handle {
++    pthread_t tid;
++    pthread_mutex_t mutex;
++    pthread_cond_t cond;
++    int done;
++    entry_fn entry;
++    void *context;
++};
++
++static _Atomic unsigned next_id;
++static _Thread_local unsigned own_id;
++static _Atomic unsigned open_handles;
++
++uint32_t WINABI fake_id(void) {
++    if (!own_id) own_id = atomic_fetch_add(&next_id, 1) + 1;
++    return own_id;
++}
++
++static void *runner(void *data) {
++    struct handle *h = data;
++    assert(h->entry(h->context) == 0);
++    assert(!pthread_mutex_lock(&h->mutex));
++    h->done = 1;
++    assert(!pthread_cond_broadcast(&h->cond));
++    assert(!pthread_mutex_unlock(&h->mutex));
++    return NULL;
++}
++
++/* Exact six-argument Win64 ABI. The asm must pass two stack arguments. */
++uintptr_t WINABI fake_create(void *attributes, size_t stack, entry_fn entry,
++                             void *context, uint32_t flags, uint32_t *id) {
++    assert(!attributes && !stack && !flags && !id && entry && context);
++    assert((uintptr_t)context % 16 == 0);
++    struct handle *h = calloc(1, sizeof(*h));
++    assert(h);
++    assert(!pthread_mutex_init(&h->mutex, NULL));
++    assert(!pthread_cond_init(&h->cond, NULL));
++    h->entry = entry;
++    h->context = context;
++    assert(!pthread_create(&h->tid, NULL, runner, h));
++    atomic_fetch_add(&open_handles, 1);
++    return (uintptr_t)h;
++}
++
++uint32_t WINABI fake_wait(struct handle *h, uint32_t ms) {
++    assert(h);
++    assert(!pthread_mutex_lock(&h->mutex));
++    if (!h->done && ms == UINT32_MAX) {
++        while (!h->done) assert(!pthread_cond_wait(&h->cond, &h->mutex));
++    } else if (!h->done && ms) {
++        struct timespec until;
++        assert(!clock_gettime(CLOCK_REALTIME, &until));
++        until.tv_sec += ms / 1000;
++        until.tv_nsec += (ms % 1000) * 1000000L;
++        if (until.tv_nsec >= 1000000000L) {
++            until.tv_sec++;
++            until.tv_nsec -= 1000000000L;
++        }
++        while (!h->done) {
++            int result = pthread_cond_timedwait(&h->cond, &h->mutex, &until);
++            if (result == ETIMEDOUT) break;
++            assert(!result);
++        }
++    }
++    uint32_t status = h->done ? 0 : 258;
++    assert(!pthread_mutex_unlock(&h->mutex));
++    return status;
++}
++
++int WINABI fake_close(struct handle *h) {
++    assert(!pthread_join(h->tid, NULL));
++    assert(h->done);
++    assert(!pthread_cond_destroy(&h->cond));
++    assert(!pthread_mutex_destroy(&h->mutex));
++    free(h);
++    atomic_fetch_sub(&open_handles, 1);
++    return 1;
++}
++
++uintptr_t WINABI fake_stdhandle(uint32_t code) {
++    assert(code == (uint32_t)-11);
++    return (uintptr_t)STDOUT_FILENO;
++}
++
++int WINABI fake_write(uintptr_t handle, const void *data, uint32_t bytes,
++                      uint32_t *written, void *overlapped) {
++    assert(handle == STDOUT_FILENO && data && written && !overlapped);
++    ssize_t count = write((int)handle, data, bytes);
++    assert(count == bytes);
++    *written = (uint32_t)count;
++    return 1;
++}
++
++void WINABI fake_exit(uint32_t status) {
++    _exit((int)status);
++}
++
++extern void thread_fatal_probe(void);
++extern void thread_init(void);
++extern uint64_t thread_start(const uint64_t args[4]);
++extern int thread_wait(uint64_t token, uint32_t milliseconds);
++extern int thread_join(uint64_t token, uint64_t *result);
++extern uint64_t thread_count(void), thread_join_all(void);
++
++static _Atomic uint64_t words[2];
++
++struct outsider_args { uint64_t token; uint64_t *args; };
++static void *outsider(void *arg) {
++    struct outsider_args *a = arg;
++    uint64_t ignored;
++    assert(!thread_start(a->args));
++    assert(thread_wait(a->token, 0) == -1);
++    assert(!thread_join(a->token, &ignored));
++    assert(thread_join_all() == UINT64_MAX);
++    return NULL;
++}
++
++int main(void) {
++    thread_init();
++    assert(thread_count() == 0);
++    uint64_t token[64], result, previous = 0;
++    uint64_t a[4] = {(uintptr_t)words, 10000, 2, UINT64_MAX};
++    uint64_t b[4] = {(uintptr_t)words, 10000, 3, UINT64_C(0x8000000000000000)};
++    token[0] = thread_start(a);
++    token[1] = thread_start(b);
++    assert(token[0] && token[1] > token[0]);
++    assert(thread_count() == 2);
++    assert(thread_wait(token[0], 0) == 0);
++    assert(thread_wait(token[1], 1) == 0);
++
++    /* Registry lifecycle may not be invoked from another thread. */
++    struct outsider_args other = {token[0], a};
++    pthread_t outside;
++    assert(!pthread_create(&outside, NULL, outsider, &other));
++    assert(!pthread_join(outside, NULL));
++    assert(thread_count() == 2);
++
++    atomic_store(&words[0], 1);
++    assert(thread_wait(token[0], UINT32_MAX) == 1);
++    assert(thread_wait(token[0], 0) == 1);
++    assert(thread_join(token[0], &result) && result == a[3]);
++    assert(thread_join(token[1], &result) && result == b[3]);
++    assert(atomic_load(&words[1]) == 50000);
++    assert(thread_count() == 0 && atomic_load(&open_handles) == 0);
++    assert(!thread_join(token[0], &result));
++    assert(thread_wait(token[1], 0) == -1);
++    assert(thread_wait(0, 0) == -1);
++    previous = token[1];
++
++    /* Completed workers remain live until joined. Reuse all slots repeatedly,
++       proving identity, capacity, close-once and monotonic tokens. */
++    a[1] = 0;
++    for (unsigned batch = 0; batch < 8; ++batch) {
++        uint64_t stale = previous;
++        for (unsigned i = 0; i < 64; ++i) {
++            a[3] = UINT64_MAX - (batch * 64 + i);
++            token[i] = thread_start(a);
++            assert(token[i] > previous);
++            previous = token[i];
++        }
++        assert(thread_count() == 64 && atomic_load(&open_handles) == 64);
++        assert(!thread_start(a));
++        assert(thread_wait(stale, 0) == -1);
++        /* Join out of allocation order; verify full payloads. */
++        for (unsigned i = 64; i > 32; --i) {
++            assert(thread_join(token[i-1], &result));
++            assert(result == UINT64_MAX - (batch * 64 + i-1));
++        }
++        assert(thread_count() == 32);
++        assert(thread_join_all() == 32);
++        assert(thread_count() == 0 && atomic_load(&open_handles) == 0);
++        assert(thread_join_all() == 0);
++    }
++    int fd[2], status;
++    assert(!pipe(fd));
++    pid_t child = fork();
++    assert(child >= 0);
++    if (!child) {
++        close(fd[0]);
++        assert(dup2(fd[1], STDOUT_FILENO) == STDOUT_FILENO);
++        close(fd[1]);
++        thread_fatal_probe();
++        _exit(99);
++    }
++    close(fd[1]);
++    char message[128] = {0};
++    size_t used = 0;
++    for (;;) {
++        assert(used < sizeof(message) - 1);
++        ssize_t n = read(fd[0], message+used, sizeof(message)-used-1);
++        assert(n >= 0);
++        if (!n) break;
++        used += (size_t)n;
++    }
++    close(fd[0]);
++    assert(waitpid(child, &status, 0) == child);
++    assert(WIFEXITED(status) && WEXITSTATUS(status) == 2);
++    assert(!strcmp(message, "STL runtime error: probe\r\n"));
++    puts("PASS 514 real worker lifecycles, 20000 atomic adds, wait/identity/owner/limit checks and Win64 failure-call ABI");
++    return 0;
++}
+diff --git a/tests/NativeThreads.expected.txt b/tests/NativeThreads.expected.txt
+new file mode 100644
+index 0000000..9526cb0
+--- /dev/null
++++ b/tests/NativeThreads.expected.txt
+@@ -0,0 +1,23 @@
++0
++2
++0
++0
++3
++1
++1
++18446744073709551615
++9223372036854775808
++5000
++0
++1
++1
++1
++1
++0
++18446744073709551615
++1
++11
++2
++0
++0
++0
+diff --git a/tests/NativeThreads.stl b/tests/NativeThreads.stl
+new file mode 100644
+index 0000000..1a7e828
+--- /dev/null
++++ b/tests/NativeThreads.stl
+@@ -0,0 +1,81 @@
++// Shared words are allocated by the owner and live until every join.
++function increment(gate n delta tag) {
++    while atomicLoad64(gate) == uint64 0 {
++        cpuPause()
++    }
++    counter = gate + uint64 8
++    i = uint64 0
++    while i < n {
++        atomicFetchAdd64(counter delta)
++        i = i + uint64 1
++    }
++    return tag
++}
++
++function launch(gate n delta tag) {
++    return threadStart("increment" gate n delta tag)
++}
++
++function identify(gate) {
++    while atomicLoad64(gate) == uint64 0 {
++        cpuPause()
++    }
++    return uint64 threadId()
++}
++
++function zeroArgs() {
++    return uint64 18446744073709551615
++}
++
++function combine(a b c d) {
++    return a + b * c + d
++}
++
++writeln threadCount()
++p = memAlloc(16)
++q = ptrCheckedIndex(p 1 8)
++first = launch(p uint64 1000 uint64 2 uint64 18446744073709551615)
++second = threadStart("increment" p uint64 1000 uint64 3 uint64 9223372036854775808)
++writeln threadCount()
++writeln threadReady(first)
++writeln threadWait(second 1)
++
++// Run managed allocation / collection while the rootless workers exist.
++arr = newArray(1 2 3)
++gcCollect()
++writeln len(arr)
++atomicStore64(p 1)
++writeln threadWait(first uint32 4294967295)
++writeln threadReady(first)
++writeln threadJoin(first)
++writeln threadJoin(second)
++writeln atomicLoad64(q)
++writeln threadCount()
++writeln memLiveCount()
++
++// Dedicated native thread IDs differ from the owner's and from each other.
++atomicStore64(p 0)
++owner = threadId()
++t1 = threadStart("identify" p)
++t2 = threadStart("identify" p)
++atomicStore64(p 1)
++id1 = threadJoin(t1)
++id2 = threadJoin(t2)
++writeln id1 != id2
++writeln id1 != owner
++writeln id2 != owner
++memFree(p)
++writeln memLiveCount()
++
++// Exact payload, slot reuse without token reuse, four arguments and zero args.
++a = threadStart("zeroArgs")
++writeln threadJoin(a)
++b = threadStart("combine" 1 2 3 4)
++writeln b > a
++writeln threadJoin(b)
++c = threadStart("zeroArgs")
++d = threadStart("zeroArgs")
++writeln threadJoinAll()
++writeln threadCount()
++writeln threadJoinAll()
++writeln threadSleep(0)
+diff --git a/tests/NativeThreadsSmoke.ps1 b/tests/NativeThreadsSmoke.ps1
+new file mode 100644
+index 0000000..608a85f
+--- /dev/null
++++ b/tests/NativeThreadsSmoke.ps1
+@@ -0,0 +1,104 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-native-threads-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(30000)) { throw 'Native thread test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = $out.Result.Trim() -replace "`r`n","`n"
++        if ($p.ExitCode -ne $exitCode -or ($exitCode -eq 0 -and $actual -cne $expected) -or
++            ($exitCode -ne 0 -and !$actual.Contains($expected))) {
++            throw "Expected exit=$exitCode, output=$expected; got exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++function Test-Rejected([string]$bad) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $failed = $false
++    try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++    catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++        $failed = $true
++    }
++    if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
++}
++
++try {
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeThreads.stl')
++    $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeThreads.expected.txt')).Trim() -replace "`r`n","`n"
++    Test-Run $source $expected
++    Write-Host 'PASS dedicated threads, wait, exact results, owner GC, atomic sharing and token reuse'
++
++    $worker = 'function worker() { return uint64 7 } '
++    Test-Run ($worker + 'i=0 while i<64 { threadStart("worker") i=i+1 } writeln threadCount() writeln threadJoinAll() writeln threadCount()') "64`n64`n0"
++    Test-Run ($worker + 'i=0 while i<65 { threadStart("worker") i=i+1 }') 'limit of 64 unjoined workers' 2
++    Test-Run ($worker + 'a=threadStart("worker") threadJoin(a) threadJoin(a)') 'invalid or consumed token' 2
++    Test-Run ($worker + 'a=threadStart("worker") threadJoin(a) b=threadStart("worker") threadReady(a)') 'invalid or consumed token' 2
++    Test-Run ($worker + 'a=threadStart("worker") threadJoinAll() threadWait(a 0)') 'invalid or consumed token' 2
++    Test-Run 'threadJoin(0)' 'invalid or consumed token' 2
++    Test-Run 'threadReady(uint64 18446744073709551615)' 'invalid or consumed token' 2
++    Test-Run 'threadSleep(60001)' 'milliseconds must be 0..60000' 2
++    Test-Run ($worker + 'a=threadStart("worker") threadWait(a uint64 4294967296)') 'integer overflow' 2
++    Test-Run ($worker + 'a=threadStart("worker") threadWait(a int32 -1)') 'integer overflow' 2
++
++    # A deliberately delayed worker failure also tests normal-main auto-join:
++    # if main returned without waiting, the worker could never report it.
++    Test-Run 'function broken() { threadSleep(150) atomicLoad64(0) return uint64 0 } threadStart("broken")' 'atomic: null address' 2
++    Write-Host 'PASS limit, cleanup, stale token rejection, guards and automatic shutdown wait'
++
++    foreach ($bad in @(
++        'threadStart()', 'threadStart("missing")', 'threadStart("missing" 1 2 3 4 5)',
++        ($worker + 'name="worker" threadStart(name)'), ($worker + 'writeln threadStart("worker" 1)'),
++        'threadJoin()', 'threadWait(1)', 'threadReady(1 2)', 'threadId(0)', 'threadCount(1)',
++        'threadSleep(float32 2)',
++        'function worker() { return 1 } threadStart("worker")',
++        'function worker() { if 1 { return uint64 1 } } threadStart("worker")',
++        'function worker(x) { return x } threadStart("worker" "text")',
++        'function worker(x) { writeln x return x } threadStart("worker" 1)',
++        'function worker(x) { memAlloc(8) return x } threadStart("worker" 1)',
++        'function worker(x) { memFree(x) return x } threadStart("worker" 1)',
++        'function worker(x) { gcCollect() return x } threadStart("worker" 1)',
++        'function worker(x) { threadCount() return x } threadStart("worker" 1)',
++        'function worker(x) { threadStart("worker" x) return x } threadStart("worker" 1)',
++        'function inner(x) { return x } function worker(x) { return inner(x) } threadStart("worker" 1)',
++        'function worker(x) { a = newArray(1 2) return x } threadStart("worker" 1)',
++        'function worker(x) { return uint64 "text" } threadStart("worker" 1)',
++        'function worker(x) { threadSleep(0) return x } writeln parallelPair("worker" 1 2)',
++        'function threadStart(x) { return x }',
++        'extern("threadJoin" "kernel32.dll" "GetTickCount64" "uint64")'
++    )) { Test-Rejected $bad }
++    foreach ($snippet in @('threadStart("worker")', 'threadCount()', 'writeln threadId()', 'threadSleep(0)')) {
++        $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@($snippet,$root,'<main>',$false))
++        if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
++            throw "Interpreter accepted native-only thread intrinsic: $snippet"
++        }
++    }
++    Write-Host 'PASS worker isolation, exact interface, reserved names and interpreter rejection'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }
+diff --git a/tests/RunNativeValidation.ps1 b/tests/RunNativeValidation.ps1
+index 96bf24c..4e9c61a 100644
+--- a/tests/RunNativeValidation.ps1
++++ b/tests/RunNativeValidation.ps1
+@@ -66,6 +66,7 @@ try {
+     $results += Invoke-Suite 'composite-layouts' (Join-Path $PSScriptRoot 'NativeCompositeLayoutsSmoke.ps1') ''
+     $results += Invoke-Suite 'tracked-memory' (Join-Path $PSScriptRoot 'NativeTrackedMemorySmoke.ps1') ''
+     $results += Invoke-Suite 'atomic-words' (Join-Path $PSScriptRoot 'NativeAtomicWordsSmoke.ps1') ''
++    $results += Invoke-Suite 'native-threads' (Join-Path $PSScriptRoot 'NativeThreadsSmoke.ps1') ''
+     if ($AggregateFixture) {
+         $fixture = (Resolve-Path -LiteralPath $AggregateFixture).Path
+         $results += Invoke-Suite 'aggregate-abi' (Join-Path $PSScriptRoot 'NativeAggregateABISmoke.ps1') (' -FixtureDll "' + $fixture + '"')

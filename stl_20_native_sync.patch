@@ -1,0 +1,1472 @@
+diff --git a/ROADMAP.md b/ROADMAP.md
+index 31a6060..daf8cda 100644
+--- a/ROADMAP.md
++++ b/ROADMAP.md
+@@ -45,3 +45,15 @@
+ - Розширено загальний запуск регресій. Потрібна перевірка на Windows x64
+   після звичайного збирання; ізольовані тести машинних послідовностей не є
+   підтвердженням повної інтеграції. Етап 0.2 не вважається завершеним.
++
++## Синхронізація потоків (0.3, патч 20)
++- Додано події, семафори та рекурсивні м'ютекси Win32 із тайм-аутом,
++  статусом покинутого м'ютекса, окремим реєстром токенів (64 об'єкти)
++  і автоматичним очищенням після приєднання потоків.
++- Додано точний uint64 лічильник часу й частоту (QueryPerformanceCounter/
++  QueryPerformanceFrequency). Нові функції доступні в Native x64.
++- Закріплено безпечне керування життєвим циклом тільки власником після
++  приєднання всіх потоків. Потокобезпечний GC, алокатор та загальний
++  виклик функцій із робочих потоків залишаються майбутніми задачами.
++- Новий набір NativeSyncSmoke та окрема ABI-перевірка; потрібен запуск
++  регресій на Windows. Етап 0.3 ще не завершено.
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 3f5e588..d1a82a1 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -339,8 +339,42 @@ namespace STL.Compiler.Native
+ 
+         private readonly Dictionary<string, X64Emitter.Label> threadEntries =
+             new Dictionary<string, X64Emitter.Label>(StringComparer.Ordinal);
+-        private bool threadApiUsed, threadLifecycleUsed;
++        private bool threadApiUsed, threadLifecycleUsed, syncApiUsed, clockApiUsed;
+         private ForeignSignature threadCreate, threadWait, threadClose, threadGetId, threadSleep;
++        private ForeignSignature syncCreateEvent, syncSetEvent, syncResetEvent, syncCreateSemaphore,
++            syncReleaseSemaphore, syncCreateMutex, syncReleaseMutex, clockCounter, clockFrequency;
++
++        private static bool IsSyncIntrinsic(string name)
++        {
++            switch (name)
++            {
++                case "eventCreate": case "eventSet": case "eventReset":
++                case "semaphoreCreate": case "semaphoreRelease":
++                case "mutexCreate": case "mutexRelease":
++                case "syncWait": case "syncPoll": case "syncClose": case "syncCount": case "syncCloseAll":
++                    return true;
++                default: return false;
++            }
++        }
++
++        private static bool IsClockIntrinsic(string name)
++        { return name == "clockTicks" || name == "clockFrequency"; }
++
++        private static ValueKind SyncResultKind(string name, int count)
++        {
++            int arity = name == "eventCreate" || name == "semaphoreCreate" ||
++                name == "semaphoreRelease" || name == "syncWait" ? 2 :
++                name == "mutexCreate" || name == "syncCount" || name == "syncCloseAll" ? 0 : 1;
++            if (count != arity) throw BuiltinArity(name, arity);
++            switch (name)
++            {
++                case "eventCreate": case "semaphoreCreate": case "mutexCreate":
++                case "syncCount": case "syncCloseAll": return ValueKind.uint64;
++                case "syncWait": case "syncPoll": return ValueKind.uint8;
++                case "semaphoreRelease": return ValueKind.uint32;
++                default: return ValueKind.uint1;
++            }
++        }
+ 
+         private static bool IsThreadIntrinsic(string name)
+         {
+@@ -410,13 +444,30 @@ namespace STL.Compiler.Native
+ 
+         private void PrepareThreadImports()
+         {
+-            if (!threadApiUsed) return;
+-            threadGetId = ThreadImport("kernel32.dll", "GetCurrentThreadId");
+-            threadSleep = ThreadImport("kernel32.dll", "Sleep");
+-            if (!threadLifecycleUsed) return;
+-            threadCreate = ThreadImport("kernel32.dll", "CreateThread");
+-            threadWait = ThreadImport("kernel32.dll", "WaitForSingleObject");
+-            threadClose = ThreadImport("kernel32.dll", "CloseHandle");
++            if (threadApiUsed || syncApiUsed)
++                threadGetId = ThreadImport("kernel32.dll", "GetCurrentThreadId");
++            if (threadApiUsed) threadSleep = ThreadImport("kernel32.dll", "Sleep");
++            if (threadLifecycleUsed) threadCreate = ThreadImport("kernel32.dll", "CreateThread");
++            if (threadLifecycleUsed || syncApiUsed)
++            {
++                threadWait = ThreadImport("kernel32.dll", "WaitForSingleObject");
++                threadClose = ThreadImport("kernel32.dll", "CloseHandle");
++            }
++            if (syncApiUsed)
++            {
++                syncCreateEvent = ThreadImport("kernel32.dll", "CreateEventW");
++                syncSetEvent = ThreadImport("kernel32.dll", "SetEvent");
++                syncResetEvent = ThreadImport("kernel32.dll", "ResetEvent");
++                syncCreateSemaphore = ThreadImport("kernel32.dll", "CreateSemaphoreW");
++                syncReleaseSemaphore = ThreadImport("kernel32.dll", "ReleaseSemaphore");
++                syncCreateMutex = ThreadImport("kernel32.dll", "CreateMutexW");
++                syncReleaseMutex = ThreadImport("kernel32.dll", "ReleaseMutex");
++            }
++            if (clockApiUsed)
++            {
++                clockCounter = ThreadImport("kernel32.dll", "QueryPerformanceCounter");
++                clockFrequency = ThreadImport("kernel32.dll", "QueryPerformanceFrequency");
++            }
+             // Dedicated workers make no CRT calls, even on a checked failure.
+             // Keep their fatal diagnostic on a Win32-only path.
+             if (threadEntries.Count != 0)
+@@ -703,12 +754,13 @@ namespace STL.Compiler.Native
+             PrepareParallelImports();
+             PrepareThreadImports();
+             var foreignImports = emitter.PrepareForeignImports(foreignOrder);
+-            if (threadLifecycleUsed) emitter.InitializeNativeThreads(threadGetId);
++            if (threadLifecycleUsed || syncApiUsed) emitter.InitializeNativeThreads(threadGetId);
+             foreach (Statement child in root.NativeStatements)
+                 if (!(child is FunctionDefineStatement)) EmitStatement(child);
+             // Structured normal shutdown: no background worker can outlive
+             // the STL process's normal main path. Errors still terminate.
+             if (threadLifecycleUsed) emitter.MachineThreadJoinAll(threadGetId);
++            if (syncApiUsed) emitter.MachineSyncCloseAll(threadGetId);
+             emitter.EndFrame(true);
+             foreach (FunctionInfo info in functionOrder) EmitFunction(info);
+             foreach (var callback in callbackEntries)
+@@ -743,6 +795,7 @@ namespace STL.Compiler.Native
+                 emitter.EmitNativeThreadEntry(worker.Value, info.Entry);
+             }
+             if (threadLifecycleUsed) emitter.EmitNativeThreadRuntime(threadWait, threadClose);
++            if (syncApiUsed) emitter.EmitSyncRuntime(threadClose);
+             emitter.EmitHeapRuntime();
+             return foreignImports;
+         }
+@@ -904,7 +957,9 @@ namespace STL.Compiler.Native
+         private static bool IsNativeThreadWorkerIntrinsic(string name)
+         {
+             if (name == "threadId" || name == "threadSleep" || name == "atomicFence" ||
+-                name == "cpuPause" || name == "nativeRdtsc") return true;
++                name == "cpuPause" || name == "nativeRdtsc" || IsClockIntrinsic(name) ||
++                name == "syncWait" || name == "syncPoll" || name == "eventSet" || name == "eventReset" ||
++                name == "semaphoreRelease" || name == "mutexRelease") return true;
+             string operation; int width, arity;
+             return TryFixedWordIntrinsic(name, out operation, out width, out arity);
+         }
+@@ -1287,6 +1342,17 @@ namespace STL.Compiler.Native
+                     return ArrayMemoryKind(call.NativeName, args, known && types.Length != 0 ? (ValueKind?)types[0] : null);
+                 if (IsThreadIntrinsic(call.NativeName))
+                     return InferThreadIntrinsic(call);
++                if (IsSyncIntrinsic(call.NativeName))
++                {
++                    syncApiUsed = true;
++                    return SyncResultKind(call.NativeName, args.Count);
++                }
++                if (IsClockIntrinsic(call.NativeName))
++                {
++                    if (args.Count != 0) throw BuiltinArity(call.NativeName, 0);
++                    clockApiUsed = true;
++                    return ValueKind.uint64;
++                }
+                 if (IsMachineIntrinsic(call.NativeName))
+                     return MachineResultKind(call.NativeName, args.Count);
+                 FunctionDefineStatement definition;
+@@ -2125,7 +2191,8 @@ namespace STL.Compiler.Native
+         internal static bool IsMachineIntrinsic(string name)
+         {
+             if (name.StartsWith(":", StringComparison.Ordinal) || IsArrayMemoryIntrinsic(name) ||
+-                IsRawStructureIntrinsic(name) || IsThreadIntrinsic(name)) return true;
++                IsRawStructureIntrinsic(name) || IsThreadIntrinsic(name) || IsSyncIntrinsic(name) ||
++                IsClockIntrinsic(name)) return true;
+             bool store, bigEndian; ValueKind kind;
+             if (TryMemoryAccess(name, out store, out kind, out bigEndian)) return true;
+             string operation; int width, arity;
+@@ -2205,6 +2272,53 @@ namespace STL.Compiler.Native
+             ConvertInteger(source, target, false, context);
+         }
+ 
++        private ValueKind EmitSyncIntrinsic(FunctionalExpression call)
++        {
++            string name = call.NativeName;
++            var args = call.NativeArguments;
++            ValueKind result = SyncResultKind(name, args.Count);
++            if (name == "mutexCreate")
++                emitter.MachineSyncCreate(3, -1, -1, threadGetId, syncCreateMutex);
++            else if (name == "eventCreate" || name == "semaphoreCreate")
++            {
++                bool isEvent = name == "eventCreate";
++                ValueKind kind = isEvent ? ValueKind.uint1 : ValueKind.uint32;
++                MachineArgument(args[0], kind, name);
++                int first = emitter.NewSlot(); emitter.StoreSlot(first);
++                MachineArgument(args[1], kind, name);
++                int second = emitter.NewSlot(); emitter.StoreSlot(second);
++                emitter.MachineSyncCreate(isEvent ? 1 : 2, first, second, threadGetId,
++                    isEvent ? syncCreateEvent : syncCreateSemaphore);
++            }
++            else if (name == "syncCloseAll") emitter.MachineSyncCloseAll(threadGetId);
++            else if (name == "syncCount") emitter.MachineSyncCount(threadGetId);
++            else
++            {
++                MachineArgument(args[0], ValueKind.uint64, name);
++                int token = emitter.NewSlot(); emitter.StoreSlot(token);
++                if (name == "syncClose") emitter.MachineSyncClose(token, threadGetId);
++                else if (name == "syncWait" || name == "syncPoll")
++                {
++                    int timeout = -1;
++                    if (name == "syncWait")
++                    {
++                        MachineArgument(args[1], ValueKind.uint32, name);
++                        timeout = emitter.NewSlot(); emitter.StoreSlot(timeout);
++                    }
++                    emitter.MachineSyncWait(token, timeout, threadWait);
++                }
++                else if (name == "semaphoreRelease")
++                {
++                    MachineArgument(args[1], ValueKind.uint32, name);
++                    int amount = emitter.NewSlot(); emitter.StoreSlot(amount);
++                    emitter.MachineSemaphoreRelease(token, amount, syncReleaseSemaphore);
++                }
++                else if (name == "mutexRelease") emitter.MachineSyncSignal(token, 3, syncReleaseMutex);
++                else emitter.MachineSyncSignal(token, 1, name == "eventSet" ? syncSetEvent : syncResetEvent);
++            }
++            return result;
++        }
++
+         private ValueKind EmitThreadIntrinsic(FunctionalExpression call)
+         {
+             string name = call.NativeName;
+@@ -2255,6 +2369,14 @@ namespace STL.Compiler.Native
+             if (IsRawStructureIntrinsic(name)) return EmitRawStructureIntrinsic(call);
+             if (IsArrayMemoryIntrinsic(name)) return EmitArrayMemoryIntrinsic(call);
+             if (IsThreadIntrinsic(name)) return EmitThreadIntrinsic(call);
++            if (IsSyncIntrinsic(name)) return EmitSyncIntrinsic(call);
++            if (IsClockIntrinsic(name))
++            {
++                if (args.Count != 0) throw BuiltinArity(name, 0);
++                emitter.MachinePerformanceClock(name == "clockFrequency" ? clockFrequency : clockCounter,
++                    name == "clockFrequency");
++                return ValueKind.uint64;
++            }
+             ValueKind result = MachineResultKind(name, args.Count);
+             if (name.StartsWith(":", StringComparison.Ordinal))
+             {
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 77a2b10..e5cabbb 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -71,6 +71,23 @@ namespace STL.Compiler.Native
+             return threadRegistry;
+         }
+ 
++        // Synchronization records are stable while any dedicated worker
++        // remains unjoined. The high token bit separates them from threads.
++        // Header: low-63-bit sequence, live count. Slot: token, handle, kind,
++        // reserved (32 bytes), with kind 1=event, 2=semaphore, 3=mutex.
++        private const int SyncCapacity = 64, SyncSlotSize = 32, SyncHeaderSize = 16;
++        private int syncRegistry = -1;
++        private readonly Label syncFind = new Label();
++        private readonly Label syncCloseSlot = new Label();
++        private readonly Label syncCloseAll = new Label();
++
++        private int SyncRegistry()
++        {
++            if (syncRegistry < 0)
++                syncRegistry = ReserveData(new byte[SyncHeaderSize + SyncCapacity * SyncSlotSize], 16);
++            return syncRegistry;
++        }
++
+         private const int SlotBase = 112; // 12 outgoing ABI slots + 16-byte root frame header
+         private readonly List<Frame> frames = new List<Frame>();
+         internal int ForeignIatStart { get; private set; }
+@@ -2205,7 +2222,8 @@ namespace STL.Compiler.Native
+             // Never recycle a token (even if the same static slot is reused).
+             Emit(0x48, 0x8B, 0x05); DataReference(registry + 8);
+             Emit(0x48, 0xFF, 0xC0);
+-            RuntimeCheck(0x85, "thread: token space exhausted");
++            Emit(0x48, 0x85, 0xC0);
++            RuntimeCheck(0x8F, "thread: token space exhausted"); // positive, high bit reserved by sync
+             Emit(0x48, 0x89, 0x05); DataReference(registry + 8);
+             Emit(0x48, 0x89, 0x41, 0x28); // publish nonzero slot token
+             // HANDLE CreateThread(NULL,0,entry,context,0,NULL).
+@@ -2338,6 +2356,215 @@ namespace STL.Compiler.Native
+             LoadSlot(joined); EndFrame(false);
+         }
+ 
++        // Mutations belong to the thread owner and are only allowed when
++        // every dedicated worker has been joined (including finished ones).
++        // Thus no other supported caller can race a table mutation or close.
++        private void CheckSyncMutation(ForeignSignature id)
++        {
++            CheckThreadOwner(id);
++            Emit(0x48, 0x8B, 0x05); DataReference(ThreadRegistry() + 16);
++            Emit(0x48, 0x85, 0xC0);
++            RuntimeCheck(0x84, "sync: create/close requires all threads joined");
++        }
++
++        public void MachineSyncCreate(int kind, int first, int second, ForeignSignature id, ForeignSignature create)
++        {
++            CheckSyncMutation(id);
++            if (kind == 2)
++            {
++                LoadSlot(second); ValueToRax();
++                CheckRaxNonzero("semaphoreCreate: maximum must be positive");
++                CompareRaxConstant(2147483647UL);
++                RuntimeCheck(0x86, "semaphoreCreate: maximum exceeds LONG");
++                LoadSlot(first); ValueToRax();
++                Emit(0x48, 0x3B, 0x84, 0x24); Int32(second);
++                RuntimeCheck(0x86, "semaphoreCreate: initial exceeds maximum");
++            }
++            int registry = SyncRegistry();
++            Emit(0x48, 0x8D, 0x05); DataReference(registry + SyncHeaderSize);
++            Emit(0xBA); Int32(SyncCapacity);
++            var scan = new Label(); var found = new Label();
++            Mark(scan);
++            Emit(0x48, 0x83, 0x38, 0x00); // cmp qword [rax],0
++            JumpCondition(0x84, found);
++            Emit(0x48, 0x83, 0xC0, SyncSlotSize);
++            Emit(0xFF, 0xCA); JumpCondition(0x85, scan);
++            RuntimeFailure("sync: limit of 64 live objects exceeded");
++            Mark(found);
++            int context = SaveRax();
++            LoadPointerRcx(context);
++            Emit(0x48, 0xC7, 0x41, 0x10); Int32(kind);
++
++            // Allocate an opaque high-bit-tagged token, without wrap/reuse.
++            Emit(0x48, 0x8B, 0x05); DataReference(registry);
++            Emit(0x48, 0xFF, 0xC0, 0x48, 0x85, 0xC0);
++            RuntimeCheck(0x8F, "sync: token space exhausted");
++            Emit(0x48, 0x89, 0x05); DataReference(registry);
++            Emit(0x48, 0x0F, 0xBA, 0xE8, 0x3F); // bts rax,63
++            Emit(0x48, 0x89, 0x01); // slot token
++
++            // Unnamed, noninheritable, process-local Win32 objects.
++            // CreateEventW(NULL, manualReset, initialState, NULL)
++            // CreateSemaphoreW(NULL, initial, max, NULL)
++            // CreateMutexW(NULL, FALSE, NULL)
++            Emit(0x31, 0xC9);
++            if (kind == 3) Emit(0x31, 0xD2, 0x45, 0x31, 0xC0);
++            else { LoadPointerRdx(first); LoadR8(second); }
++            Emit(0x45, 0x31, 0xC9);
++            CallImport(create.IatOffset);
++            CheckRaxNonzero("sync: Win32 object creation failed");
++            LoadPointerRcx(context);
++            Emit(0x48, 0x89, 0x41, 0x08); // slot handle
++            Emit(0x48, 0xFF, 0x05); DataReference(registry + 8);
++            Emit(0x48, 0x8B, 0x01); RaxToValue();
++        }
++
++        // The shared lookup routine never fails through the CRT. By
++        // returning zero on a miss, the caller emits a guard appropriate
++        // to its frame (Win32-only diagnostic inside dedicated workers).
++        private void LoadSyncObject(int token, int expectedKind)
++        {
++            LoadPointerRcx(token); CallRaw(syncFind);
++            CheckRaxNonzero("sync: invalid or closed token");
++            if (expectedKind != 0)
++            {
++                Emit(0x48, 0x83, 0x78, 0x10, (byte)expectedKind);
++                RuntimeCheck(0x84, "sync: incompatible object kind");
++            }
++        }
++
++        public void MachineSyncWait(int token, int timeout, ForeignSignature wait)
++        {
++            LoadSyncObject(token, 0);
++            Emit(0x48, 0x8B, 0x48, 0x08); // rcx = OS handle
++            if (timeout < 0) Emit(0x31, 0xD2);
++            else LoadPointerRdx(timeout);
++            CallImport(wait.IatOffset);
++            var signaled = new Label(); var timedOut = new Label(); var done = new Label();
++            Emit(0x85, 0xC0); JumpCondition(0x84, signaled); // WAIT_OBJECT_0
++            Emit(0x3D); Int32(258); JumpCondition(0x84, timedOut); // WAIT_TIMEOUT
++            Emit(0x3D); Int32(128); // WAIT_ABANDONED (mutex acquired)
++            RuntimeCheck(0x84, "sync: WaitForSingleObject failed");
++            LoadInteger(2); Jump(done);
++            Mark(signaled); LoadInteger(1); Jump(done);
++            Mark(timedOut); LoadInteger(0);
++            Mark(done);
++        }
++
++        public void MachineSyncSignal(int token, int kind, ForeignSignature signal)
++        {
++            LoadSyncObject(token, kind);
++            Emit(0x48, 0x8B, 0x48, 0x08);
++            CallImport(signal.IatOffset);
++            CheckEaxNonzero(kind == 3 ? "mutexRelease: caller does not own mutex or Win32 failure" :
++                "event: SetEvent/ResetEvent failed");
++            LoadInteger(1);
++        }
++
++        public void MachineSemaphoreRelease(int token, int amount, ForeignSignature release)
++        {
++            LoadSlot(amount); ValueToRax();
++            CheckRaxNonzero("semaphoreRelease: count must be positive");
++            CompareRaxConstant(2147483647UL);
++            RuntimeCheck(0x86, "semaphoreRelease: count exceeds LONG");
++            LoadSyncObject(token, 2);
++            Emit(0x48, 0x8B, 0x48, 0x08);
++            LoadPointerRdx(amount);
++            int previous = NewSlot();
++            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(previous); // r8 = LONG*
++            CallImport(release.IatOffset);
++            CheckEaxNonzero("semaphoreRelease: maximum exceeded or Win32 failure");
++            Emit(0x8B, 0x84, 0x24); Int32(previous); // zero-extend LONG result
++            RaxToValue();
++        }
++
++        public void MachineSyncClose(int token, ForeignSignature id)
++        {
++            CheckSyncMutation(id);
++            LoadSyncObject(token, 0);
++            Emit(0x48, 0x89, 0xC1); CallRaw(syncCloseSlot);
++            LoadInteger(1);
++        }
++
++        public void MachineSyncCloseAll(ForeignSignature id)
++        {
++            CheckSyncMutation(id);
++            CallRaw(syncCloseAll);
++        }
++
++        public void MachineSyncCount(ForeignSignature id)
++        {
++            CheckThreadOwner(id);
++            Emit(0x48, 0x8B, 0x05); DataReference(SyncRegistry() + 8);
++            RaxToValue();
++        }
++
++        public void MachinePerformanceClock(ForeignSignature query, bool frequency)
++        {
++            int word = NewSlot();
++            Emit(0x48, 0x8D, 0x8C, 0x24); Int32(word); // LARGE_INTEGER*
++            CallImport(query.IatOffset);
++            CheckEaxNonzero("clock: QueryPerformanceCounter/Frequency failed");
++            LoadSlot(word); ValueToRax();
++            Emit(0x48, 0x85, 0xC0);
++            RuntimeCheck(frequency ? (byte)0x8F : (byte)0x89, "clock: counter/frequency out of range");
++            RaxToValue();
++        }
++
++        public void EmitSyncRuntime(ForeignSignature close)
++        {
++            int registry = SyncRegistry();
++
++            // Immutable during dedicated workers' lifetime: RCX=token,
++            // RAX=slot or zero. No allocation, no imports, no failure calls.
++            Mark(syncFind); BeginFrame(false);
++            var scan = new Label(); var found = new Label(); var miss = new Label();
++            Emit(0x48, 0x85, 0xC9); JumpCondition(0x89, miss); // require high bit
++            Emit(0x48, 0x8D, 0x05); DataReference(registry + SyncHeaderSize);
++            Emit(0xBA); Int32(SyncCapacity);
++            Mark(scan);
++            Emit(0x48, 0x39, 0x08); // cmp [rax],rcx
++            JumpCondition(0x84, found);
++            Emit(0x48, 0x83, 0xC0, SyncSlotSize);
++            Emit(0xFF, 0xCA); JumpCondition(0x85, scan);
++            Mark(miss); Emit(0x31, 0xC0);
++            Mark(found); EndFrame(false);
++
++            // Owner-only, after all workers joined. Each handle closes once.
++            Mark(syncCloseSlot); BeginFrame(false);
++            int context = NewSlot();
++            Emit(0x48, 0x89, 0x8C, 0x24); Int32(context);
++            Emit(0x48, 0x8B, 0x49, 0x08);
++            CallImport(close.IatOffset);
++            CheckEaxNonzero("sync: CloseHandle failed");
++            LoadPointerRcx(context);
++            Emit(0x48, 0xC7, 0x01); Int32(0);
++            Emit(0x48, 0xC7, 0x41, 0x08); Int32(0);
++            Emit(0x48, 0xC7, 0x41, 0x10); Int32(0);
++            Emit(0x48, 0xFF, 0x0D); DataReference(registry + 8);
++            EndFrame(false);
++
++            Mark(syncCloseAll); BeginFrame(false);
++            Emit(0x48, 0x8D, 0x05); DataReference(registry + SyncHeaderSize);
++            int cursor = SaveRax();
++            LoadInteger(SyncCapacity);
++            int remaining = NewSlot(); StoreSlot(remaining);
++            LoadInteger(0);
++            int closed = NewSlot(); StoreSlot(closed);
++            var next = new Label(); var skip = new Label();
++            Mark(next);
++            LoadPointerRcx(cursor);
++            Emit(0x48, 0x83, 0x39, 0x00);
++            JumpCondition(0x84, skip);
++            CallRaw(syncCloseSlot);
++            Emit(0x48, 0xFF, 0x84, 0x24); Int32(closed);
++            Mark(skip);
++            Emit(0x48, 0x83, 0x84, 0x24); Int32(cursor); Emit(SyncSlotSize);
++            Emit(0x48, 0xFF, 0x8C, 0x24); Int32(remaining);
++            JumpCondition(0x85, next);
++            LoadSlot(closed); EndFrame(false);
++        }
++
+         // Use the process's default Windows thread pool. The work object is
+         // scoped to this invocation; the OS owns and can reuse worker threads.
+         private void CreateParallelWork(Label thunk, ForeignSignature create, int context, int work)
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index a7815c8..a6334e4 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -66,7 +66,7 @@ namespace STL.Editor
+         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount threadStart threadWait threadReady threadJoin threadJoinAll threadCount threadId threadSleep atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount threadStart threadWait threadReady threadJoin threadJoinAll threadCount threadId threadSleep eventCreate eventSet eventReset semaphoreCreate semaphoreRelease mutexCreate mutexRelease syncWait syncPoll syncClose syncCount syncCloseAll clockTicks clockFrequency atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+diff --git a/docs/STL-NATIVE-SYNC.md b/docs/STL-NATIVE-SYNC.md
+new file mode 100644
+index 0000000..3e5b74e
+--- /dev/null
++++ b/docs/STL-NATIVE-SYNC.md
+@@ -0,0 +1,158 @@
++# STL Native — synchronization and performance clocks (patch 20)
++
++Apply after patch 19. These are native Windows x64 intrinsics, not
++interpreter emulations, and require no added STL DLL.
++
++## API
++
++| Intrinsic | Result and meaning |
++| --- | --- |
++| eventCreate(manualReset initialState) | uint64 token; two uint1 arguments |
++| eventSet(token) | uint1 1; signal event |
++| eventReset(token) | uint1 1; clear event |
++| semaphoreCreate(initial maximum) | uint64 token; uint32 initial and maximum |
++| semaphoreRelease(token amount) | uint32 previous count; positive uint32 amount |
++| mutexCreate() | uint64 token; initially unowned |
++| mutexRelease(token) | uint1 1; release one acquisition by its owner |
++| syncWait(token milliseconds) | uint8 status (see below); uint32 milliseconds |
++| syncPoll(token) | uint8 status; same as syncWait(token 0) |
++| syncClose(token) | uint1 1; close one object |
++| syncCount() | uint64 number of live synchronization objects |
++| syncCloseAll() | uint64 number of synchronization objects closed |
++| clockTicks() | uint64 monotonic performance counter ticks |
++| clockFrequency() | uint64 counter ticks per second |
++
++For the event flags, 0/false and 1/true select the two states.
++A manual-reset event remains signaled until explicitly reset. An
++auto-reset event releases one waiter per signaled state and automatically
++resets. Repeated sets of an already signaled event do not accumulate.
++
++A semaphore holds a count. Each successful wait takes one unit;
++release adds units. Require 1 <= maximum <= 2147483647, 0 <= initial <=
++maximum and 1 <= amount <= 2147483647. Release past maximum is an error,
++not silent saturation.
++
++A mutex has thread ownership and is recursive: a successful wait by the
++current owner increases the acquisition count, and each acquisition
++needs a matching release. Release by another thread is an error.
++
++## Waiting
++
++| Status | Meaning |
++| --- | --- |
++| 0 | Timeout: object not acquired |
++| 1 | Signaled or successfully acquired |
++| 2 | Abandoned mutex acquired by this caller |
++
++A timeout of 4294967295 (uint32 max) means infinite wait. A status of 2
++means a previous mutex owner terminated without releasing it. Protected
++data may be inconsistent: recover or reject that data, then release the
++mutex. Do not treat 2 as an ordinary timeout. Other OS wait failures,
++invalid arguments, wrong object kinds and unknown/closed tokens are
++process-fatal runtime errors. In particular, **syncPoll is not a peek**:
++it takes a semaphore unit, consumes an auto-reset event or acquires a
++mutex just like a successful zero-timeout wait.
++
++## Lifetime and concurrency
++
++There can be at most 64 live synchronization objects per generated
++process, separate from the limit of 64 unjoined workers. They use an
++unnamed, noninheritable Win32 handle internally. The exposed token has
++its high bit set and a unique low-63-bit sequence; thread tokens have the
++high bit clear. Neither kind is a raw pointer, handle or thread ID.
++A slot may be reused but its token never is.
++
++Only the owner (main thread) can create, close and count objects.
++Creation and closure are permitted only when all dedicated workers
++have been joined, even if an unjoined worker has already finished.
++Create every needed object before starting the workers, and close
++it after joining all workers. The registry is immutable while workers
++are unjoined, so lookup can run concurrently without allocation or GC.
++Both owner and dedicated workers may wait, poll, set/reset events,
++release semaphores, release their own mutexes and read the performance
++clock. parallelPair/parallelMap do not gain these intrinsics.
++
++Release mutexes before close. Normal main-program exit automatically
++joins all unjoined workers before closing any remaining synchronization
++objects. Closing an object is not a cancellation or wakeup operation.
++An indefinitely blocked worker can prevent shutdown, so signal gates
++and release locks before joining. There is no deadlock detection.
++GC and the manual allocator remain owner-only.
++
++## Example
++
++```stl
++function update(ev m p n) {
++    if syncWait(ev uint32 4294967295) != uint8 1 {
++        return uint64 0
++    }
++    i = uint64 0
++    while i < n {
++        if syncWait(m uint32 4294967295) != uint8 1 {
++            return uint64 0
++        }
++        old = atomicLoad64(p)
++        atomicStore64(p old + uint64 1)
++        mutexRelease(m)
++        i = i + uint64 1
++    }
++    return i
++}
++
++ev = eventCreate(1 0)
++m = mutexCreate()
++p = memAlloc(8)
++a = threadStart("update" ev m p 1000)
++b = threadStart("update" ev m p 1000)
++eventSet(ev)
++writeln threadJoin(a)
++writeln threadJoin(b)
++writeln atomicLoad64(p)
++syncCloseAll()
++memFree(p)
++```
++
++Expected output: 1000, 1000, 2000, with all shared data protected by
++the mutex. This deliberately simple example uses atomic memory access
++even within the critical section because the dedicated-worker
++whitelist does not permit raw non-atomic memory operations.
++
++Clock readings preserve the full exact unsigned 64-bit word from
++QueryPerformanceCounter and QueryPerformanceFrequency. Ticks are not
++milliseconds, UTC or CPU cycles. Subtract the starting tick from the
++ending tick before converting to a floating-point type. Elapsed seconds
++are the tick difference divided by the frequency. These clocks may be
++used independently of the synchronization or thread registry.
++
++## Validation
++
++After a regular Windows development build:
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/NativeSyncSmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/RunNativeValidation.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++```
++
++The smoke tests cover event modes, wait statuses, semaphores, recursive
++and abandoned mutexes, token namespaces, capacity, worker restrictions,
++argument checks, native-only enforcement and performance clocks.
++Independent host-side verification (Linux x86-64, GCC and pthreads):
++
++```bash
++gcc -std=c11 -O2 -Wall -Wextra -Werror -pthread tests/NativeSyncAbiFixture.c tests/NativeSyncAbiFixture.S -o /tmp/stl-sync-abi
++/tmp/stl-sync-abi
++```
++
++The hand-written assembly mirror checks Win64 arguments/results via
++host shims, including 8000 increments protected by a recursive mutex,
++64 live slots and token reuse, abandoned mutex status and exact clock
++values. It does not run the C# emitter or a Windows PE; full verification
++on Windows is still required.
++
++Microsoft API references:
++- https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createeventw
++- https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createsemaphorew
++- https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-createmutexw
++- https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject
++- https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancecounter
++- https://learn.microsoft.com/en-us/windows/win32/api/profileapi/nf-profileapi-queryperformancefrequency
+diff --git a/docs/STL-NATIVE-THREADS.md b/docs/STL-NATIVE-THREADS.md
+index 8bd52e8..5d334c2 100644
+--- a/docs/STL-NATIVE-THREADS.md
++++ b/docs/STL-NATIVE-THREADS.md
+@@ -19,6 +19,7 @@ The interpreter rejects the new intrinsics instead of emulating threads.
+ 
+ The token is **not** an address, OS thread ID or Windows handle. Each
+ successful start gets a unique, monotonically increasing nonzero token.
++Since patch 20, the high bit is reserved for synchronization-object tokens.
+ Only the main thread can start, wait for, join or count these workers.
+ A token is invalid after join/joinAll, even if the underlying slot has
+ been reused. Unknown tokens, repeated joins, failed creation or failed
+@@ -51,6 +52,9 @@ Workers may use:
+   branches, loops, break, continue and return.
+ - The fixed-width atomic and bit operations of patch 18.
+ - atomicFence(), cpuPause(), nativeRdtsc(), threadId(), threadSleep().
++- Since patch 20: syncWait/syncPoll, eventSet/eventReset, semaphoreRelease,
++  mutexRelease, clockTicks/clockFrequency. Object creation/closure/counting
++  remain owner-only; see [synchronization](STL-NATIVE-SYNC.md).
+ 
+ They may not call other user functions (including recursive calls), raw
+ non-atomic memory intrinsics, register/machine blocks, arbitrary DLLs,
+@@ -104,14 +108,15 @@ existing private STL argument convention and writes the XMM0 result
+ bits into its static record. Completion and reclamation use
+ WaitForSingleObject and CloseHandle; the owner reads the result only
+ after the thread is terminated. Normal exit joins all active records in
+-slot order.
++slot order. Since patch 20, synchronization handles are closed only after
++that join-all step.
+ 
+ These new worker paths do not introduce a CRT dependency: the restricted
+ worker has no normal CRT calls and fatal guards print directly to Win32
+ stdout (best effort) via GetStdHandle/WriteFile and call ExitProcess(2).
+ This changes only the new worker's error path, not the rest of the
+ existing native compiler's CRT usage. Thread imports are added only if a
+-thread intrinsic is used; the registry is reserved only for lifecycle APIs.
++thread intrinsic is used; the registry is reserved only for lifecycle or synchronization APIs.
+ 
+ Microsoft API references:
+ - https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createthread
+diff --git a/tests/NativeSyncAbandoned.expected.txt b/tests/NativeSyncAbandoned.expected.txt
+new file mode 100644
+index 0000000..541800d
+--- /dev/null
++++ b/tests/NativeSyncAbandoned.expected.txt
+@@ -0,0 +1,4 @@
++1
++2
++1
++1
+diff --git a/tests/NativeSyncAbandoned.stl b/tests/NativeSyncAbandoned.stl
+new file mode 100644
+index 0000000..59b9da1
+--- /dev/null
++++ b/tests/NativeSyncAbandoned.stl
+@@ -0,0 +1,10 @@
++// Intentionally exit a worker without releasing its mutex.
++function abandon(m) {
++    return uint64 syncWait(m uint32 4294967295)
++}
++m = mutexCreate()
++t = threadStart("abandon" m)
++writeln threadJoin(t)
++writeln syncWait(m uint32 4294967295)
++writeln mutexRelease(m)
++writeln syncClose(m)
+diff --git a/tests/NativeSyncAbiFixture.S b/tests/NativeSyncAbiFixture.S
+new file mode 100644
+index 0000000..9c61539
+--- /dev/null
++++ b/tests/NativeSyncAbiFixture.S
+@@ -0,0 +1,235 @@
++/* SysV adapters to a handwritten mirror of the Win64 emitter sequences.
++   Error paths return zero/-1 rather than terminating the process. */
++.intel_syntax noprefix
++.text
++.globl sync_create
++sync_create: /* kind, first, second */
++    sub rsp, 152
++    mov [rsp+112], rdi
++    mov [rsp+120], rsi
++    mov [rsp+128], rdx
++    cmp edi, 2
++    jne create_scan_start
++    test rdx, rdx
++    jz create_fail
++    cmp rdx, 2147483647
++    ja create_fail
++    cmp rsi, rdx
++    ja create_fail
++create_scan_start:
++    lea rax, [rip+table]
++    mov edx, 64
++create_scan:
++    cmp qword ptr [rax], 0
++    je create_found
++    add rax, 32
++    dec edx
++    jne create_scan
++    jmp create_fail
++create_found:
++    mov [rsp+136], rax
++    mov rcx, rax
++    mov rax, [rip+sequence]
++    inc rax
++    test rax, rax
++    jle create_fail
++    mov [rip+sequence], rax
++    bts rax, 63
++    mov [rcx], rax
++    mov rax, [rsp+112]
++    mov [rcx+16], rax
++    xor ecx, ecx
++    mov rdx, [rsp+120]
++    mov r8, [rsp+128]
++    xor r9d, r9d
++    cmp eax, 1
++    je create_event
++    cmp eax, 2
++    je create_sem
++    xor edx, edx
++    xor r8d, r8d
++    call fake_mutex
++    jmp create_check
++create_event:
++    call fake_event
++    jmp create_check
++create_sem:
++    call fake_sem
++create_check:
++    test rax, rax
++    jz create_clear
++    mov rcx, [rsp+136]
++    mov [rcx+8], rax
++    inc qword ptr [rip+live]
++    mov rax, [rcx]
++    add rsp, 152
++    ret
++create_clear:
++    mov rcx, [rsp+136]
++    mov qword ptr [rcx], 0
++create_fail:
++    xor eax, eax
++    add rsp, 152
++    ret
++
++/* Win64 private lookup: RCX=token, RAX=record or zero. */
++lookup:
++    test rcx, rcx
++    jns lookup_miss
++    lea rax, [rip+table]
++    mov edx, 64
++lookup_scan:
++    cmp [rax], rcx
++    je lookup_found
++    add rax, 32
++    dec edx
++    jne lookup_scan
++lookup_miss:
++    xor eax, eax
++lookup_found:
++    ret
++
++.globl sync_wait
++sync_wait: /* token, milliseconds */
++    sub rsp, 152
++    mov [rsp+112], rsi
++    mov rcx, rdi
++    call lookup
++    test rax, rax
++    jz wait_fail
++    mov rcx, [rax+8]
++    mov rdx, [rsp+112]
++    call fake_wait
++    test eax, eax
++    jz wait_ready
++    cmp eax, 258
++    je wait_timeout
++    cmp eax, 128
++    jne wait_fail
++    mov eax, 2
++    jmp wait_done
++wait_ready:
++    mov eax, 1
++    jmp wait_done
++wait_timeout:
++    xor eax, eax
++    jmp wait_done
++wait_fail:
++    mov eax, -1
++wait_done:
++    add rsp, 152
++    ret
++
++.globl sync_signal
++sync_signal: /* token, operation: 1=set, 2=reset, 3=unlock */
++    sub rsp, 152
++    mov [rsp+112], rsi
++    mov rcx, rdi
++    call lookup
++    test rax, rax
++    jz signal_fail
++    cmp qword ptr [rsp+112], 3
++    je signal_mutex
++    cmp qword ptr [rax+16], 1
++    jne signal_fail
++    mov rcx, [rax+8]
++    cmp qword ptr [rsp+112], 2
++    je signal_reset
++    call fake_set
++    jmp signal_done
++signal_reset:
++    call fake_reset
++    jmp signal_done
++signal_mutex:
++    cmp qword ptr [rax+16], 3
++    jne signal_fail
++    mov rcx, [rax+8]
++    call fake_unlock
++    jmp signal_done
++signal_fail:
++    xor eax, eax
++signal_done:
++    add rsp, 152
++    ret
++
++.globl sync_release
++sync_release: /* token, amount -> previous count or -1 */
++    sub rsp, 152
++    mov [rsp+112], rsi
++    test rsi, rsi
++    jz release_fail
++    cmp rsi, 2147483647
++    ja release_fail
++    mov rcx, rdi
++    call lookup
++    test rax, rax
++    jz release_fail
++    cmp qword ptr [rax+16], 2
++    jne release_fail
++    mov rcx, [rax+8]
++    mov rdx, [rsp+112]
++    lea r8, [rsp+120]
++    call fake_release
++    test eax, eax
++    jz release_fail
++    mov eax, dword ptr [rsp+120]
++    jmp release_done
++release_fail:
++    mov rax, -1
++release_done:
++    add rsp, 152
++    ret
++
++.globl sync_close
++sync_close:
++    sub rsp, 152
++    mov rcx, rdi
++    call lookup
++    test rax, rax
++    jz close_fail
++    mov [rsp+112], rax
++    mov rcx, [rax+8]
++    call fake_close
++    test eax, eax
++    jz close_fail
++    mov rcx, [rsp+112]
++    mov qword ptr [rcx], 0
++    mov qword ptr [rcx+8], 0
++    mov qword ptr [rcx+16], 0
++    dec qword ptr [rip+live]
++    mov eax, 1
++close_done:
++    add rsp, 152
++    ret
++close_fail:
++    xor eax, eax
++    jmp close_done
++
++.globl sync_count
++sync_count:
++    mov rax, [rip+live]
++    ret
++
++.globl sync_clock
++sync_clock:
++    sub rsp, 152
++    lea rcx, [rsp+112]
++    call fake_clock
++    test eax, eax
++    jz clock_fail
++    mov rax, [rsp+112]
++    test rax, rax
++    js clock_fail
++    add rsp, 152
++    ret
++clock_fail:
++    xor eax, eax
++    add rsp, 152
++    ret
++
++.bss
++.align 16
++sequence: .zero 8
++live: .zero 8
++table: .zero 2048
++.section .note.GNU-stack,"",@progbits
+diff --git a/tests/NativeSyncAbiFixture.c b/tests/NativeSyncAbiFixture.c
+new file mode 100644
+index 0000000..6bf3ab6
+--- /dev/null
++++ b/tests/NativeSyncAbiFixture.c
+@@ -0,0 +1,201 @@
++/* Host-side Win64 ABI shims; no STL compiler or Windows OS is involved. */
++#define _GNU_SOURCE
++#include <assert.h>
++#include <errno.h>
++#include <pthread.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++
++#define ABI __attribute__((ms_abi))
++typedef struct {
++    pthread_mutex_t mutex;
++    pthread_cond_t wake;
++    int kind, count, max, manual;
++} object;
++
++extern uint64_t sync_create(uint64_t, uint64_t, uint64_t);
++extern int sync_wait(uint64_t, uint64_t);
++extern int sync_signal(uint64_t, uint64_t);
++extern int64_t sync_release(uint64_t, uint64_t);
++extern int sync_close(uint64_t);
++extern uint64_t sync_count(void);
++extern uint64_t sync_clock(void);
++
++static object *make(int kind, int count, int max, int manual) {
++    object *o = calloc(1, sizeof(*o));
++    assert(o);
++    o->kind=kind; o->count=count; o->max=max; o->manual=manual;
++    pthread_mutexattr_t attr;
++    assert(!pthread_mutexattr_init(&attr));
++    if (kind==3) {
++        assert(!pthread_mutexattr_settype(&attr,PTHREAD_MUTEX_RECURSIVE));
++        assert(!pthread_mutexattr_setrobust(&attr,PTHREAD_MUTEX_ROBUST));
++    }
++    assert(!pthread_mutex_init(&o->mutex,&attr));
++    assert(!pthread_mutexattr_destroy(&attr));
++    assert(!pthread_cond_init(&o->wake,NULL));
++    return o;
++}
++ABI object *fake_event(void *a, int manual, int initial, void *name) {
++    assert(!a && !name && (manual==0 || manual==1) && (initial==0 || initial==1));
++    return make(1,initial,1,manual);
++}
++ABI object *fake_sem(void *a, int initial, int max, void *name) {
++    assert(!a && !name && initial>=0 && max>0 && initial<=max);
++    return make(2,initial,max,0);
++}
++ABI object *fake_mutex(void *a, int initial, void *name) {
++    assert(!a && !name && !initial);
++    return make(3,0,0,0);
++}
++static struct timespec deadline(uint32_t ms) {
++    struct timespec t;
++    assert(!clock_gettime(CLOCK_REALTIME,&t));
++    t.tv_sec += ms/1000;
++    t.tv_nsec += (long)(ms%1000)*1000000;
++    if (t.tv_nsec>=1000000000) { t.tv_nsec-=1000000000; ++t.tv_sec; }
++    return t;
++}
++ABI int fake_wait(object *o, uint32_t ms) {
++    struct timespec until = deadline(ms);
++    if (o->kind==3) {
++        int e = ms==0 ? pthread_mutex_trylock(&o->mutex) :
++                ms==UINT32_MAX ? pthread_mutex_lock(&o->mutex) :
++                pthread_mutex_timedlock(&o->mutex,&until);
++        if (e==EOWNERDEAD) { assert(!pthread_mutex_consistent(&o->mutex)); return 128; }
++        if (e==EBUSY || e==ETIMEDOUT) return 258;
++        return e ? -1 : 0;
++    }
++    assert(!pthread_mutex_lock(&o->mutex));
++    int r=0;
++    while (!o->count) {
++        if (!ms) { r=258; break; }
++        int e=ms==UINT32_MAX ? pthread_cond_wait(&o->wake,&o->mutex) :
++            pthread_cond_timedwait(&o->wake,&o->mutex,&until);
++        if (e==ETIMEDOUT) { r=258; break; }
++        assert(!e);
++    }
++    if (!r && !o->manual) --o->count;
++    assert(!pthread_mutex_unlock(&o->mutex));
++    return r;
++}
++ABI int fake_set(object *o) {
++    assert(o->kind==1);
++    assert(!pthread_mutex_lock(&o->mutex));
++    o->count=1;
++    assert(!pthread_cond_broadcast(&o->wake));
++    assert(!pthread_mutex_unlock(&o->mutex));
++    return 1;
++}
++ABI int fake_reset(object *o) {
++    assert(o->kind==1);
++    assert(!pthread_mutex_lock(&o->mutex));
++    o->count=0;
++    assert(!pthread_mutex_unlock(&o->mutex));
++    return 1;
++}
++ABI int fake_unlock(object *o) {
++    assert(o->kind==3);
++    return !pthread_mutex_unlock(&o->mutex);
++}
++ABI int fake_release(object *o,int amount,int32_t *previous) {
++    assert(o->kind==2 && amount>0);
++    assert(!pthread_mutex_lock(&o->mutex));
++    int ok=amount<=o->max-o->count;
++    if (ok) {
++        *previous=o->count;
++        o->count+=amount;
++        assert(!pthread_cond_broadcast(&o->wake));
++    }
++    assert(!pthread_mutex_unlock(&o->mutex));
++    return ok;
++}
++ABI int fake_close(object *o) {
++    assert(!pthread_mutex_destroy(&o->mutex));
++    assert(!pthread_cond_destroy(&o->wake));
++    free(o);
++    return 1;
++}
++ABI int fake_clock(uint64_t *out) {
++    *out=UINT64_C(0x7123456789abcdef); /* beyond binary64 exact range */
++    return 1;
++}
++static uint64_t gate, lock, permits;
++static unsigned counter;
++static void *worker(void *unused) {
++    (void)unused;
++    assert(sync_wait(gate,UINT32_MAX)==1);
++    assert(sync_wait(permits,UINT32_MAX)==1);
++    for (int i=0;i<2000;i++) {
++        assert(sync_wait(lock,UINT32_MAX)==1);
++        ++counter;
++        assert(sync_signal(lock,3)==1);
++    }
++    assert(sync_release(permits,1)>=0);
++    return NULL;
++}
++static void *abandon(void *unused) {
++    (void)unused;
++    assert(sync_wait(lock,UINT32_MAX)==1);
++    return NULL;
++}
++static void *wrong_owner(void *unused) {
++    (void)unused;
++    assert(sync_signal(lock,3)==0);
++    assert(sync_wait(lock,0)==0);
++    return NULL;
++}
++int main(void) {
++    assert(sync_count()==0 && sync_wait(1,0)==-1);
++    assert(sync_clock()==UINT64_C(0x7123456789abcdef));
++    uint64_t e=sync_create(1,0,1);
++    assert(e>>63 && sync_wait(e,0)==1 && sync_wait(e,1)==0);
++    assert(sync_signal(e,1) && sync_signal(e,1));
++    assert(sync_wait(e,0)==1 && sync_wait(e,0)==0);
++    assert(!sync_signal(e,3) && sync_release(e,1)==-1);
++    assert(sync_close(e) && !sync_close(e) && sync_wait(e,0)==-1);
++    assert(sync_create(2,2,1)==0 && sync_create(2,0,0)==0);
++    assert(sync_create(2,0,UINT64_C(2147483648))==0);
++    uint64_t s=sync_create(2,1,3);
++    assert(s>e && sync_release(s,3)==-1 && sync_release(s,0)==-1);
++    assert(sync_release(s,2)==1 && sync_wait(s,0)==1 && sync_wait(s,0)==1);
++    assert(sync_wait(s,0)==1 && sync_wait(s,2)==0 && sync_close(s));
++    gate=sync_create(1,1,0);
++    lock=sync_create(3,0,0);
++    permits=sync_create(2,0,2);
++    assert(!sync_signal(lock,3));
++    assert(sync_wait(lock,0)==1 && sync_wait(lock,0)==1);
++    pthread_t t[4];
++    assert(!pthread_create(&t[0],NULL,wrong_owner,NULL));
++    assert(!pthread_join(t[0],NULL));
++    assert(sync_signal(lock,3) && sync_signal(lock,3));
++    for (int i=0;i<4;i++) assert(!pthread_create(&t[i],NULL,worker,NULL));
++    assert(sync_wait(gate,0)==0 && sync_signal(gate,1));
++    assert(sync_release(permits,2)==0);
++    for (int i=0;i<4;i++) assert(!pthread_join(t[i],NULL));
++    assert(counter==8000 && sync_wait(gate,0)==1 && sync_wait(gate,0)==1);
++    assert(sync_signal(gate,2) && sync_wait(gate,0)==0);
++    assert(!pthread_create(&t[0],NULL,abandon,NULL) && !pthread_join(t[0],NULL));
++    assert(sync_wait(lock,0)==2 && sync_signal(lock,3));
++    assert(sync_close(gate) && sync_close(lock) && sync_close(permits));
++    uint64_t slots[64], last=permits;
++    for (int i=0;i<64;i++) {
++        slots[i]=sync_create(1,1,1);
++        assert(slots[i]>last);
++        last=slots[i];
++    }
++    assert(sync_count()==64 && sync_create(1,0,0)==0);
++    for (int i=0;i<64;i++) {
++        assert(sync_close(slots[i]));
++        assert(sync_wait(slots[i],0)==-1);
++        uint64_t replacement=sync_create(1,1,0);
++        assert(replacement>last && sync_wait(replacement,0)==0);
++        last=replacement;
++        assert(sync_close(replacement));
++    }
++    assert(sync_count()==0);
++    puts("PASS sync ABI mirror: exact clock, event modes, semaphore bounds, recursive/abandoned mutex, 8000 guarded increments, 64 slots and stale tokens");
++    return 0;
++}
+diff --git a/tests/NativeSyncObjects.expected.txt b/tests/NativeSyncObjects.expected.txt
+new file mode 100644
+index 0000000..0416790
+--- /dev/null
++++ b/tests/NativeSyncObjects.expected.txt
+@@ -0,0 +1,33 @@
++0
++0
++1
++1
++1
++1
++0
++1
++0
++1
++0
++1
++0
++0
++2
++1
++1
++1
++0
++1
++1
++1
++1
++4
++1
++1
++1
++4
++4
++0
++0
++1
++1
+diff --git a/tests/NativeSyncObjects.stl b/tests/NativeSyncObjects.stl
+new file mode 100644
+index 0000000..fa3f6b0
+--- /dev/null
++++ b/tests/NativeSyncObjects.stl
+@@ -0,0 +1,43 @@
++writeln syncCount()
++manual = eventCreate(1 0)
++writeln syncPoll(manual)
++writeln eventSet(manual)
++writeln syncPoll(manual)
++writeln syncWait(manual 1)
++writeln eventReset(manual)
++writeln syncPoll(manual)
++automatic = eventCreate(0 1)
++writeln syncPoll(automatic)
++writeln syncPoll(automatic)
++eventSet(automatic)
++eventSet(automatic)
++writeln syncPoll(automatic)
++writeln syncPoll(automatic)
++sem = semaphoreCreate(1 3)
++writeln syncPoll(sem)
++writeln syncWait(sem 1)
++writeln semaphoreRelease(sem 2)
++writeln semaphoreRelease(sem 1)
++writeln syncPoll(sem)
++writeln syncPoll(sem)
++writeln syncPoll(sem)
++writeln syncPoll(sem)
++m = mutexCreate()
++writeln syncPoll(m)
++writeln syncPoll(m)
++writeln mutexRelease(m)
++writeln mutexRelease(m)
++writeln syncCount()
++writeln syncClose(manual)
++replacement = eventCreate(1 1)
++writeln replacement != manual
++writeln replacement > uint64 9223372036854775808
++writeln syncCount()
++writeln syncCloseAll()
++writeln syncCount()
++writeln syncCloseAll()
++start = clockTicks()
++threadSleep(15)
++finish = clockTicks()
++writeln finish > start
++writeln clockFrequency() > uint64 0
+diff --git a/tests/NativeSyncSmoke.ps1 b/tests/NativeSyncSmoke.ps1
+new file mode 100644
+index 0000000..fd6308b
+--- /dev/null
++++ b/tests/NativeSyncSmoke.ps1
+@@ -0,0 +1,106 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-sync-objects-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(30000)) { throw 'Native sync test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = $out.Result.Trim() -replace "`r`n","`n"
++        if ($p.ExitCode -ne $exitCode -or ($exitCode -eq 0 -and $actual -cne $expected) -or
++            ($exitCode -ne 0 -and !$actual.Contains($expected))) {
++            throw "Expected exit=$exitCode, output=$expected; got exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++function Test-Rejected([string]$bad) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $failed = $false
++    try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++    catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++        $failed = $true
++    }
++    if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
++}
++
++try {
++    foreach ($name in @('NativeSyncObjects','NativeSyncWorkers','NativeSyncAbandoned')) {
++        $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot ($name + '.stl'))
++        $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot ($name + '.expected.txt'))).Trim() -replace "`r`n","`n"
++        Test-Run $source $expected
++        Write-Host "PASS $name"
++    }
++    Test-Run 'i=0 while i<64 { eventCreate(1 0) i=i+1 } writeln syncCount() writeln syncCloseAll() writeln syncCount()' "64`n64`n0"
++    Test-Run 'i=0 while i<65 { mutexCreate() i=i+1 }' 'limit of 64 live objects' 2
++    Test-Run 'a=eventCreate(1 0) syncClose(a) b=eventCreate(1 1) syncWait(a 0)' 'invalid or closed token' 2
++    Test-Run 'a=mutexCreate() syncCloseAll() syncClose(a)' 'invalid or closed token' 2
++    Test-Run 'syncPoll(1)' 'invalid or closed token' 2
++    Test-Run 'syncPoll(uint64 18446744073709551615)' 'invalid or closed token' 2
++    Test-Run 'a=mutexCreate() eventSet(a)' 'incompatible object kind' 2
++    Test-Run 'a=eventCreate(1 0) semaphoreRelease(a 1)' 'incompatible object kind' 2
++    Test-Run 'a=mutexCreate() mutexRelease(a)' 'caller does not own mutex' 2
++    Test-Run 'a=semaphoreCreate(1 1) semaphoreRelease(a 1)' 'maximum exceeded' 2
++    Test-Run 'semaphoreCreate(1 0)' 'maximum must be positive' 2
++    Test-Run 'semaphoreCreate(2 1)' 'initial exceeds maximum' 2
++    Test-Run 'semaphoreCreate(0 uint32 2147483648)' 'maximum exceeds LONG' 2
++    Test-Run 'a=semaphoreCreate(0 1) semaphoreRelease(a 0)' 'count must be positive' 2
++    Test-Run 'a=semaphoreCreate(0 1) semaphoreRelease(a uint32 2147483648)' 'count exceeds LONG' 2
++    Test-Run 'eventCreate(uint8 2 0)' 'integer overflow' 2
++    Test-Run 'a=eventCreate(1 0) syncWait(a uint64 4294967296)' 'integer overflow' 2
++    $worker = 'function idle() { return uint64 0 } '
++    Test-Run ($worker + 'a=threadStart("idle") eventCreate(1 0)') 'create/close requires all threads joined' 2
++    Test-Run ($worker + 'a=mutexCreate() t=threadStart("idle") syncClose(a)') 'create/close requires all threads joined' 2
++    Test-Run ($worker + 'a=eventCreate(1 0) t=threadStart("idle") syncCloseAll()') 'create/close requires all threads joined' 2
++    Test-Run ($worker + 't=threadStart("idle") syncPoll(t)') 'invalid or closed token' 2
++    Test-Run 'a=eventCreate(1 0) threadJoin(a)' 'invalid or consumed token' 2
++    # The shared lookup is CRT-free; the worker guard must route to Win32.
++    Test-Run 'function invalid() { syncPoll(0) return uint64 1 } threadStart("invalid")' 'invalid or closed token' 2
++    Write-Host 'PASS lifetime, namespace, invalid values, capacity and worker error path'
++
++    foreach ($bad in @(
++        'eventCreate()', 'eventSet()', 'syncWait(1)', 'syncPoll(1 2)', 'syncCount(0)',
++        'mutexCreate(1)', 'semaphoreCreate(0 "x")', 'semaphoreRelease(1)',
++        'clockTicks(1)', 'clockFrequency(1)', 'eventCreate(float32 1 0)',
++        'function bad() { eventCreate(1 0) return uint64 1 } threadStart("bad")',
++        'function bad(x) { syncClose(x) return x } threadStart("bad" 1)',
++        'function bad() { syncCount() return uint64 1 } threadStart("bad")',
++        'function bad() { syncCloseAll() return uint64 1 } threadStart("bad")',
++        'function bad(x) { syncPoll(x) return x } writeln parallelPair("bad" 1 2)',
++        'function syncWait(x y) { return x }',
++        'extern("clockTicks" "kernel32.dll" "GetTickCount64" "uint64")'
++    )) { Test-Rejected $bad }
++    foreach ($snippet in @('eventCreate(1 0)', 'syncPoll(1)', 'clockTicks()', 'mutexCreate()')) {
++        $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@($snippet,$root,'<main>',$false))
++        if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
++            throw "Interpreter accepted a Native-only sync/clock intrinsic: $snippet"
++        }
++    }
++    Write-Host 'PASS reservation, arity, worker restrictions and interpreter rejection'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }
+diff --git a/tests/NativeSyncWorkers.expected.txt b/tests/NativeSyncWorkers.expected.txt
+new file mode 100644
+index 0000000..3d2794b
+--- /dev/null
++++ b/tests/NativeSyncWorkers.expected.txt
+@@ -0,0 +1,15 @@
++1
++0
++0
++3
++1000
++1000
++2000
++0
++0
++1
++1
++0
++3
++0
++0
+diff --git a/tests/NativeSyncWorkers.stl b/tests/NativeSyncWorkers.stl
+new file mode 100644
+index 0000000..c16a784
+--- /dev/null
++++ b/tests/NativeSyncWorkers.stl
+@@ -0,0 +1,51 @@
++// Owner creates synchronization objects before starting either worker.
++function update(ev m p n) {
++    if syncWait(ev uint32 4294967295) != uint8 1 {
++        return uint64 0
++    }
++    i = uint64 0
++    while i < n {
++        if syncWait(m uint32 4294967295) != uint8 1 {
++            return uint64 0
++        }
++        old = atomicLoad64(p)
++        atomicStore64(p old + uint64 1)
++        mutexRelease(m)
++        i = i + uint64 1
++    }
++    return i
++}
++
++function ticket(s) {
++    return uint64 syncWait(s uint32 4294967295)
++}
++
++function timing() {
++    return clockTicks()
++}
++
++ev = eventCreate(1 0)
++m = mutexCreate()
++sem = semaphoreCreate(0 1)
++p = memAlloc(8)
++a = threadStart("update" ev m p 1000)
++b = threadStart("update" ev m p 1000)
++writeln a < uint64 9223372036854775808
++writeln threadReady(a)
++writeln threadReady(b)
++writeln syncCount()
++eventSet(ev)
++writeln threadJoin(a)
++writeln threadJoin(b)
++writeln atomicLoad64(p)
++s = threadStart("ticket" sem)
++writeln threadReady(s)
++writeln semaphoreRelease(sem 1)
++writeln threadJoin(s)
++t = threadStart("timing")
++writeln threadJoin(t) > uint64 0
++writeln threadCount()
++writeln syncCloseAll()
++writeln syncCount()
++memFree(p)
++writeln memLiveCount()
+diff --git a/tests/RunNativeValidation.ps1 b/tests/RunNativeValidation.ps1
+index 4e9c61a..6a77f0b 100644
+--- a/tests/RunNativeValidation.ps1
++++ b/tests/RunNativeValidation.ps1
+@@ -67,6 +67,7 @@ try {
+     $results += Invoke-Suite 'tracked-memory' (Join-Path $PSScriptRoot 'NativeTrackedMemorySmoke.ps1') ''
+     $results += Invoke-Suite 'atomic-words' (Join-Path $PSScriptRoot 'NativeAtomicWordsSmoke.ps1') ''
+     $results += Invoke-Suite 'native-threads' (Join-Path $PSScriptRoot 'NativeThreadsSmoke.ps1') ''
++    $results += Invoke-Suite 'native-sync' (Join-Path $PSScriptRoot 'NativeSyncSmoke.ps1') ''
+     if ($AggregateFixture) {
+         $fixture = (Resolve-Path -LiteralPath $AggregateFixture).Path
+         $results += Invoke-Suite 'aggregate-abi' (Join-Path $PSScriptRoot 'NativeAggregateABISmoke.ps1') (' -FixtureDll "' + $fixture + '"')

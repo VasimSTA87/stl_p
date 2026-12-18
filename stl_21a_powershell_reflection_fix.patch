@@ -1,0 +1,582 @@
+diff --git a/tests/BootstrapSmoke.ps1 b/tests/BootstrapSmoke.ps1
+index 3f34228..62dfd69 100644
+--- a/tests/BootstrapSmoke.ps1
++++ b/tests/BootstrapSmoke.ps1
+@@ -1,5 +1,6 @@
+ param([Parameter(Mandatory=$true)][string]$AssemblyPath)
+ $ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
+ if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
+     throw 'Use 64-bit Windows PowerShell 5.1.'
+ }
+@@ -53,7 +54,7 @@ function Test-Source([string]$source, [string]$expected) {
+ 
+ try {
+     $path = Join-Path $dir 'stlc.stl'
+-    $compile.Invoke($null,[object[]]@([IO.File]::ReadAllText($path),$compiler,$dir,$path)) | Out-Null
++    Invoke-StlCompile -Method $compile -Source ([IO.File]::ReadAllText($path)) -OutputPath $compiler -BaseDirectory $dir -SourceFile $path
+     Test-Source ([IO.File]::ReadAllText((Join-Path $dir 'program.stl'))) "120`n42`n-10`n"
+     Test-Source 'i=0 while i<7 {i=i+1 if i==2 {continue} if i==5 {break} write i}' '134'
+     Test-Source 'writeln 7-3-1 writeln -2<0 writeln 4!=4 writeln 1>=2 writeln 2<=2 writeln 2147483647+1' "3`n1`n0`n0`n1`n-2147483648`n"
+diff --git a/tests/NativeAggregateABISmoke.ps1 b/tests/NativeAggregateABISmoke.ps1
+index bc849e9..191d575 100644
+--- a/tests/NativeAggregateABISmoke.ps1
++++ b/tests/NativeAggregateABISmoke.ps1
+@@ -1,6 +1,7 @@
+ param([Parameter(Mandatory=$true)][string]$AssemblyPath,
+       [Parameter(Mandatory=$true)][string]$FixtureDll)
+ $ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
+ if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
+     throw 'Use 64-bit Windows PowerShell 5.1.'
+ }
+@@ -12,7 +13,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('stl-aggregate-abi-' + [Guid]::New
+ [void][IO.Directory]::CreateDirectory($root)
+ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+-    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
+     $info = New-Object Diagnostics.ProcessStartInfo
+     $info.FileName = $exe
+     $info.WorkingDirectory = $root
+@@ -41,7 +42,7 @@ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+ function Test-Rejected([string]$bad) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+     $failed = $false
+-    try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++    try { Invoke-StlCompile -Method $compile -Source $bad -OutputPath $exe -BaseDirectory $root }
+     catch {
+         $e = $_.Exception
+         while ($e.InnerException) { $e = $e.InnerException }
+@@ -82,7 +83,7 @@ try {
+         ('rawStruct("R" 0 "q" "int64" 1) writeln structBitsRead(1 "R" "q" 0 1)'),
+         ('rawStruct("R" 0 "q" "uint8" 2) writeln structBitsRead(1 "R" "q" 0 1)')
+     )) { Test-Rejected $bad }
+-    $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@('extern("f" "stlaggregatefixture.dll" "turn8" "struct:R")',$root,'<main>',$false))
++    $result = Invoke-StlExecute -Service $service -Source 'extern("f" "stlaggregatefixture.dll" "turn8" "struct:R")' -BaseDirectory $root -CurrentFile '<main>'
+     if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
+         throw 'Interpreter accepted native-only aggregate signature.'
+     }
+diff --git a/tests/NativeArrayMemorySmoke.ps1 b/tests/NativeArrayMemorySmoke.ps1
+index 7c8e27a..e72fd81 100644
+--- a/tests/NativeArrayMemorySmoke.ps1
++++ b/tests/NativeArrayMemorySmoke.ps1
+@@ -1,5 +1,6 @@
+ param([Parameter(Mandatory=$true)][string]$AssemblyPath)
+ $ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
+ if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
+     throw 'Use 64-bit Windows PowerShell 5.1.'
+ }
+@@ -11,7 +12,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('stl-array-memory-' + [Guid]::NewG
+ [void][IO.Directory]::CreateDirectory($root)
+ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+-    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
+     $info = New-Object Diagnostics.ProcessStartInfo
+     $info.FileName = $exe
+     $info.WorkingDirectory = $root
+@@ -63,7 +64,7 @@ try {
+         'memToArray(1 2 2 0)', 'memToArray(1 2 2 uint8 256)', 'ptrIndex(1 2)')) {
+         $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+         $failed = $false
+-        try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++        try { Invoke-StlCompile -Method $compile -Source $bad -OutputPath $exe -BaseDirectory $root }
+         catch {
+             $e = $_.Exception
+             while ($e.InnerException) { $e = $e.InnerException }
+@@ -72,7 +73,7 @@ try {
+         }
+         if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
+     }
+-    $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@('writeln ptrIndex(0 0 0)',$root,'<main>',$false))
++    $result = Invoke-StlExecute -Service $service -Source 'writeln ptrIndex(0 0 0)' -BaseDirectory $root -CurrentFile '<main>'
+     if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
+         throw 'Interpreter accepted native-only pointer arithmetic.'
+     }
+diff --git a/tests/NativeAtomicWordsSmoke.ps1 b/tests/NativeAtomicWordsSmoke.ps1
+index 2c063b1..9a7153f 100644
+--- a/tests/NativeAtomicWordsSmoke.ps1
++++ b/tests/NativeAtomicWordsSmoke.ps1
+@@ -1,5 +1,6 @@
+ param([Parameter(Mandatory=$true)][string]$AssemblyPath)
+ $ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
+ if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
+     throw 'Use 64-bit Windows PowerShell 5.1.'
+ }
+@@ -11,7 +12,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('stl-atomic-words-' + [Guid]::NewG
+ [void][IO.Directory]::CreateDirectory($root)
+ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+-    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
+     $info = New-Object Diagnostics.ProcessStartInfo
+     $info.FileName = $exe
+     $info.WorkingDirectory = $root
+@@ -40,7 +41,7 @@ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+ function Test-Rejected([string]$bad) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+     $failed = $false
+-    try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++    try { Invoke-StlCompile -Method $compile -Source $bad -OutputPath $exe -BaseDirectory $root }
+     catch {
+         $e = $_.Exception
+         while ($e.InnerException) { $e = $e.InnerException }
+@@ -77,7 +78,7 @@ try {
+         'function worker(x) { return atomicLoad64(x) } writeln parallelPair("worker" 1 2)'
+     )) { Test-Rejected $bad }
+     foreach ($snippet in @('writeln atomicLoad8(1)', 'atomicFence()', 'writeln bitPopCount64(1)')) {
+-        $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@($snippet,$root,'<main>',$false))
++        $result = Invoke-StlExecute -Service $service -Source $snippet -BaseDirectory $root -CurrentFile '<main>'
+         if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
+             throw "Interpreter accepted native-only intrinsic: $snippet"
+         }
+diff --git a/tests/NativeBinaryFilesSmoke.ps1 b/tests/NativeBinaryFilesSmoke.ps1
+index e62af4b..569f4b6 100644
+--- a/tests/NativeBinaryFilesSmoke.ps1
++++ b/tests/NativeBinaryFilesSmoke.ps1
+@@ -1,5 +1,6 @@
+ param([Parameter(Mandatory=$true)][string]$AssemblyPath)
+ $ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
+ if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
+     throw 'Use 64-bit Windows PowerShell 5.1.'
+ }
+@@ -11,7 +12,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('stl-binary-file-' + [Guid]::NewGu
+ [void][IO.Directory]::CreateDirectory($root)
+ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+-    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
+     $info = New-Object Diagnostics.ProcessStartInfo
+     $info.FileName = $exe
+     $info.WorkingDirectory = $root
+@@ -70,7 +71,7 @@ try {
+         'binOpen("a")','binSeek(1 0)','binWrite(1 2)','memRealloc(1)','memClone(1)')) {
+         $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+         $failed = $false
+-        try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++        try { Invoke-StlCompile -Method $compile -Source $bad -OutputPath $exe -BaseDirectory $root }
+         catch {
+             $e = $_.Exception
+             while ($e.InnerException) { $e = $e.InnerException }
+@@ -79,7 +80,7 @@ try {
+         }
+         if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
+     }
+-    $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@('writeln binTell(0)',$root,'<main>',$false))
++    $result = Invoke-StlExecute -Service $service -Source 'writeln binTell(0)' -BaseDirectory $root -CurrentFile '<main>'
+     if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
+         throw 'Interpreter accepted native-only file handle.'
+     }
+diff --git a/tests/NativeCompositeLayoutsSmoke.ps1 b/tests/NativeCompositeLayoutsSmoke.ps1
+index 957e447..954a64c 100644
+--- a/tests/NativeCompositeLayoutsSmoke.ps1
++++ b/tests/NativeCompositeLayoutsSmoke.ps1
+@@ -1,5 +1,6 @@
+ param([Parameter(Mandatory=$true)][string]$AssemblyPath)
+ $ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
+ if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
+     throw 'Use 64-bit Windows PowerShell 5.1.'
+ }
+@@ -11,7 +12,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('stl-composite-layout-' + [Guid]::
+ [void][IO.Directory]::CreateDirectory($root)
+ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+-    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
+     $info = New-Object Diagnostics.ProcessStartInfo
+     $info.FileName = $exe
+     $info.WorkingDirectory = $root
+@@ -40,7 +41,7 @@ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+ function Test-Rejected([string]$bad) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+     $failed = $false
+-    try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++    try { Invoke-StlCompile -Method $compile -Source $bad -OutputPath $exe -BaseDirectory $root }
+     catch {
+         $e = $_.Exception
+         while ($e.InnerException) { $e = $e.InnerException }
+@@ -91,7 +92,7 @@ try {
+         'rawStruct("A" 0 "x" "B" 2) rawStruct("B" 0 "y" "uint8" 1) writeln structOffset("A" "x.y")',
+         'rawStruct("A" 0 "x" "B" 1) rawStruct("B" 0 "y" "uint8" 1) writeln structRead(1 "A" "x")'
+     )) { Test-Rejected $bad }
+-    $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@('rawStruct("A" 0 "x" "uint8" 1)',$root,'<main>',$false))
++    $result = Invoke-StlExecute -Service $service -Source 'rawStruct("A" 0 "x" "uint8" 1)' -BaseDirectory $root -CurrentFile '<main>'
+     if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
+         throw 'Interpreter accepted native-only schema declaration.'
+     }
+diff --git a/tests/NativeMachineSmoke.ps1 b/tests/NativeMachineSmoke.ps1
+index 3e4e646..e955a4a 100644
+--- a/tests/NativeMachineSmoke.ps1
++++ b/tests/NativeMachineSmoke.ps1
+@@ -1,5 +1,6 @@
+ param([Parameter(Mandatory=$true)][string]$AssemblyPath)
+ $ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
+ if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
+     throw 'Use 64-bit Windows PowerShell 5.1.'
+ }
+@@ -11,7 +12,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('stl-machine-' + [Guid]::NewGuid()
+ [void][IO.Directory]::CreateDirectory($root)
+ function Test-Run([string]$source, [string]$expected, [int]$exitCode=0) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+-    $compile.Invoke($null, [object[]]@($source, $exe, $root, $null)) | Out-Null
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
+     $info = New-Object Diagnostics.ProcessStartInfo
+     $info.FileName = $exe
+     $info.WorkingDirectory = $root
+@@ -67,11 +68,11 @@ try {
+     Test-Run 'writeln memAlloc(0)' 'zero size' 2
+     Test-Run 'p=memAlloc(8) memStore8(p 256)' 'integer overflow' 2
+     # The interpreter must refuse native-only instructions.
+-    $result = $service.GetType().GetMethod('Execute').Invoke($service, [object[]]@('writeln asm64(0 ":rax = 1")', $root, '<main>', $false))
++    $result = Invoke-StlExecute -Service $service -Source 'writeln asm64(0 ":rax = 1")' -BaseDirectory $root -CurrentFile '<main>'
+     if ($null -eq $result.GetType().GetProperty('Error').GetValue($result, $null)) { throw 'Interpreter incorrectly accepted native-only code.' }
+-    $result = $service.GetType().GetMethod('Execute').Invoke($service, [object[]]@(':eax = 1 writeln :eax', $root, '<main>', $false))
++    $result = Invoke-StlExecute -Service $service -Source ':eax = 1 writeln :eax' -BaseDirectory $root -CurrentFile '<main>'
+     if ($null -eq $result.GetType().GetProperty('Error').GetValue($result, $null)) { throw 'Interpreter accepted direct registers.' }
+-    $result = $service.GetType().GetMethod('Execute').Invoke($service, [object[]]@('writeln memLoadI16BE(1)', $root, '<main>', $false))
++    $result = Invoke-StlExecute -Service $service -Source 'writeln memLoadI16BE(1)' -BaseDirectory $root -CurrentFile '<main>'
+     if ($null -eq $result.GetType().GetProperty('Error').GetValue($result, $null)) { throw 'Interpreter accepted native-only memory access.' }
+     foreach ($bad in @('writeln memLoadI16BE()','writeln memStore64BE(1)','writeln memReverse(1)',
+         'writeln memFindLast(1 2)','writeln memCount(1 2)','writeln memLoad8BE(1)',':rsp = 1','writeln :rbp',':ah = 1',':xmm0 = 1',':bad = 2',
+@@ -86,7 +87,7 @@ try {
+         's=":rax = 1" writeln asm64(0 s)','writeln memLoad8()')) {
+         $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+         $failed = $false
+-        try { $compile.Invoke($null, [object[]]@($bad, $exe, $root, $null)) | Out-Null }
++        try { Invoke-StlCompile -Method $compile -Source $bad -OutputPath $exe -BaseDirectory $root }
+         catch {
+             $e = $_.Exception
+             while ($e.InnerException) { $e = $e.InnerException }
+diff --git a/tests/NativeRawStructuresSmoke.ps1 b/tests/NativeRawStructuresSmoke.ps1
+index f7e1e95..92fd9ff 100644
+--- a/tests/NativeRawStructuresSmoke.ps1
++++ b/tests/NativeRawStructuresSmoke.ps1
+@@ -1,5 +1,6 @@
+ param([Parameter(Mandatory=$true)][string]$AssemblyPath)
+ $ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
+ if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
+     throw 'Use 64-bit Windows PowerShell 5.1.'
+ }
+@@ -11,7 +12,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('stl-raw-structure-' + [Guid]::New
+ [void][IO.Directory]::CreateDirectory($root)
+ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+-    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
+     $info = New-Object Diagnostics.ProcessStartInfo
+     $info.FileName = $exe
+     $info.WorkingDirectory = $root
+@@ -61,7 +62,7 @@ try {
+         ($schema + 'structWrite(1 "R" "b")'))) {
+         $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+         $failed = $false
+-        try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++        try { Invoke-StlCompile -Method $compile -Source $bad -OutputPath $exe -BaseDirectory $root }
+         catch {
+             $e = $_.Exception
+             while ($e.InnerException) { $e = $e.InnerException }
+@@ -70,7 +71,7 @@ try {
+         }
+         if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
+     }
+-    $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@('writeln structSize("R")',$root,'<main>',$false))
++    $result = Invoke-StlExecute -Service $service -Source 'writeln structSize("R")' -BaseDirectory $root -CurrentFile '<main>'
+     if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
+         throw 'Interpreter accepted native-only layout.'
+     }
+diff --git a/tests/NativeSyncSmoke.ps1 b/tests/NativeSyncSmoke.ps1
+index fd6308b..5488eee 100644
+--- a/tests/NativeSyncSmoke.ps1
++++ b/tests/NativeSyncSmoke.ps1
+@@ -1,5 +1,6 @@
+ param([Parameter(Mandatory=$true)][string]$AssemblyPath)
+ $ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
+ if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
+     throw 'Use 64-bit Windows PowerShell 5.1.'
+ }
+@@ -11,7 +12,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('stl-sync-objects-' + [Guid]::NewG
+ [void][IO.Directory]::CreateDirectory($root)
+ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+-    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
+     $info = New-Object Diagnostics.ProcessStartInfo
+     $info.FileName = $exe
+     $info.WorkingDirectory = $root
+@@ -40,7 +41,7 @@ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+ function Test-Rejected([string]$bad) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+     $failed = $false
+-    try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++    try { Invoke-StlCompile -Method $compile -Source $bad -OutputPath $exe -BaseDirectory $root }
+     catch {
+         $e = $_.Exception
+         while ($e.InnerException) { $e = $e.InnerException }
+@@ -97,7 +98,7 @@ try {
+         'extern("clockTicks" "kernel32.dll" "GetTickCount64" "uint64")'
+     )) { Test-Rejected $bad }
+     foreach ($snippet in @('eventCreate(1 0)', 'syncPoll(1)', 'clockTicks()', 'mutexCreate()')) {
+-        $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@($snippet,$root,'<main>',$false))
++        $result = Invoke-StlExecute -Service $service -Source $snippet -BaseDirectory $root -CurrentFile '<main>'
+         if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
+             throw "Interpreter accepted a Native-only sync/clock intrinsic: $snippet"
+         }
+diff --git a/tests/NativeTcpSmoke.ps1 b/tests/NativeTcpSmoke.ps1
+index 74b2cba..38b93f6 100644
+--- a/tests/NativeTcpSmoke.ps1
++++ b/tests/NativeTcpSmoke.ps1
+@@ -1,5 +1,6 @@
+ param([Parameter(Mandatory=$true)][string]$AssemblyPath)
+ $ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
+ if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
+     throw 'Use 64-bit Windows PowerShell 5.1.'
+ }
+@@ -11,7 +12,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('stl-native-tcp-' + [Guid]::NewGui
+ [void][IO.Directory]::CreateDirectory($root)
+ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+-    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
+     $info = New-Object Diagnostics.ProcessStartInfo
+     $info.FileName = $exe
+     $info.WorkingDirectory = $root
+@@ -40,7 +41,7 @@ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+ function Test-Rejected([string]$bad) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+     $failed = $false
+-    try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++    try { Invoke-StlCompile -Method $compile -Source $bad -OutputPath $exe -BaseDirectory $root }
+     catch {
+         $e = $_.Exception
+         while ($e.InnerException) { $e = $e.InnerException }
+@@ -89,7 +90,7 @@ try {
+         'extern("tcpSend" "kernel32.dll" "GetTickCount64" "uint64")'
+     )) { Test-Rejected $bad }
+     foreach ($snippet in @('tcpOpen()', 'tcpCount()', 'ipv4(127 0 0 1)')) {
+-        $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@($snippet,$root,'<main>',$false))
++        $result = Invoke-StlExecute -Service $service -Source $snippet -BaseDirectory $root -CurrentFile '<main>'
+         if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
+             throw "Interpreter accepted a Native-only TCP intrinsic: $snippet"
+         }
+diff --git a/tests/NativeThreadsSmoke.ps1 b/tests/NativeThreadsSmoke.ps1
+index 608a85f..f2667b1 100644
+--- a/tests/NativeThreadsSmoke.ps1
++++ b/tests/NativeThreadsSmoke.ps1
+@@ -1,5 +1,6 @@
+ param([Parameter(Mandatory=$true)][string]$AssemblyPath)
+ $ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
+ if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
+     throw 'Use 64-bit Windows PowerShell 5.1.'
+ }
+@@ -11,7 +12,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('stl-native-threads-' + [Guid]::Ne
+ [void][IO.Directory]::CreateDirectory($root)
+ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+-    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
+     $info = New-Object Diagnostics.ProcessStartInfo
+     $info.FileName = $exe
+     $info.WorkingDirectory = $root
+@@ -40,7 +41,7 @@ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+ function Test-Rejected([string]$bad) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+     $failed = $false
+-    try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++    try { Invoke-StlCompile -Method $compile -Source $bad -OutputPath $exe -BaseDirectory $root }
+     catch {
+         $e = $_.Exception
+         while ($e.InnerException) { $e = $e.InnerException }
+@@ -95,7 +96,7 @@ try {
+         'extern("threadJoin" "kernel32.dll" "GetTickCount64" "uint64")'
+     )) { Test-Rejected $bad }
+     foreach ($snippet in @('threadStart("worker")', 'threadCount()', 'writeln threadId()', 'threadSleep(0)')) {
+-        $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@($snippet,$root,'<main>',$false))
++        $result = Invoke-StlExecute -Service $service -Source $snippet -BaseDirectory $root -CurrentFile '<main>'
+         if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
+             throw "Interpreter accepted native-only thread intrinsic: $snippet"
+         }
+diff --git a/tests/NativeTrackedMemorySmoke.ps1 b/tests/NativeTrackedMemorySmoke.ps1
+index 8ccae6a..116e1f6 100644
+--- a/tests/NativeTrackedMemorySmoke.ps1
++++ b/tests/NativeTrackedMemorySmoke.ps1
+@@ -1,5 +1,6 @@
+ param([Parameter(Mandatory=$true)][string]$AssemblyPath)
+ $ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
+ if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
+     throw 'Use 64-bit Windows PowerShell 5.1.'
+ }
+@@ -11,7 +12,7 @@ $root = Join-Path ([IO.Path]::GetTempPath()) ('stl-tracked-memory-' + [Guid]::Ne
+ [void][IO.Directory]::CreateDirectory($root)
+ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+-    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
+     $info = New-Object Diagnostics.ProcessStartInfo
+     $info.FileName = $exe
+     $info.WorkingDirectory = $root
+@@ -40,7 +41,7 @@ function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
+ function Test-Rejected([string]$bad) {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+     $failed = $false
+-    try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++    try { Invoke-StlCompile -Method $compile -Source $bad -OutputPath $exe -BaseDirectory $root }
+     catch {
+         $e = $_.Exception
+         while ($e.InnerException) { $e = $e.InnerException }
+@@ -76,7 +77,7 @@ try {
+     Test-Run 'rawStruct("R" 0 "x" "uint64" 1) p=structAlloc("R" 1) structCheckedAt(p "R" 1)' 'range exceeds allocation' 2
+     foreach ($bad in @('memLiveBytes(1)','memCheck(1)','ptrCheckedIndex(1 2)','memSlice(1 2)',
+         'memBase()','structCheck(1 "Missing")','memContains(1 "2")')) { Test-Rejected $bad }
+-    $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@('writeln memLiveCount()',$root,'<main>',$false))
++    $result = Invoke-StlExecute -Service $service -Source 'writeln memLiveCount()' -BaseDirectory $root -CurrentFile '<main>'
+     if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
+         throw 'Interpreter accepted native-only manual heap query.'
+     }
+diff --git a/tests/ReflectionArgumentsSmoke.ps1 b/tests/ReflectionArgumentsSmoke.ps1
+new file mode 100644
+index 0000000..77ab48c
+--- /dev/null
++++ b/tests/ReflectionArgumentsSmoke.ps1
+@@ -0,0 +1,50 @@
++# Regression for Windows PowerShell 5.1's ETS wrappers inside object[].
++# Does not load STL.exe or run any network code.
++$ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
++Add-Type -TypeDefinition @'
++public sealed class StlReflectionArgumentFixture
++{
++    public static string Source, OutputPath, BaseDirectory, SourceFile;
++    public static void Compile(string source, string output, string root, string file)
++    {
++        Source = source; OutputPath = output; BaseDirectory = root; SourceFile = file;
++    }
++    public string Execute(string source, string root, string file, bool stream)
++    {
++        return source + "|" + root + "|" + file + "|" + stream.ToString();
++    }
++}
++'@
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-reflection-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++try {
++    $file = Join-Path $root 'test.stl'
++    $output = Join-Path $root 'test.exe'
++    [IO.File]::WriteAllText($file, 'writeln 42')
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath $file
++    # Force an extended PowerShell object as well as provider-origin strings.
++    $source = Add-Member -InputObject $source -MemberType NoteProperty -Name RegressionMarker -Value 1 -PassThru
++    $method = [StlReflectionArgumentFixture].GetMethod('Compile')
++    Invoke-StlCompile -Method $method -Source $source -OutputPath $output -BaseDirectory $root
++    if ([StlReflectionArgumentFixture]::Source -cne 'writeln 42' -or
++        [StlReflectionArgumentFixture]::OutputPath -cne $output -or
++        [StlReflectionArgumentFixture]::BaseDirectory -cne $root -or
++        $null -ne [StlReflectionArgumentFixture]::SourceFile) {
++        throw 'Compile argument marshaling returned incorrect values or lost null.'
++    }
++    Invoke-StlCompile -Method $method -Source $source -OutputPath $output -BaseDirectory $root -SourceFile $file
++    if ([StlReflectionArgumentFixture]::SourceFile -cne $file) {
++        throw 'Explicit source file was not passed through.'
++    }
++    $service = New-Object StlReflectionArgumentFixture
++    $actual = Invoke-StlExecute -Service $service -Source $source -BaseDirectory $root -CurrentFile '<main>'
++    if ($actual -cne ('writeln 42|' + $root + '|<main>|False')) {
++        throw 'Interpreter argument marshaling failed.'
++    }
++    $actual = Invoke-StlExecute -Service $service -Source $source -BaseDirectory $root -CurrentFile '<main>' -StreamOutput $true
++    if ($actual -cne ('writeln 42|' + $root + '|<main>|True')) {
++        throw 'Interpreter stream flag marshaling failed.'
++    }
++    Write-Host 'PASS CLR reflection arguments, wrapped strings, source filename and boolean flag'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }
+diff --git a/tests/ReflectionTestHelpers.ps1 b/tests/ReflectionTestHelpers.ps1
+new file mode 100644
+index 0000000..724d21d
+--- /dev/null
++++ b/tests/ReflectionTestHelpers.ps1
+@@ -0,0 +1,39 @@
++# Windows PowerShell can retain ETS PSObject wrappers on strings coming from
++# Get-Content, Join-Path, or pipeline/function output. MethodInfo.Invoke
++# does not perform PowerShell's per-element coercion on an object[].
++# First cross a CLR string[] type boundary, then copy the real CLR strings
++# into object[] without emitting individual values through the pipeline.
++function Invoke-StlCompile {
++    param(
++        [Reflection.MethodInfo]$Method,
++        [string]$Source,
++        [string]$OutputPath,
++        [string]$BaseDirectory,
++        [string]$SourceFile
++    )
++    [string[]]$text = @($Source, $OutputPath, $BaseDirectory, $SourceFile)
++    [object[]]$parameters = [Array]::CreateInstance([object], 4)
++    [Array]::Copy($text, $parameters, 4)
++    # Preserve the null optional source filename expected by the compiler.
++    if ([string]::IsNullOrEmpty($SourceFile)) {
++        [Array]::Clear($parameters, 3, 1)
++    }
++    [void]$Method.Invoke($null, $parameters)
++}
++
++function Invoke-StlExecute {
++    param(
++        [object]$Service,
++        [string]$Source,
++        [string]$BaseDirectory,
++        [string]$CurrentFile,
++        [bool]$StreamOutput = $false
++    )
++    [string[]]$text = @($Source, $BaseDirectory, $CurrentFile)
++    [bool[]]$flag = @($StreamOutput)
++    [object[]]$parameters = [Array]::CreateInstance([object], 4)
++    [Array]::Copy($text, $parameters, 3)
++    [Array]::Copy($flag, 0, $parameters, 3, 1)
++    $target = $Service.PSObject.BaseObject
++    $target.GetType().GetMethod('Execute').Invoke($target, $parameters)
++}
+diff --git a/tests/TypedBitwiseSmoke.ps1 b/tests/TypedBitwiseSmoke.ps1
+index 63e59d8..671e551 100644
+--- a/tests/TypedBitwiseSmoke.ps1
++++ b/tests/TypedBitwiseSmoke.ps1
+@@ -1,5 +1,6 @@
+ param([Parameter(Mandatory=$true)][string]$AssemblyPath)
+ $ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
+ if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
+     throw 'Use 64-bit Windows PowerShell 5.1.'
+ }
+@@ -7,14 +8,13 @@ if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess)
+ $assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
+ $compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
+ $service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
+-$execute = $service.GetType().GetMethod('Execute')
+ $root = Join-Path ([IO.Path]::GetTempPath()) ('stl-bitwise-' + [Guid]::NewGuid().ToString('N'))
+ [void][IO.Directory]::CreateDirectory($root)
+ 
+ function Normalize([string]$text) { return (($text -replace "`r`n","`n").Trim()) }
+ 
+ function Test-Interpreter([string]$source, [string]$expected, [bool]$fail=$false) {
+-    $result = $execute.Invoke($service, [object[]]@($source, $root, '<main>', $false))
++    $result = Invoke-StlExecute -Service $service -Source $source -BaseDirectory $root -CurrentFile '<main>'
+     if ($fail) {
+         if ($null -eq $result.Error) { throw "Interpreter unexpectedly accepted: $source" }
+     } elseif ($null -ne $result.Error -or (Normalize $result.Output) -cne $expected) {
+@@ -25,7 +25,7 @@ function Test-Interpreter([string]$source, [string]$expected, [bool]$fail=$false
+ function Test-Native([string]$source, [string]$expected, [string]$mode='ok') {
+     $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
+     try {
+-        $compile.Invoke($null, [object[]]@($source, $exe, $root, $null)) | Out-Null
++        Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
+     } catch {
+         $e = $_.Exception
+         while ($e.InnerException) { $e = $e.InnerException }

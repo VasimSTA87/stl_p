@@ -1,0 +1,719 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 58afce4..d95354a 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -1421,6 +1421,9 @@ namespace STL.Compiler.Native
+             {
+                 case "memAlloc": case "memFree": case "memCopy": case "memFill": case "memCompare": case "memFind": case "memEqual":
+                 case "memReverse": case "memCount": case "memFindLast":
++                case "memRealloc": case "memClone":
++                case "binOpen": case "binClose": case "binRead": case "binWrite":
++                case "binSeek": case "binTell": case "binSize": case "binFlush":
+                 case "asm64": case "nativeRdtsc": return true;
+                 default: return false;
+             }
+@@ -1445,8 +1448,10 @@ namespace STL.Compiler.Native
+                 if (count != arity) throw BuiltinArity(name, arity);
+                 return accessKind;
+             }
+-            int expected = name == "nativeRdtsc" ? 0 : name == "memReverse" ? 2 :
+-                (name == "memCopy" || name == "memFill" || name == "memCompare" || name == "memFind" ||
++            int expected = name == "nativeRdtsc" ? 0 :
++                (name == "memReverse" || name == "memRealloc" || name == "memClone" || name == "binOpen") ? 2 :
++                (name == "binRead" || name == "binWrite" || name == "binSeek" ||
++                 name == "memCopy" || name == "memFill" || name == "memCompare" || name == "memFind" ||
+                  name == "memEqual" || name == "memCount" || name == "memFindLast") ? 3 : 1;
+             if (name == "asm64")
+             {
+@@ -1457,7 +1462,7 @@ namespace STL.Compiler.Native
+             if (count != expected) throw BuiltinArity(name, expected);
+             if (name == "memFree") return ValueKind.Number;
+             if (name == "memCompare") return ValueKind.int64;
+-            if (name == "memEqual") return ValueKind.uint1;
++            if (name == "memEqual" || name == "binClose" || name == "binFlush") return ValueKind.uint1;
+             return ValueKind.uint64;
+         }
+ 
+@@ -1512,9 +1517,50 @@ namespace STL.Compiler.Native
+                 emitter.MachineAsm(instructions);
+                 return result;
+             }
++            if (name == "binOpen" || name == "binSize")
++            {
++                // Modes are deliberately restricted to the six binary CRT modes.
++                string mode = "rb";
++                if (name == "binOpen")
++                {
++                    var literal = args[1] as ValueExpression;
++                    var value = literal == null ? null : literal.NativeValue as StringValue;
++                    mode = value == null ? null : value.ToString();
++                    if (mode != "rb" && mode != "wb" && mode != "ab" &&
++                        mode != "r+b" && mode != "w+b" && mode != "a+b")
++                        throw new CompilerException("Native: binOpen expects a literal binary file mode.", 0);
++                }
++                int path = EmitTextArgument(args[0], false);
++                if (name == "binOpen") emitter.BinaryOpen(path, mode);
++                else emitter.BinarySize(path);
++                return result;
++            }
+             MachineArgument(args[0], ValueKind.uint64, name);
++            if (name == "binClose" || name == "binFlush" || name == "binTell" ||
++                name == "binSeek" || name == "binRead" || name == "binWrite")
++            {
++                int file = emitter.NewSlot(); emitter.StoreSlot(file);
++                if (name == "binClose" || name == "binFlush") emitter.BinaryFinish(file, name == "binClose");
++                else if (name == "binTell") emitter.BinaryTell(file);
++                else
++                {
++                    MachineArgument(args[1], name == "binSeek" ? ValueKind.int64 : ValueKind.uint64, name);
++                    int second = emitter.NewSlot(); emitter.StoreSlot(second);
++                    MachineArgument(args[2], name == "binSeek" ? ValueKind.uint8 : ValueKind.uint64, name);
++                    if (name == "binSeek") emitter.BinarySeek(file, second);
++                    else emitter.BinaryTransfer(file, second, name == "binWrite");
++                }
++                return result;
++            }
+             if (name == "memAlloc") emitter.MachineAlloc();
+             else if (name == "memFree") emitter.MachineFree();
++            else if (name == "memRealloc" || name == "memClone")
++            {
++                int address = emitter.NewSlot(); emitter.StoreSlot(address);
++                MachineArgument(args[1], ValueKind.uint64, name);
++                if (name == "memRealloc") emitter.MachineRealloc(address);
++                else emitter.MachineClone(address);
++            }
+             else if (name == "memCopy")
+             {
+                 int destination = emitter.NewSlot(); emitter.StoreSlot(destination);
+diff --git a/STL/Compiler/Native/PeWriter.cs b/STL/Compiler/Native/PeWriter.cs
+index 0296565..61fda19 100644
+--- a/STL/Compiler/Native/PeWriter.cs
++++ b/STL/Compiler/Native/PeWriter.cs
+@@ -11,83 +11,91 @@ namespace STL.Compiler.Native
+     {
+         internal const int TextRva = 0x1000;
+         private const int ImportLookup = 64;
+-        private const int KernelLookup = 240;
+-        internal const int PrintfIat = 336;
+-        internal const int ExitIat = 344;
+-        internal const int CallocIat = 352;
+-        internal const int StrlenIat = 360;
+-        internal const int MemcpyIat = 368;
+-        internal const int StrcmpIat = 376;
+-        internal const int SprintfIat = 384;
+-        internal const int FreeIat = 392;
+-        internal const int SinIat = 400;
+-        internal const int CosIat = 408;
+-        internal const int TanIat = 416;
+-        internal const int StrtodIat = 424;
+-        internal const int GetcharIat = 432;
+-        internal const int FflushIat = 440;
+-        internal const int WfopenIat = 448;
+-        internal const int FcloseIat = 456;
+-        internal const int FseekIat = 464;
+-        internal const int FtellIat = 472;
+-        internal const int FreadIat = 480;
+-        internal const int FwriteIat = 488;
+-        internal const int MemmoveIat = 496;
+-        internal const int MultiByteToWideCharIat = 512;
+-        internal const int GetFileAttributesWIat = 520;
+-        internal const int CopyFileWIat = 528;
+-        internal const int MoveFileWIat = 536;
+-        internal const int DeleteFileWIat = 544;
+-        internal const int GetLastErrorIat = 552;
+-        internal const int GetTickCount64Iat = 560;
+-        internal const int GetCurrentProcessIdIat = 568;
+-        internal const int GetCurrentThreadIdIat = 576;
+-        internal const int SleepIat = 584;
+-        internal const int WideCharToMultiByteIat = 592;
+-        internal const int IatSize = 272;
+-        private const int PrintfName = 608;
+-        private const int ExitName = 640;
+-        private const int CallocName = 672;
+-        private const int StrlenName = 704;
+-        private const int MemcpyName = 736;
+-        private const int StrcmpName = 768;
+-        private const int SprintfName = 800;
+-        private const int FreeName = 832;
+-        private const int SinName = 864;
+-        private const int CosName = 896;
+-        private const int TanName = 928;
+-        private const int StrtodName = 960;
+-        private const int GetcharName = 992;
+-        private const int FflushName = 1024;
+-        private const int WfopenName = 1056;
+-        private const int FcloseName = 1088;
+-        private const int FseekName = 1120;
+-        private const int FtellName = 1152;
+-        private const int FreadName = 1184;
+-        private const int FwriteName = 1216;
+-        private const int MemmoveName = 1248;
+-        private const int MultiByteToWideCharName = 1280;
+-        private const int GetFileAttributesWName = 1312;
+-        private const int CopyFileWName = 1344;
+-        private const int MoveFileWName = 1376;
+-        private const int DeleteFileWName = 1408;
+-        private const int GetLastErrorName = 1440;
+-        private const int GetTickCount64Name = 1472;
+-        private const int GetCurrentProcessIdName = 1504;
+-        private const int GetCurrentThreadIdName = 1536;
+-        private const int SleepName = 1568;
+-        private const int WideCharToMultiByteName = 1600;
+-        private const int DllName = 1632;
+-        private const int KernelName = 1648;
+-        internal const int Format = 1664;
+-        internal const int NewLineFormat = 1672;
+-        internal const int StringFormat = 1680;
+-        internal const int StringNewLineFormat = 1684;
+-        internal const int GcFrames = 1696;
+-        internal const int GcObjects = 1704;
+-        internal const int GcLive = 1712;
+-        internal const int GcBudget = 1720;
+-        internal const int DataSize = 1728;
++        private const int KernelLookup = 272;
++        internal const int PrintfIat = 368;
++        internal const int ExitIat = 376;
++        internal const int CallocIat = 384;
++        internal const int StrlenIat = 392;
++        internal const int MemcpyIat = 400;
++        internal const int StrcmpIat = 408;
++        internal const int SprintfIat = 416;
++        internal const int FreeIat = 424;
++        internal const int SinIat = 432;
++        internal const int CosIat = 440;
++        internal const int TanIat = 448;
++        internal const int StrtodIat = 456;
++        internal const int GetcharIat = 464;
++        internal const int FflushIat = 472;
++        internal const int WfopenIat = 480;
++        internal const int FcloseIat = 488;
++        internal const int FseekIat = 496;
++        internal const int FtellIat = 504;
++        internal const int FreadIat = 512;
++        internal const int FwriteIat = 520;
++        internal const int MemmoveIat = 528;
++        internal const int ReallocIat = 536;
++        internal const int FerrorIat = 544;
++        internal const int Fseek64Iat = 552;
++        internal const int Ftell64Iat = 560;
++        internal const int MultiByteToWideCharIat = 576;
++        internal const int GetFileAttributesWIat = 584;
++        internal const int CopyFileWIat = 592;
++        internal const int MoveFileWIat = 600;
++        internal const int DeleteFileWIat = 608;
++        internal const int GetLastErrorIat = 616;
++        internal const int GetTickCount64Iat = 624;
++        internal const int GetCurrentProcessIdIat = 632;
++        internal const int GetCurrentThreadIdIat = 640;
++        internal const int SleepIat = 648;
++        internal const int WideCharToMultiByteIat = 656;
++        internal const int IatSize = 304;
++        private const int PrintfName = 672;
++        private const int ExitName = 704;
++        private const int CallocName = 736;
++        private const int StrlenName = 768;
++        private const int MemcpyName = 800;
++        private const int StrcmpName = 832;
++        private const int SprintfName = 864;
++        private const int FreeName = 896;
++        private const int SinName = 928;
++        private const int CosName = 960;
++        private const int TanName = 992;
++        private const int StrtodName = 1024;
++        private const int GetcharName = 1056;
++        private const int FflushName = 1088;
++        private const int WfopenName = 1120;
++        private const int FcloseName = 1152;
++        private const int FseekName = 1184;
++        private const int FtellName = 1216;
++        private const int FreadName = 1248;
++        private const int FwriteName = 1280;
++        private const int MemmoveName = 1312;
++        private const int MultiByteToWideCharName = 1344;
++        private const int GetFileAttributesWName = 1376;
++        private const int CopyFileWName = 1408;
++        private const int MoveFileWName = 1440;
++        private const int DeleteFileWName = 1472;
++        private const int GetLastErrorName = 1504;
++        private const int GetTickCount64Name = 1536;
++        private const int GetCurrentProcessIdName = 1568;
++        private const int GetCurrentThreadIdName = 1600;
++        private const int SleepName = 1632;
++        private const int WideCharToMultiByteName = 1664;
++        private const int ReallocName = 1696;
++        private const int FerrorName = 1728;
++        private const int Fseek64Name = 1760;
++        private const int Ftell64Name = 1792;
++        private const int DllName = 1824;
++        private const int KernelName = 1840;
++        internal const int Format = 1856;
++        internal const int NewLineFormat = 1864;
++        internal const int StringFormat = 1872;
++        internal const int StringNewLineFormat = 1876;
++        internal const int GcFrames = 1888;
++        internal const int GcObjects = 1896;
++        internal const int GcLive = 1904;
++        internal const int GcBudget = 1912;
++        internal const int DataSize = 1920;
+         private const int FileAlignment = 0x200;
+         private const int SectionAlignment = 0x1000;
+         private const int HeadersSize = 0x200;
+@@ -201,7 +209,7 @@ namespace STL.Compiler.Native
+                 w.Write(rva + KernelName); w.Write(rva + MultiByteToWideCharIat);
+                 // Third descriptor is zero; lookup and IAT arrays have zero terminators.
+                 stream.Position = ImportLookup;
+-                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName, SinName, CosName, TanName, StrtodName, GetcharName, FflushName, WfopenName, FcloseName, FseekName, FtellName, FreadName, FwriteName, MemmoveName })
++                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName, SinName, CosName, TanName, StrtodName, GetcharName, FflushName, WfopenName, FcloseName, FseekName, FtellName, FreadName, FwriteName, MemmoveName, ReallocName, FerrorName, Fseek64Name, Ftell64Name })
+                     w.Write((ulong)(rva + name));
+                 w.Write(0UL);
+                 stream.Position = KernelLookup;
+@@ -209,7 +217,7 @@ namespace STL.Compiler.Native
+                     w.Write((ulong)(rva + name));
+                 w.Write(0UL);
+                 stream.Position = PrintfIat;
+-                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName, SinName, CosName, TanName, StrtodName, GetcharName, FflushName, WfopenName, FcloseName, FseekName, FtellName, FreadName, FwriteName, MemmoveName })
++                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName, SinName, CosName, TanName, StrtodName, GetcharName, FflushName, WfopenName, FcloseName, FseekName, FtellName, FreadName, FwriteName, MemmoveName, ReallocName, FerrorName, Fseek64Name, Ftell64Name })
+                     w.Write((ulong)(rva + name));
+                 w.Write(0UL);
+                 stream.Position = MultiByteToWideCharIat;
+@@ -237,6 +245,10 @@ namespace STL.Compiler.Native
+                 stream.Position = FreadName; w.Write((ushort)0); AsciiZ(w, "fread");
+                 stream.Position = FwriteName; w.Write((ushort)0); AsciiZ(w, "fwrite");
+                 stream.Position = MemmoveName; w.Write((ushort)0); AsciiZ(w, "memmove");
++                stream.Position = ReallocName; w.Write((ushort)0); AsciiZ(w, "realloc");
++                stream.Position = FerrorName; w.Write((ushort)0); AsciiZ(w, "ferror");
++                stream.Position = Fseek64Name; w.Write((ushort)0); AsciiZ(w, "_fseeki64");
++                stream.Position = Ftell64Name; w.Write((ushort)0); AsciiZ(w, "_ftelli64");
+                 stream.Position = MultiByteToWideCharName; w.Write((ushort)0); AsciiZ(w, "MultiByteToWideChar");
+                 stream.Position = GetFileAttributesWName; w.Write((ushort)0); AsciiZ(w, "GetFileAttributesW");
+                 stream.Position = CopyFileWName; w.Write((ushort)0); AsciiZ(w, "CopyFileW");
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index cbe654b..29df85b 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -376,6 +376,33 @@ namespace STL.Compiler.Native
+             RaxToValue();
+         }
+ 
++        public void MachineRealloc(int addressSlot)
++        {
++            ValueToRax();
++            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "memRealloc: zero size");
++            CompareRaxConstant(64UL * 1024 * 1024);
++            RuntimeCheck(0x86, "memRealloc: size exceeds 64 MiB");
++            Emit(0x48, 0x89, 0xC2); // mov rdx,rax (new size)
++            LoadPointerRcx(addressSlot);
++            CallImport(PeWriter.ReallocIat);
++            CheckRaxNonzero("memRealloc: allocation failed");
++            RaxToValue();
++        }
++
++        public void MachineClone(int addressSlot)
++        {
++            // Validate source and count before allocating.
++            ValueToRax();
++            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "memClone: zero size");
++            CompareRaxConstant(64UL * 1024 * 1024);
++            RuntimeCheck(0x86, "memClone: size exceeds 64 MiB");
++            int count = SaveRax();
++            CheckBinaryBuffer(addressSlot, count, "memClone");
++            LoadSlot(count); MachineAlloc();
++            int destination = NewSlot(); StoreSlot(destination);
++            LoadSlot(count); MachineCopy(destination, addressSlot);
++        }
++
+         public void MachineFree()
+         {
+             ValueToRax();
+@@ -2686,6 +2713,99 @@ namespace STL.Compiler.Native
+             CheckEaxZero("file close failed");
+         }
+ 
++        // Raw buffers and FILE* handles are owned by the STL program. These
++        // operations use the same CRT as memAlloc/memFree and existing text IO.
++        private void CheckBinaryBuffer(int buffer, int count, string operation)
++        {
++            LoadPointerRcx(buffer);
++            CheckRcxNonzero(operation + ": null buffer");
++            LoadPointerRdx(count);
++            var empty = new Label();
++            Emit(0x48, 0x85, 0xD2); JumpCondition(0x84, empty);
++            Emit(0x48, 0x8D, 0x44, 0x11, 0xFF); // lea rax,[rcx+rdx-1]
++            Emit(0x48, 0x39, 0xC8); RuntimeCheck(0x83, operation + ": address range overflow");
++            Mark(empty);
++        }
++
++        private void CheckRcxNonzero(string message)
++        {
++            Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, message);
++        }
++
++        private void LoadBinaryHandle(int file, string operation)
++        {
++            LoadPointerRcx(file);
++            CheckRcxNonzero(operation + ": null file handle");
++        }
++
++        public void BinaryOpen(int path, string mode)
++        {
++            int file = OpenFile(WidePath(path), mode);
++            LoadSlot(file);
++        }
++
++        public void BinaryFinish(int file, bool close)
++        {
++            LoadBinaryHandle(file, close ? "binClose" : "binFlush");
++            CallImport(close ? PeWriter.FcloseIat : PeWriter.FflushIat);
++            CheckEaxZero(close ? "binClose: file close failed" : "binFlush: file flush failed");
++            LoadInteger(1);
++        }
++
++        public void BinaryTell(int file)
++        {
++            LoadBinaryHandle(file, "binTell");
++            CallImport(PeWriter.Ftell64Iat);
++            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x89, "binTell: file position unavailable");
++            RaxToValue();
++        }
++
++        public void BinarySeek(int file, int offset)
++        {
++            ValueToRax();
++            CompareRaxConstant(2);
++            RuntimeCheck(0x86, "binSeek: origin must be 0, 1 or 2");
++            Emit(0x49, 0x89, 0xC0); // mov r8,rax (origin)
++            LoadBinaryHandle(file, "binSeek");
++            LoadPointerRdx(offset); // signed 64-bit offset
++            CallImport(PeWriter.Fseek64Iat);
++            CheckEaxZero("binSeek: file seek failed");
++            BinaryTell(file);
++        }
++
++        public void BinarySize(int path)
++        {
++            int file = OpenFile(WidePath(path), "rb");
++            LoadPointerRcx(file);
++            Emit(0x31, 0xD2, 0x41, 0xB8); Int32(2); // SEEK_END
++            CallImport(PeWriter.Fseek64Iat);
++            CheckEaxZero("binSize: file seek failed");
++            BinaryTell(file);
++            int size = NewSlot(); StoreSlot(size);
++            CloseFile(file);
++            LoadSlot(size);
++        }
++
++        public void BinaryTransfer(int file, int buffer, bool write)
++        {
++            string operation = write ? "binWrite" : "binRead";
++            ValueToRax();
++            CompareRaxConstant(64UL * 1024 * 1024);
++            RuntimeCheck(0x86, operation + ": size exceeds 64 MiB");
++            int count = SaveRax();
++            CheckBinaryBuffer(buffer, count, operation);
++            LoadBinaryHandle(file, operation);
++            // fread/fwrite(buffer, 1, count, file): result is number of bytes.
++            LoadPointerRcx(buffer); Emit(0xBA); Int32(1);
++            LoadR8(count); LoadR9(file);
++            CallImport(write ? PeWriter.FwriteIat : PeWriter.FreadIat);
++            if (write) CheckRaxEqualsSlot(count, "binWrite: short write");
++            int actual = SaveRax();
++            LoadPointerRcx(file); CallImport(PeWriter.FerrorIat);
++            CheckEaxZero(operation + ": file IO error");
++            LoadSlot(actual);
++        }
++
+         public void FileRead(int path)
+         {
+             int file = OpenFile(WidePath(path), "rb");
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index 0f678b1..23cdcdd 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -66,7 +66,7 @@ namespace STL.Editor
+         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+diff --git a/docs/STL-BINARY-FILES.md b/docs/STL-BINARY-FILES.md
+new file mode 100644
+index 0000000..11b3980
+--- /dev/null
++++ b/docs/STL-BINARY-FILES.md
+@@ -0,0 +1,95 @@
++# STL Native — realloc, clone and binary files (patch 12)
++
++Requires patches 08, 09, 10 v2 and 11. These are Native x64 intrinsics, not
++interpreter emulation. All addresses and handles are exact uint64 values.
++
++## Unmanaged allocation
++
++| Function | Result | Contract |
++| --- | --- | --- |
++| memRealloc(address newSize) | uint64 address | CRT realloc; address may be 0; size 1..64 MiB |
++| memClone(address size) | uint64 address | Independent allocation with an exact byte-for-byte copy; size 1..64 MiB |
++
++Reallocation preserves the first min(oldSize,newSize) bytes. The extra bytes
++on growth are unspecified until initialized. The original address and all
++aliases must be considered invalid after successful reallocation, even if
++the numeric address did not change. Assign the return value back to your
++pointer. Allocation failure terminates the program with a runtime error;
++zero size is rejected (use memFree explicitly). A clone must be freed
++independently of the original. Only pass live unmanaged CRT allocations to
++memRealloc/memFree, not STL-managed strings or arrays.
++
++## Binary files
++
++| Function | Result |
++| --- | --- |
++| binOpen(path mode) | uint64 FILE* handle |
++| binClose(file) | uint1 (1 on success) |
++| binRead(file buffer count) | uint64 bytes actually read |
++| binWrite(file buffer count) | uint64 bytes written |
++| binSeek(file offset origin) | uint64 new position |
++| binTell(file) | uint64 current position |
++| binSize(path) | uint64 file size |
++| binFlush(file) | uint1 (1 on success) |
++
++The path is a string; Unicode paths use the existing wide CRT open routine.
++The mode must be one of the literal strings:
++
++- "rb": read existing file.
++- "wb": create or truncate, write only.
++- "ab": append, create if absent.
++- "r+b": read/write existing file.
++- "w+b": read/write, create or truncate.
++- "a+b": read/append, create if absent.
++
++binRead and binWrite preserve every byte, including NUL and invalid UTF-8.
++Count is limited to 0..64 MiB per operation; use repeated operations for
++larger files. A short read is valid at EOF (zero means no bytes read);
++only actual read bytes are initialized by the operation. binWrite
++requires a complete write, otherwise execution terminates. Close the
++handle with binClose exactly once, and use binFlush only for output
++streams. Follow CRT update-stream rules: seek or flush as required when
++switching reading/writing directions.
++
++binSeek accepts an int64 offset, with origin 0 (start), 1 (current),
++or 2 (end). binTell / binSize use the 64-bit CRT position API.
++binSize opens a separate read-only handle and closes it; flush or close
++pending writes before querying file size. A seek beyond EOF does not
++itself extend the file.
++
++Null handles/buffers, excessive count, wrapped address ranges, invalid
++origins, failed opens, I/O errors and short writes are detected. These raw
++operations cannot verify whether a non-null handle or address is live or
++whether the buffer is large enough. Do not pass arbitrary pointers,
++closed handles, or pointers from a different CRT allocator.
++
++## Example
++
++```stl
++p = memAlloc(4)
++memStore32BE(p uint32 #12345678)
++f = binOpen("data.bin" "wb")
++writeln binWrite(f p 4)
++binClose(f)
++p = memRealloc(p 8)
++f = binOpen("data.bin" "rb")
++writeln binRead(f p 8)
++writeln memLoad32BE(p)
++binClose(f)
++memFree(p)
++```
++
++Outputs: 4, 4, 305419896.
++
++## Native regression tests
++
++From the repository root after the ordinary STL development build:
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/NativeBinaryFilesSmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++```
++
++Use 64-bit Windows PowerShell 5.1 and the actual assembly path. The suite
++checks raw file bytes independently, short reads, EOF, seek above 2 GiB,
++Unicode paths, memory resizing, error paths and a foreign import call.
++No single-file deployment build is required.
+diff --git a/tests/NativeBinaryFiles.expected.txt b/tests/NativeBinaryFiles.expected.txt
+new file mode 100644
+index 0000000..594351b
+--- /dev/null
++++ b/tests/NativeBinaryFiles.expected.txt
+@@ -0,0 +1,25 @@
++16744449
++1
++16744449
++12
++1
++12
++1
++12
++8
++4
++170
++0
++2147483648
++2147483648
++0
++12
++16744449
++0
++10
++2
++1
++1
++1
++13
++77
+diff --git a/tests/NativeBinaryFiles.stl b/tests/NativeBinaryFiles.stl
+new file mode 100644
+index 0000000..253a7cc
+--- /dev/null
++++ b/tests/NativeBinaryFiles.stl
+@@ -0,0 +1,48 @@
++// Raw buffers survive realloc and clone. Contents after growth are unspecified
++// until initialized; never read the newly added bytes before storing them.
++p = memAlloc(4)
++memStore32BE(p uint32 #00FF8001)
++p = memRealloc(p 12)
++writeln memLoad32BE(p)
++memStore32BE(p + uint64 4 uint32 #12345678)
++memStore32BE(p + uint64 8 uint32 #000000AA)
++q = memClone(p 12)
++writeln memEqual(p q 12)
++p = memRealloc(p 4)
++writeln memLoad32BE(p)
++
++// The binary file stores NUL, FF, and invalid UTF-8 bytes unchanged.
++path = "stl_patch12_дані.bin"
++f = binOpen(path "wb")
++writeln binWrite(f q 12)
++writeln binFlush(f)
++writeln binTell(f)
++writeln binClose(f)
++writeln binSize(path)
++
++f = binOpen(path "r+b")
++writeln binSeek(f int64 -4 2)
++writeln binRead(f p 4)
++writeln memLoad32BE(p)
++writeln binRead(f p 4)
++writeln binSeek(f int64 2147483648 0)
++writeln binTell(f)
++writeln binSeek(f 0 0)
++writeln binRead(f q 12)
++writeln memLoad32BE(q)
++writeln binRead(f q 0)
++writeln binSeek(f int64 -2 2)
++writeln binRead(f p 4)
++writeln binClose(f)
++
++f = binOpen(path "ab")
++writeln binWrite(f q 1)
++writeln binClose(f)
++writeln binSize(path)
++
++r = memRealloc(0 1)
++memStore8(r 77)
++writeln memLoad8(r)
++memFree(r)
++memFree(q)
++memFree(p)
+diff --git a/tests/NativeBinaryFilesSmoke.ps1 b/tests/NativeBinaryFilesSmoke.ps1
+new file mode 100644
+index 0000000..e62af4b
+--- /dev/null
++++ b/tests/NativeBinaryFilesSmoke.ps1
+@@ -0,0 +1,87 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-binary-file-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(10000)) { throw 'Native binary file test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = $out.Result.Trim() -replace "`r`n","`n"
++        if ($p.ExitCode -ne $exitCode -or ($exitCode -eq 0 -and $actual -cne $expected) -or
++            ($exitCode -ne 0 -and !$actual.Contains($expected))) {
++            throw "Expected exit=$exitCode, output=$expected; got exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++try {
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeBinaryFiles.stl')
++    $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeBinaryFiles.expected.txt')).Trim() -replace "`r`n","`n"
++    Test-Run $source $expected
++    # Verify actual bytes independently of STL's load/read implementation.
++    $files = @(Get-ChildItem -LiteralPath $root -Filter '*.bin')
++    if ($files.Count -ne 1) { throw 'Expected one binary file.' }
++    $bytes = [IO.File]::ReadAllBytes($files[0].FullName)
++    if ([BitConverter]::ToString($bytes) -cne '00-FF-80-01-12-34-56-78-00-00-00-AA-00') {
++        throw 'Binary file byte mismatch.'
++    }
++    Write-Host 'PASS resize, clone, binary bytes, EOF, partial read, append, 64-bit seek'
++
++    # Verify ordinary operations and external imports still resolve after IAT relocation.
++    Test-Run 'writeln 42' '42'
++    Test-Run ('extern("nativePid" "kernel32.dll" "GetCurrentProcessId" "u32")' + "`n" + 'writeln nativePid() > 0') '1'
++
++    Test-Run 'writeln memRealloc(0 0)' 'zero size' 2
++    Test-Run 'writeln memRealloc(0 67108865)' 'size exceeds' 2
++    Test-Run 'writeln memClone(0 1)' 'null buffer' 2
++    Test-Run 'writeln memClone(1 0)' 'zero size' 2
++    Test-Run 'writeln binTell(0)' 'null file handle' 2
++    Test-Run 'writeln binClose(0)' 'null file handle' 2
++    Test-Run 'writeln binRead(0 1 0)' 'null file handle' 2
++    Test-Run 'writeln binWrite(0 0 0)' 'null buffer' 2
++    Test-Run 'writeln binSeek(0 0 3)' 'origin must be' 2
++    Test-Run 'writeln binRead(0 1 67108865)' 'size exceeds' 2
++    Test-Run 'writeln binRead(0 uint64 18446744073709551615 2)' 'address range overflow' 2
++    Test-Run 'writeln binOpen("nonexistent-patch12-file.bin" "rb")' 'cannot open file' 2
++
++    foreach ($bad in @('binOpen("a" "r")','mode = "rb" binOpen("a" mode)',
++        'binOpen("a")','binSeek(1 0)','binWrite(1 2)','memRealloc(1)','memClone(1)')) {
++        $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++        $failed = $false
++        try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++        catch {
++            $e = $_.Exception
++            while ($e.InnerException) { $e = $e.InnerException }
++            if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++            $failed = $true
++        }
++        if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
++    }
++    $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@('writeln binTell(0)',$root,'<main>',$false))
++    if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
++        throw 'Interpreter accepted native-only file handle.'
++    }
++    Write-Host 'PASS failure modes, native-only enforcement, import relocation'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }

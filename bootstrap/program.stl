@@ -1,0 +1,14 @@
+// Factorial, signed arithmetic and branches
+n = 5
+product = 1
+while n > 1 {
+    product = product * n
+    n = n - 1
+}
+writeln product
+if product == 120 {
+    writeln (7 + 3) * 4 + 2
+} else {
+    writeln 0
+}
+writeln -3 * 4 + 2

@@ -1,0 +1,1823 @@
+diff --git a/ROADMAP.md b/ROADMAP.md
+index 9d62f52..d66af56 100644
+--- a/ROADMAP.md
++++ b/ROADMAP.md
+@@ -94,3 +94,14 @@
+   із локальними Linux-сокетами та документацію STL-NATIVE-UDP.md.
+   Повна інтеграція Windows, IPv6, multicast, TLS/DTLS, асинхронні
+   операції та потокобезпечний доступ ще не підтверджені/не реалізовані.
++
++## IPv6 та dual-stack (0.3, патч 24)
++- 18 нових функцій Native x64: TCP/UDP IPv6, перетворення адрес,
++  DNS, 24-байтні записи endpoint, scope ID, налаштування IPV6_V6ONLY.
++- Успадкування сімейства адрес TCP-підключеннями, спільні TCP/UDP
++  операції обох сімейств, один ліміт 64 сокети, перевірені буфери,
++  порт/адреса відправника, змішане очікування IPv4/IPv6.
++- Додано Windows smoke-тести, ізольовані перевірки машинних
++  послідовностей і Linux ABI mirror з локальними IPv6/dual-stack сокетами.
++  TLS/DTLS, multicast, асинхронне DNS, IOCP та повна перевірка Windows
++  залишаються у плані.
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index e234a2a..4637fb8 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -339,7 +339,7 @@ namespace STL.Compiler.Native
+ 
+         private readonly Dictionary<string, X64Emitter.Label> threadEntries =
+             new Dictionary<string, X64Emitter.Label>(StringComparer.Ordinal);
+-        private bool threadApiUsed, threadLifecycleUsed, syncApiUsed, clockApiUsed, tcpApiUsed, tcpPollUsed, tcpResolveUsed, udpApiUsed;
++        private bool threadApiUsed, threadLifecycleUsed, syncApiUsed, clockApiUsed, tcpApiUsed, tcpPollUsed, tcpResolveUsed, udpApiUsed, ipv6TextUsed, ipv6ResolveUsed;
+         private readonly Dictionary<string, ForeignSignature> tcpImports = new Dictionary<string, ForeignSignature>(StringComparer.Ordinal);
+ 
+         private static bool IsTcpIntrinsic(string name)
+@@ -372,6 +372,37 @@ namespace STL.Compiler.Native
+             }
+         }
+ 
++        private static bool IsIpv6Intrinsic(string name)
++        {
++            switch (name)
++            {
++                case "ipv6Endpoint": case "ipv6Text": case "netResolve6":
++                case "tcpOpen6": case "udpOpen6": case "tcpBind6": case "tcpConnect6":
++                case "udpBind6": case "udpConnect6": case "udpSendTo6": case "udpReceiveFrom6":
++                case "tcpLocalEndpoint6": case "tcpPeerEndpoint6":
++                case "udpLocalEndpoint6": case "udpPeerEndpoint6": case "udpSenderEndpoint6":
++                case "netFamily": case "netSetV6Only": return true;
++                default: return false;
++            }
++        }
++
++        private static ValueKind Ipv6ResultKind(string name, int count)
++        {
++            int arity = name == "ipv6Endpoint" || name == "udpSendTo6" ? 4 :
++                name == "netResolve6" || name == "udpReceiveFrom6" ? 3 :
++                name == "tcpOpen6" || name == "udpOpen6" ? 0 :
++                name == "ipv6Text" || name == "netFamily" ? 1 : 2;
++            if (count != arity) throw BuiltinArity(name, arity);
++            switch (name)
++            {
++                case "tcpOpen6": case "udpOpen6": return ValueKind.uint64;
++                case "ipv6Text": return ValueKind.String;
++                case "netResolve6": case "udpSendTo6": case "udpReceiveFrom6": return ValueKind.int32;
++                case "netFamily": return ValueKind.uint8;
++                default: return ValueKind.uint1;
++            }
++        }
++
+         private static ValueKind UdpResultKind(string name, int count)
+         {
+             int arity = name == "udpSendTo" ? 5 :
+@@ -426,7 +457,10 @@ namespace STL.Compiler.Native
+             if (tcpPollUsed)
+                 foreach (string export in new[] { "select", "__WSAFDIsSet" })
+                     tcpImports.Add(export, ThreadImport("ws2_32.dll", export));
+-            if (tcpResolveUsed)
++            if (ipv6TextUsed)
++                foreach (string export in new[] { "InetPtonW", "InetNtopW" })
++                    tcpImports.Add(export, ThreadImport("ws2_32.dll", export));
++            if (tcpResolveUsed || ipv6ResolveUsed)
+                 foreach (string export in new[] { "GetAddrInfoW", "FreeAddrInfoW" })
+                     tcpImports.Add(export, ThreadImport("ws2_32.dll", export));
+         }
+@@ -896,6 +930,7 @@ namespace STL.Compiler.Native
+             if (tcpApiUsed) emitter.EmitTcpRuntime(tcpImports["closesocket"], tcpImports["WSAGetLastError"]);
+             if (tcpPollUsed) emitter.EmitTcpPollRuntime(tcpImports["select"], tcpImports["__WSAFDIsSet"], tcpImports["WSAGetLastError"]);
+             if (tcpResolveUsed) emitter.EmitTcpResolveRuntime(tcpImports["GetAddrInfoW"], tcpImports["FreeAddrInfoW"]);
++            if (ipv6ResolveUsed) emitter.EmitTcpResolveRuntime(tcpImports["GetAddrInfoW"], tcpImports["FreeAddrInfoW"], true);
+             emitter.EmitHeapRuntime();
+             return foreignImports;
+         }
+@@ -1447,6 +1482,14 @@ namespace STL.Compiler.Native
+                     syncApiUsed = true;
+                     return SyncResultKind(call.NativeName, args.Count);
+                 }
++                if (IsIpv6Intrinsic(call.NativeName))
++                {
++                    tcpApiUsed = true;
++                    if (call.NativeName == "ipv6Endpoint" || call.NativeName == "ipv6Text") ipv6TextUsed = true;
++                    if (call.NativeName == "netResolve6") ipv6ResolveUsed = true;
++                    if (call.NativeName == "udpSendTo6" || call.NativeName == "udpReceiveFrom6") udpApiUsed = true;
++                    return Ipv6ResultKind(call.NativeName, args.Count);
++                }
+                 if (IsUdpIntrinsic(call.NativeName))
+                 {
+                     tcpApiUsed = udpApiUsed = true;
+@@ -2310,7 +2353,7 @@ namespace STL.Compiler.Native
+         {
+             if (name.StartsWith(":", StringComparison.Ordinal) || IsArrayMemoryIntrinsic(name) ||
+                 IsRawStructureIntrinsic(name) || IsThreadIntrinsic(name) || IsSyncIntrinsic(name) ||
+-                IsClockIntrinsic(name) || IsTcpIntrinsic(name) || IsUdpIntrinsic(name)) return true;
++                IsClockIntrinsic(name) || IsTcpIntrinsic(name) || IsUdpIntrinsic(name) || IsIpv6Intrinsic(name)) return true;
+             bool store, bigEndian; ValueKind kind;
+             if (TryMemoryAccess(name, out store, out kind, out bigEndian)) return true;
+             string operation; int width, arity;
+@@ -2396,6 +2439,73 @@ namespace STL.Compiler.Native
+             int slot = emitter.NewSlot(); emitter.StoreSlot(slot); return slot;
+         }
+ 
++        private ValueKind EmitIpv6Intrinsic(FunctionalExpression call)
++        {
++            string name = call.NativeName;
++            var args = call.NativeArguments;
++            ValueKind result = Ipv6ResultKind(name, args.Count);
++            ForeignSignature error = tcpImports["WSAGetLastError"];
++            int protocol = name.StartsWith("udp", StringComparison.Ordinal) ? 2 : 1;
++            if (name == "tcpOpen6" || name == "udpOpen6")
++                emitter.MachineTcpOpen(threadGetId, tcpImports["WSASocketW"], error, protocol, 23);
++            else if (name == "ipv6Endpoint" || name == "netResolve6")
++            {
++                if (EmitExpression(args[0]) != ValueKind.String)
++                    throw new CompilerException("Native: " + name + " requires a string.", 0);
++                int host = emitter.PrepareForeignArgument(ForeignKind.Utf16);
++                if (name == "ipv6Endpoint")
++                {
++                    int port = EmitSocketWord(args[1], ValueKind.uint16, name);
++                    int scope = EmitSocketWord(args[2], ValueKind.uint32, name);
++                    int endpoint = EmitSocketWord(args[3], ValueKind.uint64, name);
++                    emitter.MachineIpv6Parse(host, port, scope, endpoint, threadGetId, tcpImports["InetPtonW"], error);
++                }
++                else
++                {
++                    int output = EmitSocketWord(args[1], ValueKind.uint64, name);
++                    int capacity = EmitSocketWord(args[2], ValueKind.uint32, name);
++                    emitter.MachineTcpResolveAll(host, output, capacity, threadGetId, true);
++                }
++            }
++            else
++            {
++                int first = EmitSocketWord(args[0], ValueKind.uint64, name);
++                if (name == "ipv6Text")
++                    emitter.MachineIpv6Text(first, threadGetId, tcpImports["InetNtopW"], error);
++                else if (name == "netFamily")
++                    emitter.MachineSocketFamily(first, threadGetId);
++                else if (name == "netSetV6Only")
++                {
++                    int flag = EmitSocketWord(args[1], ValueKind.uint1, name);
++                    emitter.MachineTcpSetOption(first, flag, 41, 27, threadGetId, tcpImports["setsockopt"], error, 0, 23);
++                }
++                else if (name == "udpSendTo6" || name == "udpReceiveFrom6")
++                {
++                    int buffer = EmitSocketWord(args[1], ValueKind.uint64, name);
++                    int count = EmitSocketWord(args[2], ValueKind.uint32, name);
++                    if (name == "udpSendTo6")
++                    {
++                        int endpoint = EmitSocketWord(args[3], ValueKind.uint64, name);
++                        emitter.MachineUdpSendTo(first, buffer, count, endpoint, -1, threadGetId, tcpImports["sendto"], error, true);
++                    }
++                    else emitter.MachineUdpReceiveFrom(first, buffer, count, threadGetId, tcpImports["recvfrom"], error, true);
++                }
++                else
++                {
++                    int endpoint = EmitSocketWord(args[1], ValueKind.uint64, name);
++                    if (name == "udpSenderEndpoint6")
++                        emitter.MachineUdpSender6(first, endpoint, threadGetId);
++                    else if (name.EndsWith("Endpoint6", StringComparison.Ordinal))
++                        emitter.MachineIpv6Endpoint(first, endpoint, threadGetId,
++                            tcpImports[name.Contains("Local") ? "getsockname" : "getpeername"], error, protocol);
++                    else
++                        emitter.MachineIpv6AddressOperation(first, endpoint, threadGetId,
++                            tcpImports[name.EndsWith("Bind6", StringComparison.Ordinal) ? "bind" : "connect"], error, protocol);
++                }
++            }
++            return result;
++        }
++
+         private ValueKind EmitUdpIntrinsic(FunctionalExpression call)
+         {
+             string name = call.NativeName;
+@@ -2457,7 +2567,7 @@ namespace STL.Compiler.Native
+                     if (name == "udpSetBlocking")
+                         emitter.MachineTcpBlocking(token, argument, threadGetId, tcpImports["ioctlsocket"], error, udp);
+                     else if (name == "udpSetBroadcast")
+-                        emitter.MachineTcpSetOption(token, argument, 0xFFFF, 0x20, threadGetId, tcpImports["setsockopt"], error, udp);
++                        emitter.MachineTcpSetOption(token, argument, 0xFFFF, 0x20, threadGetId, tcpImports["setsockopt"], error, udp, 2);
+                     else emitter.MachineTcpTimeout(token, argument, name == "udpSetReceiveTimeout", threadGetId,
+                         tcpImports["setsockopt"], error, udp);
+                 }
+@@ -2667,6 +2777,7 @@ namespace STL.Compiler.Native
+             if (IsSyncIntrinsic(name)) return EmitSyncIntrinsic(call);
+             if (IsTcpIntrinsic(name)) return EmitTcpIntrinsic(call);
+             if (IsUdpIntrinsic(name)) return EmitUdpIntrinsic(call);
++            if (IsIpv6Intrinsic(name)) return EmitIpv6Intrinsic(call);
+             if (IsClockIntrinsic(name))
+             {
+                 if (args.Count != 0) throw BuiltinArity(name, 0);
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 1c4a22b..d2a2181 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -2567,12 +2567,15 @@ namespace STL.Compiler.Native
+             LoadSlot(closed); EndFrame(false);
+         }
+ 
+-        // Owner-only Winsock IPv4 TCP/UDP registry (64 sockets total).
++        // Owner-only Winsock IPv4/IPv6 TCP/UDP registry (64 sockets total).
+         // Header: sequence (0), TCP live count (8), shared DWORD last error
+-        // (16), padding, UDP live count (24). Each 32-byte slot:
++        // (16), padding, UDP live count (24). Each 64-byte slot:
+         // token (0), SOCKET (8), kind DWORD (16: 1 TCP, 2 UDP), sender-valid
+-        // DWORD (20), last UDP sender address DWORD (24), port DWORD (28).
+-        private const int TcpCapacity = 64, TcpSlotSize = 32, TcpHeaderSize = 32;
++        // DWORD (20), last UDP IPv4 address DWORD (24), port DWORD (28),
++        // family DWORD (32: AF_INET=2, AF_INET6=23), padding, and
++        // last UDP IPv6 endpoint record (40..63).
++        private const int TcpCapacity = 64, TcpSlotSize = 64, TcpHeaderSize = 32;
++        private const int Ipv6EndpointSize = 24, Ipv6SockaddrSize = 28;
+         private int tcpRegistry = -1;
+         private readonly Label tcpFind = new Label();
+         private readonly Label tcpCloseSlot = new Label();
+@@ -2654,7 +2657,7 @@ namespace STL.Compiler.Native
+             return SaveRax();
+         }
+ 
+-        private void TcpPublish(int context, ForeignSignature error, int kind = 1)
++        private void TcpPublish(int context, ForeignSignature error, int kind = 1, int family = 2, int familySlot = -1)
+         {
+             var failed = new Label(); var done = new Label();
+             Emit(0x48, 0x83, 0xF8, 0xFF); // INVALID_SOCKET == UINT64_MAX, not zero
+@@ -2663,6 +2666,11 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0x89, 0x41, 0x08);
+             Emit(0x48, 0xC7, 0x41, 0x10); Int32(kind);
+             Emit(0x48, 0xC7, 0x41, 0x18); Int32(0);
++            if (familySlot < 0) { Emit(0xBA); Int32(family); }
++            else { Emit(0x8B, 0x94, 0x24); Int32(familySlot); }
++            Emit(0x48, 0x89, 0x51, 0x20); // family DWORD + zero padding
++            for (int offset = 40; offset < TcpSlotSize; offset += 8)
++            { Emit(0x48, 0xC7, 0x41, (byte)offset); Int32(0); }
+             int registry = TcpRegistry();
+             Emit(0x48, 0x8B, 0x05); DataReference(registry);
+             Emit(0x48, 0xFF, 0xC0);
+@@ -2679,30 +2687,38 @@ namespace STL.Compiler.Native
+ 
+         // Resolve the full SOCKET, which may be zero. Only the token
+         // lookup result (record pointer) is tested for nonzero.
+-        private void LoadTcpSocket(int token, ForeignSignature owner, int kind = 1)
++        private void LoadTcpSocket(int token, ForeignSignature owner, int kind = 1, int family = 0)
+         {
+             CheckThreadOwner(owner);
+             LoadPointerRcx(token); CallRaw(tcpFind);
+             CheckRaxNonzero("tcp: invalid or closed token");
+-            Emit(0x83, 0x78, 0x10, (byte)kind);
+-            RuntimeCheck(0x84, "network: incompatible socket kind");
++            if (kind != 0)
++            {
++                Emit(0x83, 0x78, 0x10, (byte)kind);
++                RuntimeCheck(0x84, "network: incompatible socket kind");
++            }
++            if (family != 0)
++            {
++                Emit(0x83, 0x78, 0x20, (byte)family);
++                RuntimeCheck(0x84, "network: incompatible address family");
++            }
+             Emit(0x48, 0x8B, 0x48, 0x08);
+         }
+ 
+-        public void MachineTcpOpen(ForeignSignature owner, ForeignSignature open, ForeignSignature error, int kind = 1)
++        public void MachineTcpOpen(ForeignSignature owner, ForeignSignature open, ForeignSignature error, int kind = 1, int family = 2)
+         {
+             CheckThreadOwner(owner);
+             int context = TcpFreeSlot();
+-            // WSASocketW(AF_INET, SOCK_STREAM/DGRAM, IPPROTO_TCP/UDP, NULL, 0,
++            // WSASocketW(AF_INET/AF_INET6, SOCK_STREAM/DGRAM, IPPROTO_TCP/UDP, NULL, 0,
+             // WSA_FLAG_NO_HANDLE_INHERIT). Blocking, non-overlapped socket.
+-            Emit(0xB9); Int32(2);
++            Emit(0xB9); Int32(family);
+             Emit(0xBA); Int32(kind == 2 ? 2 : 1);
+             Emit(0x41, 0xB8); Int32(kind == 2 ? 17 : 6);
+             Emit(0x45, 0x31, 0xC9);
+             Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0);
+             Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0x80);
+             CallImport(open.IatOffset);
+-            TcpPublish(context, error, kind);
++            TcpPublish(context, error, kind, family);
+         }
+ 
+         public void MachineTcpAccept(int token, ForeignSignature owner, ForeignSignature accept, ForeignSignature error)
+@@ -2710,16 +2726,22 @@ namespace STL.Compiler.Native
+             CheckThreadOwner(owner);
+             int context = TcpFreeSlot();
+             LoadTcpSocket(token, owner);
++            // accept inherits the listener's family, including dual-stack sockets.
++            int family = NewSlot();
++            Emit(0x8B, 0x50, 0x20);
++            Emit(0x48, 0x89, 0x94, 0x24); Int32(family);
+             Emit(0x31, 0xD2, 0x45, 0x31, 0xC0); // no peer sockaddr requested
+             CallImport(accept.IatOffset);
+-            TcpPublish(context, error);
++            TcpPublish(context, error, 1, 2, family);
+         }
+ 
+-        private int TcpSockaddr()
++        private int TcpSockaddr(int bytes = 16)
+         {
+-            int address = NewSlot();
+-            int tail = NewSlot();
+-            ClearNamedRoot(address); ClearNamedRoot(tail);
++            int address = NewSlot(); ClearNamedRoot(address);
++            for (int i = 8; i < bytes; i += 8)
++            {
++                int word = NewSlot(); ClearNamedRoot(word);
++            }
+             return address;
+         }
+ 
+@@ -2738,11 +2760,183 @@ namespace STL.Compiler.Native
+             return address;
+         }
+ 
++        // Public IPv6 endpoint record: 16 address bytes in network order,
++        // host uint16 port, zero uint16 reserved, host uint32 scope ID.
++        // This is not a cast of sockaddr_in6, whose layout is 28 bytes.
++        private void CheckIpv6EndpointBuffer(int endpoint)
++        {
++            LoadInteger(Ipv6EndpointSize);
++            MachineMemoryCheck(endpoint, false);
++        }
++
++        private void CopyIpv6Endpoint()
++        {
++            // RCX=source, RDX=destination (nonoverlapping private output).
++            for (int offset = 0; offset < Ipv6EndpointSize; offset += 8)
++                Emit(0x48, 0x8B, 0x41, (byte)offset, 0x48, 0x89, 0x42, (byte)offset);
++        }
++
++        private void WriteIpv6Endpoint()
++        {
++            // RCX=sockaddr_in6, RDX=24-byte endpoint. Keep RCX and RDX.
++            Emit(0x4C, 0x8B, 0x41, 0x08, 0x4C, 0x89, 0x02);
++            Emit(0x4C, 0x8B, 0x41, 0x10, 0x4C, 0x89, 0x42, 0x08);
++            Emit(0x44, 0x0F, 0xB7, 0x41, 0x02); // movzx r8d,word [rcx+2]
++            Emit(0x66, 0x41, 0xC1, 0xC0, 0x08, 0x44, 0x89, 0x42, 0x10);
++            Emit(0x44, 0x8B, 0x41, 0x18, 0x44, 0x89, 0x42, 0x14);
++        }
++
++        private void CheckSocketAddress(int address, int length, bool ipv6)
++        {
++            Emit(0x83, 0xBC, 0x24); Int32(length); Emit(ipv6 ? (byte)Ipv6SockaddrSize : (byte)16);
++            RuntimeCheck(0x84, "network: unexpected endpoint length");
++            Emit(0x66, 0x83, 0xBC, 0x24); Int32(address); Emit(ipv6 ? (byte)23 : (byte)2);
++            RuntimeCheck(0x84, "network: unexpected endpoint family");
++        }
++
++        private int MakeIpv6Sockaddr(int endpoint)
++        {
++            CheckIpv6EndpointBuffer(endpoint);
++            int address = TcpSockaddr(32);
++            LoadPointerRdx(endpoint);
++            Emit(0x66, 0x83, 0x7A, 0x12, 0x00); // reserved word must be zero
++            RuntimeCheck(0x84, "ipv6: endpoint reserved word must be zero");
++            Emit(0x66, 0xC7, 0x84, 0x24); Int32(address); Emit(0x17, 0);
++            Emit(0x0F, 0xB7, 0x42, 0x10, 0x66, 0xC1, 0xC0, 0x08);
++            Emit(0x66, 0x89, 0x84, 0x24); Int32(address + 2);
++            // sin6_flowinfo at offset 4 remains zero.
++            Emit(0x48, 0x8B, 0x02, 0x48, 0x89, 0x84, 0x24); Int32(address + 8);
++            Emit(0x48, 0x8B, 0x42, 0x08, 0x48, 0x89, 0x84, 0x24); Int32(address + 16);
++            Emit(0x8B, 0x42, 0x14, 0x89, 0x84, 0x24); Int32(address + 24);
++            return address;
++        }
++
++        public void MachineIpv6Parse(int text, int port, int scope, int endpoint,
++            ForeignSignature owner, ForeignSignature parse, ForeignSignature error)
++        {
++            CheckThreadOwner(owner);
++            CheckIpv6EndpointBuffer(endpoint);
++            int scratch = TcpSockaddr(Ipv6EndpointSize);
++            Emit(0xB9); Int32(23);
++            LoadPointerRdx(text);
++            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(scratch);
++            CallImport(parse.IatOffset);
++            var invalid = new Label(); var failed = new Label(); var done = new Label();
++            Emit(0x83, 0xF8, 0x01); JumpCondition(0x85, failed);
++            Emit(0x8B, 0x84, 0x24); Int32(port);
++            Emit(0x89, 0x84, 0x24); Int32(scratch + 16);
++            Emit(0x8B, 0x84, 0x24); Int32(scope);
++            Emit(0x89, 0x84, 0x24); Int32(scratch + 20);
++            Emit(0x48, 0x8D, 0x8C, 0x24); Int32(scratch);
++            LoadPointerRdx(endpoint);
++            CopyIpv6Endpoint();
++            TcpClearError(); LoadInteger(1); Jump(done);
++            Mark(failed);
++            // InetPtonW returns 0 for invalid syntax, -1 for an API error.
++            Emit(0x85, 0xC0); JumpCondition(0x84, invalid);
++            TcpSaveError(error); LoadInteger(0); Jump(done);
++            Mark(invalid);
++            Emit(0xB8); Int32(10022); // WSAEINVAL, stable for invalid address text
++            Emit(0x89, 0x05); DataReference(TcpRegistry() + 16);
++            LoadInteger(0);
++            Mark(done);
++        }
++
++        public void MachineIpv6Text(int endpoint, ForeignSignature owner, ForeignSignature format, ForeignSignature error)
++        {
++            CheckThreadOwner(owner);
++            CheckIpv6EndpointBuffer(endpoint);
++            // INET6_ADDRSTRLEN = 46 UTF-16 code units including NUL.
++            int wide = TcpSockaddr(96);
++            Emit(0xB9); Int32(23);
++            LoadPointerRdx(endpoint);
++            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(wide);
++            Emit(0x41, 0xB9); Int32(46);
++            CallImport(format.IatOffset);
++            var failed = new Label(); var done = new Label();
++            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, failed);
++            // The formatted address is ASCII and therefore <=46 UTF-8 bytes
++            // including its NUL. Allocate a normal GC-owned STL string.
++            Emit(0xB9); Int32(46); AllocateString();
++            int result = SaveRax();
++            Emit(0x48, 0x89, 0x44, 0x24, 0x20);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(46);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x30); Int32(0);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x38); Int32(0);
++            Emit(0xB9); Int32(65001);
++            Emit(0x31, 0xD2);
++            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(wide);
++            Emit(0x41, 0xB9); Int32(-1);
++            CallImport(PeWriter.WideCharToMultiByteIat);
++            CheckEaxNonzero("ipv6: address text conversion failed");
++            TcpClearError(); LoadSlot(result); Jump(done);
++            Mark(failed); TcpSaveError(error); LoadString("");
++            Mark(done);
++        }
++
++        public void MachineSocketFamily(int token, ForeignSignature owner)
++        {
++            LoadTcpSocket(token, owner, 0);
++            Emit(0x83, 0x78, 0x20, 0x17); // compare family with AF_INET6
++            Emit(0xB8); Int32(4);
++            Emit(0xBA); Int32(6);
++            Emit(0x0F, 0x44, 0xC2); // cmove eax,edx
++            RaxToValue();
++        }
++
++        public void MachineIpv6AddressOperation(int token, int endpoint,
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind)
++        {
++            CheckThreadOwner(owner);
++            int address = MakeIpv6Sockaddr(endpoint);
++            LoadTcpSocket(token, owner, kind, 23);
++            Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
++            Emit(0x41, 0xB8); Int32(Ipv6SockaddrSize);
++            CallImport(operation.IatOffset);
++            TcpBoolResult(error);
++        }
++
++        public void MachineIpv6Endpoint(int token, int endpoint,
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind)
++        {
++            CheckThreadOwner(owner);
++            CheckIpv6EndpointBuffer(endpoint);
++            int address = TcpSockaddr(32), length = NewSlot();
++            Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(Ipv6SockaddrSize);
++            LoadTcpSocket(token, owner, kind, 23);
++            Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
++            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(length);
++            CallImport(operation.IatOffset);
++            var failed = new Label(); var done = new Label();
++            Emit(0x85, 0xC0); JumpCondition(0x85, failed);
++            CheckSocketAddress(address, length, true);
++            Emit(0x48, 0x8D, 0x8C, 0x24); Int32(address);
++            LoadPointerRdx(endpoint);
++            WriteIpv6Endpoint();
++            TcpClearError(); LoadInteger(1); Jump(done);
++            Mark(failed); TcpSaveError(error); LoadInteger(0);
++            Mark(done);
++        }
++
++        public void MachineUdpSender6(int token, int endpoint, ForeignSignature owner)
++        {
++            CheckThreadOwner(owner);
++            CheckIpv6EndpointBuffer(endpoint);
++            LoadTcpSocket(token, owner, 2, 23);
++            var absent = new Label(); var done = new Label();
++            Emit(0x83, 0x78, 0x14, 0); JumpCondition(0x84, absent);
++            Emit(0x48, 0x8D, 0x48, 0x28); // RCX=private 24-byte sender record
++            LoadPointerRdx(endpoint); CopyIpv6Endpoint();
++            LoadInteger(1); Jump(done);
++            Mark(absent); LoadInteger(0);
++            Mark(done);
++        }
++
+         public void MachineTcpAddressOperation(int token, int ip, int port,
+             ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind = 1)
+         {
+             int address = TcpMakeAddress(ip, port);
+-            LoadTcpSocket(token, owner, kind);
++            LoadTcpSocket(token, owner, kind, 2);
+             Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
+             Emit(0x41, 0xB8); Int32(16);
+             CallImport(operation.IatOffset);
+@@ -2798,17 +2992,17 @@ namespace STL.Compiler.Native
+         }
+ 
+         public void MachineUdpSendTo(int token, int buffer, int count, int ip, int port,
+-            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, bool ipv6 = false)
+         {
+             CheckThreadOwner(owner);
+             CheckSocketTransfer(buffer, count, 2, true);
+-            int address = TcpMakeAddress(ip, port);
+-            LoadTcpSocket(token, owner, 2);
++            int address = ipv6 ? MakeIpv6Sockaddr(ip) : TcpMakeAddress(ip, port);
++            LoadTcpSocket(token, owner, 2, ipv6 ? 23 : 2);
+             LoadPointerRdx(buffer); LoadR8(count);
+             Emit(0x45, 0x31, 0xC9); // flags=0
+             Emit(0x48, 0x8D, 0x84, 0x24); Int32(address);
+             Emit(0x48, 0x89, 0x44, 0x24, 0x20); // fifth arg sockaddr*
+-            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(16); // sixth arg int
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(ipv6 ? Ipv6SockaddrSize : 16); // sixth arg int
+             CallImport(operation.IatOffset);
+             var failed = new Label(); var done = new Label();
+             Emit(0x85, 0xC0); JumpCondition(0x88, failed);
+@@ -2818,14 +3012,14 @@ namespace STL.Compiler.Native
+         }
+ 
+         public void MachineUdpReceiveFrom(int token, int buffer, int count,
+-            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, bool ipv6 = false)
+         {
+             CheckThreadOwner(owner);
+             CheckSocketTransfer(buffer, count, 2, false);
+-            int address = TcpSockaddr();
++            int address = TcpSockaddr(ipv6 ? 32 : 16);
+             int length = NewSlot();
+-            Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(16);
+-            LoadTcpSocket(token, owner, 2);
++            Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(ipv6 ? Ipv6SockaddrSize : 16);
++            LoadTcpSocket(token, owner, 2, ipv6 ? 23 : 2);
+             // Invalidate earlier sender data before this receive attempt.
+             // RAX is the slot, RCX the complete native SOCKET.
+             Emit(0xC7, 0x40, 0x14); Int32(0);
+@@ -2842,13 +3036,23 @@ namespace STL.Compiler.Native
+             // Even a zero-length datagram has a valid source endpoint.
+             Emit(0x89, 0xC0);
+             int received = SaveRax();
+-            Emit(0x83, 0xBC, 0x24); Int32(length); Emit(16);
++            Emit(0x83, 0xBC, 0x24); Int32(length); Emit(ipv6 ? (byte)Ipv6SockaddrSize : (byte)16);
+             RuntimeCheck(0x84, "udp: unexpected sender address length");
+-            Emit(0x66, 0x83, 0xBC, 0x24); Int32(address); Emit(2);
++            Emit(0x66, 0x83, 0xBC, 0x24); Int32(address); Emit(ipv6 ? (byte)23 : (byte)2);
+             RuntimeCheck(0x84, "udp: unexpected sender family");
+             LoadPointerRcx(context);
+-            Emit(0x8B, 0x84, 0x24); Int32(address + 4);
+-            Emit(0x0F, 0xC8, 0x89, 0x41, 0x18); // bswap eax; address
++            if (ipv6)
++            {
++                Emit(0x48, 0x8D, 0x51, 0x28); // RDX = registry endpoint
++                Emit(0x48, 0x8D, 0x8C, 0x24); Int32(address);
++                WriteIpv6Endpoint();
++                LoadPointerRcx(context);
++            }
++            else
++            {
++                Emit(0x8B, 0x84, 0x24); Int32(address + 4);
++                Emit(0x0F, 0xC8, 0x89, 0x41, 0x18); // bswap eax; address
++            }
+             Emit(0x0F, 0xB7, 0x84, 0x24); Int32(address + 2);
+             Emit(0x66, 0xC1, 0xC0, 0x08, 0x89, 0x41, 0x1C);
+             Emit(0xC7, 0x41, 0x14); Int32(1);
+@@ -2861,7 +3065,7 @@ namespace STL.Compiler.Native
+ 
+         public void MachineUdpSender(int token, bool port, ForeignSignature owner)
+         {
+-            LoadTcpSocket(token, owner, 2);
++            LoadTcpSocket(token, owner, 2, port ? 0 : 2);
+             var absent = new Label(); var done = new Label();
+             Emit(0x83, 0x78, 0x14, 0x00); JumpCondition(0x84, absent);
+             Emit(0x8B, 0x40, (byte)(port ? 28 : 24));
+@@ -2877,9 +3081,9 @@ namespace STL.Compiler.Native
+         }
+ 
+         public void MachineTcpSetOption(int token, int value, int level, int option,
+-            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind = 1)
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind = 1, int family = 0)
+         {
+-            LoadTcpSocket(token, owner, kind);
++            LoadTcpSocket(token, owner, kind, family);
+             Emit(0xBA); Int32(level);
+             Emit(0x41, 0xB8); Int32(option);
+             Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(value); // DWORD*
+@@ -2890,6 +3094,7 @@ namespace STL.Compiler.Native
+ 
+         private readonly Label tcpPollRuntime = new Label();
+         private readonly Label tcpResolveRuntime = new Label();
++        private readonly Label ipv6ResolveRuntime = new Label();
+ 
+         public void MachineTcpBlocking(int token, int enabled, ForeignSignature owner,
+             ForeignSignature ioctl, ForeignSignature error, int kind = 1)
+@@ -2946,14 +3151,15 @@ namespace STL.Compiler.Native
+ 
+         // Count is a checked uint32. The whole byte range must be a live
+         // tracked allocation before any record is read or written.
+-        private void TcpCheckRecords(int buffer, int count, int shift, string context)
++        private void TcpCheckRecords(int buffer, int count, int shift, string context, bool triple = false)
+         {
+             LoadSlot(count); ValueToRax();
+             CheckRaxNonzero(context + ": count must be 1..64");
+             CompareRaxConstant(64);
+             RuntimeCheck(0x86, context + ": count must be 1..64");
+-            Emit(0x48, 0xC1, 0xE0, (byte)shift); RaxToValue();
+-            MachineMemoryCheck(buffer, false);
++            Emit(0x48, 0xC1, 0xE0, (byte)shift);
++            if (triple) Emit(0x48, 0x6B, 0xC0, 0x03); // count * 8 * 3
++            RaxToValue(); MachineMemoryCheck(buffer, false);
+         }
+ 
+         // poll record: uint64 token, uint32 requested mask, uint32 result.
+@@ -3027,7 +3233,7 @@ namespace STL.Compiler.Native
+             // One bit per registry slot. Reject duplicate tokens instead of
+             // creating duplicate descriptor entries inside a set.
+             Emit(0x4C, 0x8D, 0x15); DataReference(TcpRegistry() + TcpHeaderSize);
+-            Emit(0x4C, 0x29, 0xD0, 0x48, 0xC1, 0xE8, 0x05);
++            Emit(0x4C, 0x29, 0xD0, 0x48, 0xC1, 0xE8, 0x06);
+             Emit(0x48, 0x0F, 0xAB, 0x84, 0x24); Int32(seen);
+             RuntimeCheck(0x83, "tcpPoll: duplicate token");
+             LoadPointerRcx(cursor);
+@@ -3137,20 +3343,20 @@ namespace STL.Compiler.Native
+             Mark(done);
+         }
+ 
+-        public void MachineTcpResolveAll(int host, int buffer, int capacity, ForeignSignature owner)
++        public void MachineTcpResolveAll(int host, int buffer, int capacity, ForeignSignature owner, bool ipv6 = false)
+         {
+             CheckThreadOwner(owner);
+-            TcpCheckRecords(buffer, capacity, 2, "tcpResolveAll4");
++            TcpCheckRecords(buffer, capacity, ipv6 ? 3 : 2, ipv6 ? "netResolve6" : "tcpResolveAll4", ipv6);
+             LoadPointerRcx(host); LoadPointerRdx(buffer); LoadR8(capacity);
+-            CallRaw(tcpResolveRuntime);
++            CallRaw(ipv6 ? ipv6ResolveRuntime : tcpResolveRuntime);
+         }
+ 
+-        // Private RCX=UTF-16 host, RDX=uint32 output buffer, R8=capacity.
++        // Private RCX=UTF-16 host, RDX=IPv4 words or IPv6 endpoint records, R8=capacity.
+         // GetAddrInfoW returns an error code directly, unlike most Winsock
+         // calls. Free the entire system-allocated list exactly once.
+-        public void EmitTcpResolveRuntime(ForeignSignature resolve, ForeignSignature free)
++        public void EmitTcpResolveRuntime(ForeignSignature resolve, ForeignSignature free, bool ipv6 = false)
+         {
+-            Mark(tcpResolveRuntime); BeginFrame(false);
++            Mark(ipv6 ? ipv6ResolveRuntime : tcpResolveRuntime); BeginFrame(false);
+             int output = NewSlot(), capacity = NewSlot(), written = NewSlot();
+             Emit(0x48, 0x89, 0x94, 0x24); Int32(output);
+             Emit(0x4C, 0x89, 0x84, 0x24); Int32(capacity);
+@@ -3160,7 +3366,7 @@ namespace STL.Compiler.Native
+             int head = NewSlot(), cursor = NewSlot(); ClearNamedRoot(head);
+             // ADDRINFOW Win64 layout: four INTs, size_t ai_addrlen,
+             // ai_canonname, ai_addr, ai_next (48 bytes).
+-            Emit(0xC7, 0x84, 0x24); Int32(hints + 4); Int32(2); // AF_INET
++            Emit(0xC7, 0x84, 0x24); Int32(hints + 4); Int32(ipv6 ? 23 : 2); // address family
+             Emit(0xC7, 0x84, 0x24); Int32(hints + 8); Int32(1); // SOCK_STREAM
+             Emit(0xC7, 0x84, 0x24); Int32(hints + 12); Int32(6); // IPPROTO_TCP
+             Emit(0x31, 0xD2);
+@@ -3174,15 +3380,23 @@ namespace STL.Compiler.Native
+             Mark(scan);
+             LoadSlot(cursor); ValueToRax();
+             Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, release);
+-            Emit(0x83, 0x78, 0x04, 0x02); JumpCondition(0x85, next);
+-            Emit(0x48, 0x83, 0x78, 0x10, 0x10); JumpCondition(0x82, next);
++            Emit(0x83, 0x78, 0x04, ipv6 ? (byte)23 : (byte)2); JumpCondition(0x85, next);
++            Emit(0x48, 0x83, 0x78, 0x10, ipv6 ? (byte)Ipv6SockaddrSize : (byte)16); JumpCondition(0x82, next);
+             Emit(0x48, 0x8B, 0x48, 0x20);
+             Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, next);
+-            Emit(0x66, 0x83, 0x39, 0x02); JumpCondition(0x85, next);
+-            Emit(0x8B, 0x51, 0x04, 0x0F, 0xCA); // ipv4 -> host order
+-            LoadPointerRcx(output);
+-            Emit(0x89, 0x11);
+-            Emit(0x48, 0x83, 0x84, 0x24); Int32(output); Emit(4);
++            Emit(0x66, 0x83, 0x39, ipv6 ? (byte)23 : (byte)2); JumpCondition(0x85, next);
++            if (ipv6)
++            {
++                LoadPointerRdx(output);
++                WriteIpv6Endpoint();
++            }
++            else
++            {
++                Emit(0x8B, 0x51, 0x04, 0x0F, 0xCA); // ipv4 -> host order
++                LoadPointerRcx(output);
++                Emit(0x89, 0x11);
++            }
++            Emit(0x48, 0x83, 0x84, 0x24); Int32(output); Emit(ipv6 ? (byte)Ipv6EndpointSize : (byte)4);
+             Emit(0x48, 0xFF, 0x84, 0x24); Int32(written);
+             LoadSlot(written); ValueToRax();
+             Emit(0x48, 0x3B, 0x84, 0x24); Int32(capacity);
+@@ -3201,7 +3415,7 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, noData);
+             TcpClearError(); RaxToValue(); Jump(done);
+             Mark(noData);
+-            Emit(0xB8); Int32(11004); // WSANO_DATA, no usable IPv4 address
++            Emit(0xB8); Int32(11004); // WSANO_DATA, no usable address
+             Mark(failed);
+             Emit(0x89, 0x05); DataReference(TcpRegistry() + 16);
+             LoadInteger(ulong.MaxValue);
+@@ -3211,19 +3425,26 @@ namespace STL.Compiler.Native
+         public void MachineTcpEndpoint(int token, bool port, ForeignSignature owner,
+             ForeignSignature operation, ForeignSignature error, int kind = 1)
+         {
+-            int address = TcpSockaddr();
++            int address = TcpSockaddr(port ? 32 : 16);
+             int length = NewSlot();
+-            Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(16);
+-            LoadTcpSocket(token, owner, kind);
++            Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(port ? Ipv6SockaddrSize : 16);
++            LoadTcpSocket(token, owner, kind, port ? 0 : 2);
+             Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
+             Emit(0x4C, 0x8D, 0x84, 0x24); Int32(length);
+             CallImport(operation.IatOffset);
+             var failed = new Label(); var done = new Label();
+             Emit(0x85, 0xC0); JumpCondition(0x85, failed);
+-            Emit(0x83, 0xBC, 0x24); Int32(length); Emit(16);
+-            RuntimeCheck(0x84, "tcp: unexpected IPv4 endpoint length");
+-            Emit(0x66, 0x83, 0xBC, 0x24); Int32(address); Emit(2);
+-            RuntimeCheck(0x84, "tcp: unexpected endpoint family");
++            if (port)
++            {
++                var v4 = new Label(); var familyDone = new Label();
++                Emit(0x66, 0x83, 0xBC, 0x24); Int32(address); Emit(23);
++                JumpCondition(0x85, v4);
++                CheckSocketAddress(address, length, true);
++                Jump(familyDone);
++                Mark(v4); CheckSocketAddress(address, length, false);
++                Mark(familyDone);
++            }
++            else CheckSocketAddress(address, length, false);
+             if (port)
+             {
+                 Emit(0x0F, 0xB7, 0x84, 0x24); Int32(address + 2);
+@@ -3296,7 +3517,8 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0xC7, 0x01); Int32(0);
+             Emit(0x48, 0xC7, 0x41, 0x08); Int32(0);
+             Emit(0x48, 0xC7, 0x41, 0x10); Int32(0);
+-            Emit(0x48, 0xC7, 0x41, 0x18); Int32(0);
++            for (int offset = 24; offset < TcpSlotSize; offset += 8)
++            { Emit(0x48, 0xC7, 0x41, (byte)offset); Int32(0); }
+             TcpClearError(); LoadInteger(1); Jump(done);
+             Mark(failed); TcpSaveError(error); LoadInteger(0);
+             Mark(done); EndFrame(false);
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index 3e255d2..a03bbd0 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -66,7 +66,7 @@ namespace STL.Editor
+         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount threadStart threadWait threadReady threadJoin threadJoinAll threadCount threadId threadSleep eventCreate eventSet eventReset semaphoreCreate semaphoreRelease mutexCreate mutexRelease syncWait syncPoll syncClose syncCount syncCloseAll clockTicks clockFrequency ipv4 tcpOpen tcpBind tcpConnect tcpListen tcpAccept tcpSend tcpReceive tcpShutdown tcpSetReceiveTimeout tcpSetSendTimeout tcpLocalPort tcpPeerPort tcpLocalAddress tcpPeerAddress tcpClose tcpCount tcpCloseAll tcpError tcpSetBlocking tcpPendingBytes tcpSocketError tcpPoll tcpPollMany tcpSetNoDelay tcpSetKeepAlive tcpResolve4 tcpResolveAll4 udpOpen udpBind udpConnect udpSend udpReceive udpSendTo udpReceiveFrom udpSenderAddress udpSenderPort udpLocalAddress udpLocalPort udpPeerAddress udpPeerPort udpSetBlocking udpSetReceiveTimeout udpSetSendTimeout udpSetBroadcast udpPendingBytes udpSocketError udpPoll udpPollMany netPollMany udpCount udpClose udpCloseAll udpError atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount threadStart threadWait threadReady threadJoin threadJoinAll threadCount threadId threadSleep eventCreate eventSet eventReset semaphoreCreate semaphoreRelease mutexCreate mutexRelease syncWait syncPoll syncClose syncCount syncCloseAll clockTicks clockFrequency ipv4 tcpOpen tcpBind tcpConnect tcpListen tcpAccept tcpSend tcpReceive tcpShutdown tcpSetReceiveTimeout tcpSetSendTimeout tcpLocalPort tcpPeerPort tcpLocalAddress tcpPeerAddress tcpClose tcpCount tcpCloseAll tcpError tcpSetBlocking tcpPendingBytes tcpSocketError tcpPoll tcpPollMany tcpSetNoDelay tcpSetKeepAlive tcpResolve4 tcpResolveAll4 udpOpen udpBind udpConnect udpSend udpReceive udpSendTo udpReceiveFrom udpSenderAddress udpSenderPort udpLocalAddress udpLocalPort udpPeerAddress udpPeerPort udpSetBlocking udpSetReceiveTimeout udpSetSendTimeout udpSetBroadcast udpPendingBytes udpSocketError udpPoll udpPollMany netPollMany udpCount udpClose udpCloseAll udpError ipv6Endpoint ipv6Text netResolve6 tcpOpen6 udpOpen6 tcpBind6 tcpConnect6 udpBind6 udpConnect6 udpSendTo6 udpReceiveFrom6 tcpLocalEndpoint6 tcpPeerEndpoint6 udpLocalEndpoint6 udpPeerEndpoint6 udpSenderEndpoint6 netFamily netSetV6Only atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+diff --git a/docs/STL-NATIVE-IPV6.md b/docs/STL-NATIVE-IPV6.md
+new file mode 100644
+index 0000000..96fa32d
+--- /dev/null
++++ b/docs/STL-NATIVE-IPV6.md
+@@ -0,0 +1,182 @@
++# STL Native — IPv6 and dual-stack networking (patch 24)
++
++Apply after patch 23. This extends Native Windows x64 networking using
++Winsock 2.2 directly, with no additional STL networking DLL or runtime
++installation. All existing IPv4 calls keep their signatures. TCP and UDP
++remain owner-thread-only, and the interpreter does not emulate socket APIs.
++
++## Functions
++
++| Intrinsic | Result / purpose |
++| --- | --- |
++| ipv6Endpoint(text port scope output) | uint1: parse an IPv6 literal and write one endpoint record; 0 on invalid text/API failure |
++| ipv6Text(endpoint) | String: IPv6 address only; empty string on OS failure |
++| netResolve6(host output capacity) | int32: number of IPv6 endpoints written, or -1 |
++| tcpOpen6(), udpOpen6() | uint64 socket token, or 0 on failure |
++| tcpBind6(s endpoint), udpBind6(s endpoint) | uint1 bind success / failure |
++| tcpConnect6(s endpoint), udpConnect6(s endpoint) | uint1 connect/default-peer success / failure |
++| tcpLocalEndpoint6(s output), tcpPeerEndpoint6(s output) | uint1: write TCP local/peer endpoint |
++| udpLocalEndpoint6(s output), udpPeerEndpoint6(s output) | uint1: write UDP local/peer endpoint |
++| udpSendTo6(s buffer count endpoint) | int32 sent bytes, or -1 |
++| udpReceiveFrom6(s buffer count) | int32 received bytes, or -1; saves sender endpoint |
++| udpSenderEndpoint6(s output) | uint1: copy saved IPv6 sender endpoint, or 0 if unavailable |
++| netFamily(s) | uint8: 4 or 6, for TCP or UDP |
++| netSetV6Only(s enabled) | uint1: set IPV6_V6ONLY on an IPv6 TCP or UDP socket |
++
++## Endpoint representation
++
++All IPv6 endpoints reside in caller-owned **24-byte tracked allocations**.
++The records are not operating system sockaddr structures. The layout is:
++
++| Offset | Size | Contents |
++| --- | --- | --- |
++| 0 | 16 | IPv6 address bytes in network order |
++| 16 | 2 | uint16 port, host order |
++| 18 | 2 | Reserved, must be zero on bind/connect/sendto |
++| 20 | 4 | uint32 scope ID, host order |
++
++The native backend constructs/reads the 28-byte Win64 sockaddr_in6,
++sets flowinfo to zero, swaps the port and preserves the scope ID.
++You may use memLoad16(memSlice(ep 16 2)) to read the port or
++memStore16(memSlice(ep 16 2) uint16 443) to set the port after DNS lookup.
++
++ipv6Endpoint accepts normal IPv6 literal spelling (including ::1 and
++compressed/mapped addresses). Do not include brackets, a port or a %zone
++suffix in the text. Supply scope separately: 0 for global/loopback
++addresses, or the appropriate interface scope ID for scoped addresses.
++Port 0 requests an ephemeral port when binding. ipv6Text does not append
++the scope ID or port. For a complete textual endpoint format the scope
++and port separately, with brackets around the IPv6 address.
++
++netResolve6 uses GetAddrInfoW with AF_INET6, SOCK_STREAM, IPPROTO_TCP,
++requesting up to 64 records. Capacity must be 1..64 and the entire
++capacity * 24 bytes must fit in the tracked allocation. There is no
++service name; returned ports are zero, and scope IDs are preserved.
++Use each returned 24-byte record independently, including for UDP.
++The resolver is synchronous; it is not a guarantee of reachability or
++a timeout-bounded DNS call. It may return fewer than capacity records,
++including duplicates. It frees the original result list exactly once
++on a successful OS query and caches direct resolver errors. The IPv4
++resolver tcpResolve4/tcpResolveAll4 is unchanged.
++
++## Existing operations and family rules
++
++- tcpOpen/udpOpen create IPv4; tcpOpen6/udpOpen6 create IPv6. All use the
++  common limit of 64 live sockets and retain protocol-specific counts.
++- tcpListen, tcpAccept, tcpSend, tcpReceive, tcpShutdown, socket options,
++  local/peer **port** queries, polling, closing and counts work with either
++  family. Accepted sockets inherit the listener's address family.
++- udpSend, udpReceive, timeouts, nonblocking mode, pending-byte queries,
++  SO_ERROR, udpSenderPort and closing work with either family.
++  tcpPollMany and udpPollMany accept both families of the corresponding
++  protocol; netPollMany accepts all four combinations.
++- IPv4-specific address operations (tcpBind/tcpConnect,
++  udpBind/udpConnect/udpSendTo/udpReceiveFrom, the scalar address getters,
++  udpSenderAddress, udpSetBroadcast) require IPv4 socket tokens. Their
++  IPv6 counterparts require IPv6 tokens. Mismatched family or protocol
++  is a fatal programmer error rather than an OS networking error.
++- On Windows Vista and later IPv6 sockets are IPv6-only by default.
++  Call netSetV6Only(s 0) before bind if a dual-stack socket is desired.
++  Accepted IPv4 clients on such a socket retain family 6, with
++  IPv4-mapped IPv6 peer addresses (::ffff:...). The family exposed by
++  netFamily is the socket's family, not a determination of client origin.
++  Binding :: can expose both IPv6 and IPv4 interfaces when dual-stack
++  is enabled; bind ::1 for IPv6-only local tests.
++- The existing conservative UDP payload limit 65507 and zero-length
++  datagram behavior apply to IPv6 too. No IPv6 jumbogram support.
++  On WSAEMSGSIZE the receive fails, remaining packet bytes are discarded,
++  and sender metadata becomes unavailable.
++
++## Error and lifetime contracts
++
++The shared tcpError()/udpError() cache stores the last Winsock API
++error. ipv6Endpoint returns 0 and caches WSAEINVAL (10022) for invalid
++literal syntax; an OS API error is captured with WSAGetLastError.
++Successful parse, format, DNS, endpoint queries and socket operations
++clear the error. Failed parse/endpoint queries do not modify the output
++record. netFamily and udpSenderEndpoint6 are metadata queries; they
++do not change the cache. An unavailable sender leaves the output
++unchanged. Every receive attempt invalidates the previous sender
++metadata, including a failed receive or a connected udpReceive.
++Only successful udpReceiveFrom6 restores it, including an empty packet.
++Use the tracked-buffer lifetime rules already described in the TCP/UDP
++docs. No worker may mutate an endpoint or I/O buffer concurrently.
++
++## Example: IPv6 UDP on the local machine
++
++```stl
++ep = memAlloc(24)
++p = memAlloc(4)
++receiver = udpOpen6()
++sender = udpOpen6()
++
++if receiver != uint64 0 && sender != uint64 0 {
++    if ipv6Endpoint("::1" 0 0 ep) == uint1 1 {
++        if udpBind6(receiver ep) == uint1 1 {
++            if udpLocalEndpoint6(receiver ep) == uint1 1 {
++                writeln ipv6Text(ep)
++                memStore32(p uint32 123456)
++                if udpSendTo6(sender p 4 ep) == int32 4 {
++                    if udpPoll(receiver 1 2000) == int32 1 {
++                        if udpReceiveFrom6(receiver p 4) == int32 4 {
++                            writeln memLoad32(p)
++                            if udpSenderEndpoint6(receiver ep) == uint1 1 {
++                                writeln ipv6Text(ep)
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++}
++
++udpCloseAll()
++memFree(p)
++memFree(ep)
++```
++
++Expected output on success: ::1, 123456, ::1, on separate lines.
++
++## Validation
++
++After your normal Windows x64 developer build (IPv6 must be enabled):
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/NativeIpv6Smoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/RunNativeValidation.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++```
++
++The tests exercise numeric IPv6/IPv4 lookup, literal parse and formatting,
++scope/port layout, loopback TCP and UDP, empty/truncated datagrams,
++mixed-family readiness, dual-stack TCP, buffer bounds/permissions,
++family/protocol checks, stale tokens, capacity and interpreter rejection.
++The full Windows suite is required before release.
++
++Independent Linux x86-64 checks:
++
++```bash
++python3 tests/verify_ipv6_endpoint.py
++gcc -std=c11 -O2 -Wall -Wextra -Werror tests/NativeIpv6AbiFixture.c tests/NativeIpv6AbiFixture.S -o /tmp/stl-ipv6-abi
++/tmp/stl-ipv6-abi
++```
++
++The Python test executes extracted emitter opcodes on randomized
++address/port/scope records and checks canaries. The handwritten assembly
++mirror calls ms_abi Linux shims for real loopback IPv6/dual-stack
++sockets, full-width and zero-valued handles, Windows sockaddr_in6
++layout and fifth/sixth arguments; it tests 64-slot registry indexing.
++Neither test runs the C# compiler or emitted Windows PE.
++
++Still pending: TLS/DTLS, asynchronous DNS, multicast join/leave and
++IOCP/thread-safe sockets. IPv6 networking alone is not encrypted or
++authenticated.
++
++Microsoft API references:
++- https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-inetptonw
++- https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-inetntopw
++- https://learn.microsoft.com/en-us/windows/win32/api/ws2tcpip/nf-ws2tcpip-getaddrinfow
++- https://learn.microsoft.com/en-us/windows/win32/api/ws2def/ns-ws2def-addrinfow
++- https://learn.microsoft.com/en-us/windows/win32/winsock/dual-stack-sockets
++- https://learn.microsoft.com/en-us/windows/win32/winsock/link-local-and-site-local-addresses-2
++- https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ipv6-socket-options
+diff --git a/docs/STL-NATIVE-TCP-READY.md b/docs/STL-NATIVE-TCP-READY.md
+index bb30a4b..d54cf87 100644
+--- a/docs/STL-NATIVE-TCP-READY.md
++++ b/docs/STL-NATIVE-TCP-READY.md
+@@ -175,7 +175,10 @@ Patch 23 adds [UDP and mixed TCP/UDP readiness](STL-NATIVE-UDP.md).
+ The same record layout is used by udpPollMany and netPollMany; tcpPollMany
+ remains TCP-only.
+ 
+-Still pending: IPv6, TLS, asynchronous DNS, cross-thread socket access,
++Patch 24 adds [IPv6 and dual-stack sockets](STL-NATIVE-IPV6.md); readiness
++records may include IPv4 and IPv6 tokens.
++
++Still pending: TLS, asynchronous DNS, cross-thread socket access,
+ IOCP and full Windows integrated verification.
+ 
+ Microsoft API references:
+diff --git a/docs/STL-NATIVE-TCP.md b/docs/STL-NATIVE-TCP.md
+index d3a9308..afe39ae 100644
+--- a/docs/STL-NATIVE-TCP.md
++++ b/docs/STL-NATIVE-TCP.md
+@@ -7,6 +7,8 @@ and are not emulated by the interpreter. Sockets initially use blocking
+ IPv4/TCP and belong to the main/owner thread. Patch 22 adds
+ [nonblocking readiness and IPv4 name resolution](STL-NATIVE-TCP-READY.md).
+ Patch 23 adds [UDP and mixed TCP/UDP readiness](STL-NATIVE-UDP.md).
++Patch 24 adds [IPv6 and dual-stack sockets](STL-NATIVE-IPV6.md); the generic
++TCP calls (including local/peer port queries) also work with IPv6.
+ 
+ ## Functions
+ 
+diff --git a/docs/STL-NATIVE-UDP.md b/docs/STL-NATIVE-UDP.md
+index c068c95..d2b2fb8 100644
+--- a/docs/STL-NATIVE-UDP.md
++++ b/docs/STL-NATIVE-UDP.md
+@@ -3,7 +3,8 @@
+ Apply after patch 22 (which includes the patch 21a reflection test fix).
+ Native Windows x64 uses the system Winsock 2.2 DLL directly. All socket
+ operations remain owner-thread only; the interpreter does not emulate them.
+-No third-party network library is needed.
++No third-party network library is needed. Patch 24 adds
++[IPv6 UDP and TCP](STL-NATIVE-IPV6.md), including mixed-family polling.
+ 
+ ## API
+ 
+@@ -65,8 +66,8 @@ The TCP and UDP APIs convert address and port to network order internally.
+   of zero cannot distinguish empty datagrams from an empty queue.
+ - Broadcast is off by default. Use loopback for local-only applications.
+   Binding every interface can expose a service to other machines; validate
+-  received input. IPv6, multicast, TLS/DTLS, asynchronous DNS and IOCP are
+-  not implemented here.
++  received input. IPv6 is available from patch 24; multicast, TLS/DTLS,
++  asynchronous DNS and IOCP are not implemented here.
+ 
+ ## Lifetime, errors and mixed readiness
+ 
+diff --git a/tests/NativeIpv6AbiFixture.S b/tests/NativeIpv6AbiFixture.S
+new file mode 100644
+index 0000000..476a99e
+--- /dev/null
++++ b/tests/NativeIpv6AbiFixture.S
+@@ -0,0 +1,181 @@
++/* SysV adapters mirroring the Win64 socket call sequences. */
++.intel_syntax noprefix
++.text
++.globl mirror_open6
++mirror_open6:
++    sub rsp,56
++    mov ecx,23
++    mov edx,edi
++    mov r8d,6
++    cmp edx,2
++    jne 1f
++    mov r8d,17
++1:  xor r9d,r9d
++    mov qword ptr [rsp+32],0
++    mov qword ptr [rsp+40],0x80
++    call fake_open6
++    add rsp,56
++    ret
++
++/* RCX=record, RDX=private sockaddr_in6. */
++make:
++    mov qword ptr [rdx],0
++    mov word ptr [rdx],23
++    movzx eax,word ptr [rcx+16]
++    rol ax,8
++    mov [rdx+2],ax
++    mov rax,[rcx]
++    mov [rdx+8],rax
++    mov rax,[rcx+8]
++    mov [rdx+16],rax
++    mov eax,[rcx+20]
++    mov [rdx+24],eax
++    ret
++/* RCX=private sockaddr, RDX=record. */
++unpack:
++    mov r8,[rcx+8]
++    mov [rdx],r8
++    mov r8,[rcx+16]
++    mov [rdx+8],r8
++    movzx r8d,word ptr [rcx+2]
++    rol r8w,8
++    mov [rdx+16],r8d
++    mov r8d,[rcx+24]
++    mov [rdx+20],r8d
++    ret
++
++.globl mirror_bind6
++mirror_bind6:
++    sub rsp,88
++    mov rcx,rsi
++    lea rdx,[rsp+48]
++    call make
++    mov rcx,rdi
++    mov r8d,28
++    call fake_bind6
++    add rsp,88
++    ret
++
++.globl mirror_local6
++mirror_local6:
++    sub rsp,104
++    mov [rsp+80],rsi
++    mov qword ptr [rsp+88],28
++    mov rcx,rdi
++    lea rdx,[rsp+48]
++    lea r8,[rsp+88]
++    call fake_local6
++    test eax,eax
++    jne 1f
++    cmp dword ptr [rsp+88],28
++    jne 2f
++    cmp word ptr [rsp+48],23
++    jne 2f
++    lea rcx,[rsp+48]
++    mov rdx,[rsp+80]
++    call unpack
++    xor eax,eax
++1:  add rsp,104
++    ret
++2:  mov eax,-2
++    jmp 1b
++
++.globl mirror_v6only
++mirror_v6only:
++    sub rsp,56
++    mov [rsp+48],esi
++    mov rcx,rdi
++    mov edx,41
++    mov r8d,27
++    lea r9,[rsp+48]
++    mov qword ptr [rsp+32],4
++    call fake_v6only
++    add rsp,56
++    ret
++
++.globl mirror_send6
++mirror_send6:
++    sub rsp,88
++    mov r9d,edx
++    mov r10,rsi
++    mov r11,rdi
++    lea rdx,[rsp+48]
++    call make
++    mov rcx,r11
++    mov rdx,r10
++    mov r8d,r9d
++    xor r9d,r9d
++    lea rax,[rsp+48]
++    mov [rsp+32],rax
++    mov qword ptr [rsp+40],28
++    call fake_send6
++    add rsp,88
++    ret
++
++.globl mirror_recv6
++mirror_recv6:
++    sub rsp,104
++    mov [rsp+80],rcx
++    mov qword ptr [rsp+88],28
++    mov rcx,rdi
++    mov r8d,edx
++    mov rdx,rsi
++    xor r9d,r9d
++    lea rax,[rsp+48]
++    mov [rsp+32],rax
++    lea rax,[rsp+88]
++    mov [rsp+40],rax
++    call fake_recv6
++    test eax,eax
++    js 1f
++    cmp dword ptr [rsp+88],28
++    jne 2f
++    cmp word ptr [rsp+48],23
++    jne 2f
++    mov [rsp+96],eax
++    lea rcx,[rsp+48]
++    mov rdx,[rsp+80]
++    call unpack
++    mov eax,[rsp+96]
++1:  add rsp,104
++    ret
++2:  mov eax,-2
++    jmp 1b
++
++/* Mixed-family registry token lookup and duplicate bitset. */
++.globl mirror_find6
++mirror_find6:
++    mov rax,rdi
++    shr rax,62
++    cmp eax,3
++    jne 3f
++    lea rax,[rip+slots]
++    mov ecx,64
++1:  cmp [rax],rdi
++    je 2f
++    add rax,64
++    dec ecx
++    jne 1b
++    jmp 3f
++2:  test esi,esi
++    jz 4f
++    cmp [rax+16],esi
++    jne 3f
++4:  test edx,edx
++    jz 5f
++    cmp [rax+32],edx
++    je 5f
++3:  xor eax,eax
++5:  ret
++
++.globl mirror_mark6
++mirror_mark6:
++    lea r10,[rip+slots]
++    mov rax,rdi
++    sub rax,r10
++    shr rax,6
++    bts [rsi],rax
++    setnc al
++    movzx eax,al
++    ret
++.section .note.GNU-stack,"",@progbits
+diff --git a/tests/NativeIpv6AbiFixture.c b/tests/NativeIpv6AbiFixture.c
+new file mode 100644
+index 0000000..9caf62e
+--- /dev/null
++++ b/tests/NativeIpv6AbiFixture.c
+@@ -0,0 +1,149 @@
++/* Linux IPv6 integration of handwritten Win64 ABI mirror. No Windows PE. */
++#define _GNU_SOURCE
++#include <arpa/inet.h>
++#include <assert.h>
++#include <errno.h>
++#include <netdb.h>
++#include <poll.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <unistd.h>
++#define ABI __attribute__((ms_abi))
++#define TAG UINT64_C(0x1234567800000000)
++#define TOKEN UINT64_C(0xc000000000000000)
++typedef struct { unsigned char ip[16]; uint16_t port, reserved; uint32_t scope; } Endpoint;
++typedef struct { uint16_t family, port; uint32_t flow; unsigned char ip[16]; uint32_t scope; } WinAddr;
++typedef struct { uint64_t token, handle; uint32_t kind, valid, ipv4, port, family, padding; Endpoint sender; } Slot;
++_Static_assert(sizeof(WinAddr)==28 && offsetof(WinAddr,scope)==24,"Windows sockaddr_in6");
++_Static_assert(sizeof(Endpoint)==24 && offsetof(Endpoint,scope)==20,"endpoint");
++_Static_assert(sizeof(Slot)==64 && offsetof(Slot,family)==32 && offsetof(Slot,sender)==40,"registry");
++Slot slots[64];
++static int zero_fd=-1, used_zero, bad_address;
++extern uint64_t mirror_open6(int);
++extern int mirror_v6only(uint64_t,int);
++extern int mirror_bind6(uint64_t,const Endpoint*), mirror_local6(uint64_t,Endpoint*);
++extern int mirror_send6(uint64_t,const void*,int,const Endpoint*);
++extern int mirror_recv6(uint64_t,void*,int,Endpoint*);
++extern Slot *mirror_find6(uint64_t,int,int);
++extern int mirror_mark6(Slot*,uint64_t*);
++
++static int fdof(uint64_t h) {
++    if(!h) { assert(zero_fd>=0); return zero_fd; }
++    assert((h & UINT64_C(0xffffffff00000000))==TAG);
++    return (int)(uint32_t)h;
++}
++static uint64_t wrap(int fd) {
++    if(fd<0) return UINT64_MAX;
++    if(!used_zero) { used_zero=1; zero_fd=fd; return 0; }
++    return TAG|(uint32_t)fd;
++}
++static struct sockaddr_in6 linuxaddr(const WinAddr *a,int len) {
++    assert(len==28 && a->family==23 && !a->flow);
++    struct sockaddr_in6 result={.sin6_family=AF_INET6,.sin6_port=a->port,.sin6_scope_id=a->scope};
++    memcpy(&result.sin6_addr,a->ip,16);
++    return result;
++}
++static void winaddr(WinAddr *out,const struct sockaddr_in6 *a,int *n) {
++    assert(*n==28 && a->sin6_family==AF_INET6);
++    *out=(WinAddr){.family=23,.port=a->sin6_port,.flow=a->sin6_flowinfo,.scope=a->sin6_scope_id};
++    memcpy(out->ip,&a->sin6_addr,16); *n=bad_address?16:28;
++}
++ABI uint64_t fake_open6(int family,int kind,int proto,void *info,uint32_t group,uint32_t flags) {
++    assert(family==23 && ((kind==2 && proto==17)||(kind==1 && proto==6)) && !info && !group && flags==0x80);
++    int fd=socket(AF_INET6,kind==2?SOCK_DGRAM:SOCK_STREAM,proto);
++    if(fd>=0) { int yes=1; assert(!setsockopt(fd,IPPROTO_IPV6,IPV6_V6ONLY,&yes,sizeof(yes))); }
++    return wrap(fd);
++}
++ABI int fake_bind6(uint64_t h,const WinAddr *a,int len) {
++    struct sockaddr_in6 p=linuxaddr(a,len);
++    return bind(fdof(h),(const struct sockaddr*)&p,sizeof(p));
++}
++ABI int fake_local6(uint64_t h,WinAddr *a,int *len) {
++    struct sockaddr_in6 p={0}; socklen_t n=sizeof(p);
++    int r=getsockname(fdof(h),(struct sockaddr*)&p,&n);
++    if(!r) winaddr(a,&p,len);
++    return r;
++}
++ABI int fake_v6only(uint64_t h,int level,int opt,const int *value,int len) {
++    assert(level==41 && opt==27 && len==4 && (*value==0||*value==1));
++    return setsockopt(fdof(h),IPPROTO_IPV6,IPV6_V6ONLY,value,sizeof(*value));
++}
++ABI int fake_send6(uint64_t h,const void *p,int count,int flags,const WinAddr *a,int len) {
++    assert(!flags && count>=0);
++    struct sockaddr_in6 to=linuxaddr(a,len);
++    return (int)sendto(fdof(h),p,(size_t)count,0,(const struct sockaddr*)&to,sizeof(to));
++}
++ABI int fake_recv6(uint64_t h,void *p,int count,int flags,WinAddr *a,int *len) {
++    assert(!flags && count>0 && *len==28);
++    struct sockaddr_in6 from={0}; socklen_t n=sizeof(from);
++    int r=(int)recvfrom(fdof(h),p,(size_t)count,MSG_TRUNC|MSG_DONTWAIT,(struct sockaddr*)&from,&n);
++    if(r>count) { errno=EMSGSIZE; return -1; }
++    if(r>=0) winaddr(a,&from,len);
++    return r;
++}
++static void ready(int fd) { struct pollfd p={fd,POLLIN,0}; assert(poll(&p,1,2000)==1 && (p.revents&POLLIN)); }
++static Endpoint endpoint(const char *text,uint16_t port,uint32_t scope) {
++    Endpoint p={.port=port,.scope=scope}; assert(inet_pton(AF_INET6,text,p.ip)==1); return p;
++}
++int main(void) {
++    uint64_t a=mirror_open6(2), b=mirror_open6(2);
++    assert(a==0 && b!=UINT64_MAX && b>UINT32_MAX);
++    Endpoint local=endpoint("::1",0,0), at=local, bt=local, from={0}, prev;
++    assert(!mirror_bind6(a,&local) && !mirror_bind6(b,&local));
++    assert(!mirror_local6(a,&at) && !mirror_local6(b,&bt));
++    assert(at.port && bt.port && !at.reserved && !bt.reserved);
++    assert(!memcmp(at.ip,local.ip,16) && !memcmp(bt.ip,local.ip,16));
++    unsigned char p[4]={0,1,2,255}, q[4]={0};
++    assert(mirror_recv6(b,q,4,&from)==-1 && errno==EAGAIN);
++    assert(mirror_send6(a,p,4,&bt)==4);
++    ready(fdof(b)); assert(mirror_recv6(b,q,4,&from)==4 && !memcmp(p,q,4));
++    assert(!memcmp(&from,&at,sizeof(at)));
++    assert(mirror_send6(a,p,0,&bt)==0);
++    ready(fdof(b)); assert(mirror_recv6(b,q,4,&from)==0 && !memcmp(&from,&at,sizeof(at)));
++    prev=from;
++    assert(mirror_send6(a,p,4,&bt)==4);
++    ready(fdof(b)); assert(mirror_recv6(b,q,1,&from)==-1 && errno==EMSGSIZE);
++    assert(!memcmp(&from,&prev,sizeof(prev)));
++    bad_address=1;
++    assert(mirror_send6(a,p,1,&bt)==1);
++    ready(fdof(b)); assert(mirror_recv6(b,q,4,&from)==-2 && !memcmp(&from,&prev,sizeof(prev)));
++    bad_address=0;
++    close(fdof(a)); close(fdof(b));
++    puts("PASS real IPv6 datagrams, 5th/6th Win64 arguments, empty/truncated receives, full and zero handles");
++
++    uint64_t server=mirror_open6(1);
++    Endpoint any=endpoint("::",0,0);
++    assert(server!=UINT64_MAX && !mirror_v6only(server,0) && !mirror_bind6(server,&any));
++    assert(!listen(fdof(server),2) && !mirror_local6(server,&any) && any.port);
++    int c=socket(AF_INET,SOCK_STREAM,0);
++    struct sockaddr_in v4={.sin_family=AF_INET,.sin_port=htons(any.port),.sin_addr={htonl(INADDR_LOOPBACK)}};
++    assert(c>=0 && !connect(c,(struct sockaddr*)&v4,sizeof(v4)));
++    ready(fdof(server));
++    struct sockaddr_in6 peer={0}; socklen_t n=sizeof(peer);
++    int accepted=accept(fdof(server),(struct sockaddr*)&peer,&n);
++    assert(accepted>=0 && IN6_IS_ADDR_V4MAPPED(&peer.sin6_addr));
++    assert(send(c,p,4,0)==4); ready(accepted); assert(recv(accepted,q,4,MSG_WAITALL)==4 && !memcmp(p,q,4));
++    close(c); close(accepted); close(fdof(server));
++    struct addrinfo hints={.ai_family=AF_INET6,.ai_socktype=SOCK_STREAM,.ai_protocol=IPPROTO_TCP}, *head=NULL;
++    assert(!getaddrinfo("::1",NULL,&hints,&head) && head && head->ai_addrlen>=28);
++    assert(IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6*)head->ai_addr)->sin6_addr));
++    freeaddrinfo(head);
++    puts("PASS real IPv4-to-IPv6 dual-stack TCP and numeric IPv6 resolution");
++
++    uint64_t seen=0;
++    for(unsigned i=0;i<64;i++) {
++        slots[i].token=TOKEN|(i+1); slots[i].kind=i%2+1; slots[i].family=i%3?23:2;
++        assert(mirror_find6(slots[i].token,0,0)==slots+i);
++        assert(mirror_find6(slots[i].token,slots[i].kind,slots[i].family)==slots+i);
++        assert(!mirror_find6(slots[i].token,3-slots[i].kind,0));
++        assert(!mirror_find6(slots[i].token,0,slots[i].family==2?23:2));
++        assert(mirror_mark6(slots+i,&seen) && !mirror_mark6(slots+i,&seen));
++    }
++    assert(seen==UINT64_MAX);
++    uint64_t old=slots[63].token; memset(slots+63,0,sizeof(Slot));
++    slots[63].token=TOKEN|65; assert(!mirror_find6(old,0,0) && mirror_find6(TOKEN|65,0,0)==slots+63);
++    puts("PASS IPv4/IPv6 registry family and protocol guards, 64-slot duplicate check and stale token");
++}
+diff --git a/tests/NativeIpv6DualStack.expected.txt b/tests/NativeIpv6DualStack.expected.txt
+new file mode 100644
+index 0000000..e838f9b
+--- /dev/null
++++ b/tests/NativeIpv6DualStack.expected.txt
+@@ -0,0 +1,11 @@
++1
++1
++1
++1
++1
++1
++6
++1
++65535
++2130706433
++3
+diff --git a/tests/NativeIpv6DualStack.stl b/tests/NativeIpv6DualStack.stl
+new file mode 100644
+index 0000000..eabb616
+--- /dev/null
++++ b/tests/NativeIpv6DualStack.stl
+@@ -0,0 +1,17 @@
++// IPv4 client accepted by a dual-stack IPv6 listener.
++ep = memAlloc(24)
++writeln ipv6Endpoint("::" 0 0 ep)
++s = tcpOpen6()
++writeln netSetV6Only(s 0)
++writeln tcpBind6(s ep)
++writeln tcpListen(s 1)
++c = tcpOpen()
++writeln tcpConnect(c ipv4(127 0 0 1) tcpLocalPort(s))
++writeln tcpPoll(s 1 2000)
++a = tcpAccept(s)
++writeln netFamily(a)
++writeln tcpPeerEndpoint6(a ep)
++writeln memLoad16BE(memSlice(ep 10 2))
++writeln memLoad32BE(memSlice(ep 12 4))
++writeln tcpCloseAll()
++memFree(ep)
+diff --git a/tests/NativeIpv6Smoke.ps1 b/tests/NativeIpv6Smoke.ps1
+new file mode 100644
+index 0000000..d9a845f
+--- /dev/null
++++ b/tests/NativeIpv6Smoke.ps1
+@@ -0,0 +1,96 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-native-ipv6-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(30000)) { throw 'Native IPv6 test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = $out.Result.Trim() -replace "`r`n","`n"
++        if ($p.ExitCode -ne $exitCode -or ($exitCode -eq 0 -and $actual -cne $expected) -or
++            ($exitCode -ne 0 -and !$actual.Contains($expected))) {
++            throw "Expected exit=$exitCode, output=$expected; got exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++function Test-Rejected([string]$bad) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $failed = $false
++    try { Invoke-StlCompile -Method $compile -Source $bad -OutputPath $exe -BaseDirectory $root }
++    catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++        $failed = $true
++    }
++    if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
++}
++
++try {
++    foreach ($name in @('NativeIpv6Tcp','NativeIpv6Udp','NativeIpv6DualStack')) {
++        $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot ($name + '.stl'))
++        $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot ($name + '.expected.txt'))).Trim() -replace "`r`n","`n"
++        Test-Run $source $expected
++        Write-Host "PASS $name"
++    }
++    Test-Run 's=tcpOpen6() tcpBind(s ipv4(127 0 0 1) 0)' 'incompatible address family' 2
++    Test-Run 's=tcpOpen() p=memAlloc(24) ipv6Endpoint("::1" 0 0 p) tcpBind6(s p)' 'incompatible address family' 2
++    Test-Run 's=tcpOpen6() tcpLocalAddress(s)' 'incompatible address family' 2
++    Test-Run 's=udpOpen6() p=memAlloc(1) udpReceiveFrom(s p 1)' 'incompatible address family' 2
++    Test-Run 's=udpOpen() p=memAlloc(1) udpReceiveFrom6(s p 1)' 'incompatible address family' 2
++    Test-Run 's=udpOpen6() udpSetBroadcast(s 1)' 'incompatible address family' 2
++    Test-Run 's=tcpOpen() netSetV6Only(s 0)' 'incompatible address family' 2
++    Test-Run 's=udpOpen6() p=memAlloc(24) tcpBind6(s p)' 'incompatible socket kind' 2
++    Test-Run 'p=memAlloc(23) ipv6Endpoint("::1" 0 0 p)' 'range exceeds allocation' 2
++    Test-Run 'p=memAlloc(24) memFree(p) ipv6Text(p)' 'address not in a live STL allocation' 2
++    Test-Run 'p=memAlloc(47) netResolve6("::1" p 2)' 'range exceeds allocation' 2
++    Test-Run 'p=memAlloc(24) netResolve6("::1" p 0)' 'count must be 1..64' 2
++    Test-Run 'p=memAlloc(24) netResolve6("::1" p 65)' 'count must be 1..64' 2
++    Test-Run 'p=memAlloc(24) ipv6Endpoint("::1" uint32 65536 0 p)' 'integer overflow' 2
++    Test-Run 'p=memAlloc(24) ipv6Endpoint("::1" 0 0 p) memStore16(memSlice(p 18 2) uint16 1) s=tcpOpen6() tcpBind6(s p)' 'reserved word must be zero' 2
++    Test-Run 's=tcpOpen6() p=memAlloc(24) ipv6Endpoint("::1" 1234 42 p) writeln tcpPeerEndpoint6(s p) writeln tcpError()>int32 0 writeln memLoad32(memSlice(p 20 4))' "0`n1`n42"
++    Test-Run 's=udpOpen6() udpClose(s) netFamily(s)' 'invalid or closed token' 2
++    Test-Run 'i=0 while i<32 { tcpOpen() udpOpen6() i=i+1 } writeln tcpCount() writeln udpCount() writeln udpCloseAll() writeln tcpCloseAll()' "32`n32`n32`n32"
++    Test-Run 'i=0 while i<32 { tcpOpen6() udpOpen() i=i+1 } udpOpen6()' 'limit of 64 live sockets' 2
++    Write-Host 'PASS address families, checked endpoint buffers, errors, stale tokens, shared capacity'
++    foreach ($bad in @(
++        'ipv6Endpoint("::1" 0 0)', 'ipv6Endpoint(1 0 0 1)', 'ipv6Text()', 'netResolve6(1 2 3)',
++        'tcpOpen6(1)', 'tcpBind6(1)', 'udpSendTo6(1 2 3)', 'netFamily()',
++        'function bad() { tcpOpen6() return uint64 1 } threadStart("bad")',
++        'function bad(x) { netFamily(x) return x } threadStart("bad" 1)',
++        'function ipv6Text(x) { return x }',
++        'extern("netFamily" "kernel32.dll" "GetTickCount64" "uint64")'
++    )) { Test-Rejected $bad }
++    foreach ($snippet in @('tcpOpen6()', 'ipv6Text(1)', 'netResolve6("::1" 1 1)')) {
++        $result = Invoke-StlExecute -Service $service -Source $snippet -BaseDirectory $root -CurrentFile '<main>'
++        if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
++            throw "Interpreter accepted a Native-only IPv6 intrinsic: $snippet"
++        }
++    }
++    Write-Host 'PASS compile-time restrictions and interpreter rejection'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }
+diff --git a/tests/NativeIpv6Tcp.expected.txt b/tests/NativeIpv6Tcp.expected.txt
+new file mode 100644
+index 0000000..7244823
+--- /dev/null
++++ b/tests/NativeIpv6Tcp.expected.txt
+@@ -0,0 +1,40 @@
++1
++65152
++4660
++65535
++0
++42
++0
++10022
++42
++1
++::1
++1
++1
++::1
++0
++2130706433
++6
++4
++1
++1
++1
++1
++1
++1
++::1
++1
++1
++6
++1
++::1
++1
++1
++1
++1
++1
++1
++173
++4
++0
++0
+diff --git a/tests/NativeIpv6Tcp.stl b/tests/NativeIpv6Tcp.stl
+new file mode 100644
+index 0000000..b6da503
+--- /dev/null
++++ b/tests/NativeIpv6Tcp.stl
+@@ -0,0 +1,55 @@
++// IPv6 endpoints are 24-byte tracked records.
++ep = memAlloc(24)
++peer = memAlloc(24)
++resolved = memAlloc(48)
++writeln ipv6Endpoint("fe80::1234" 65535 42 ep)
++writeln memLoad16BE(ep)
++writeln memLoad16BE(memSlice(ep 14 2))
++writeln memLoad16(memSlice(ep 16 2))
++writeln memLoad16(memSlice(ep 18 2))
++writeln memLoad32(memSlice(ep 20 4))
++writeln ipv6Endpoint("not-an-ip" 0 0 ep)
++writeln tcpError()
++writeln memLoad32(memSlice(ep 20 4))
++writeln ipv6Endpoint("::1" 0 0 ep)
++writeln ipv6Text(ep)
++writeln memLoad8(memSlice(ep 15 1))
++writeln netResolve6("::1" resolved 2) > int32 0
++writeln ipv6Text(resolved)
++writeln memLoad16(memSlice(resolved 16 2))
++writeln tcpResolve4("127.0.0.1")
++s = tcpOpen6()
++c = tcpOpen6()
++v = tcpOpen()
++writeln netFamily(s)
++writeln netFamily(v)
++writeln netSetV6Only(s 1)
++writeln tcpBind6(s ep)
++writeln tcpListen(s 4)
++writeln tcpLocalEndpoint6(s ep)
++port = tcpLocalPort(s)
++writeln port > int32 0
++writeln memLoad16(memSlice(ep 16 2)) == port
++writeln ipv6Text(ep)
++writeln tcpConnect6(c ep)
++writeln tcpPoll(s 1 2000)
++a = tcpAccept(s)
++writeln netFamily(a)
++writeln tcpPeerEndpoint6(c peer)
++writeln ipv6Text(peer)
++writeln tcpPeerPort(c) == port
++writeln tcpSetNoDelay(c 1)
++writeln tcpSetReceiveTimeout(a 2000)
++p = memAlloc(1)
++memStore8(p uint8 173)
++writeln tcpSend(c p 1)
++writeln tcpPoll(a 1 2000)
++writeln tcpReceive(a p 1)
++writeln memLoad8(p)
++writeln tcpCloseAll()
++writeln tcpCount()
++memFree(p)
++memFree(ep)
++memFree(peer)
++memFree(resolved)
++writeln memLiveCount()
+diff --git a/tests/NativeIpv6Udp.expected.txt b/tests/NativeIpv6Udp.expected.txt
+new file mode 100644
+index 0000000..86b77eb
+--- /dev/null
++++ b/tests/NativeIpv6Udp.expected.txt
+@@ -0,0 +1,46 @@
++1
++6
++4
++1
++1
++1
++1
++1
++0
++-1
++10035
++1
++1
++1
++77
++1
++::1
++1
++1
++0
++1
++0
++1
++4
++1
++-1
++10040
++0
++10040
++1
++1
++1
++1
++1
++1
++1
++0
++1
++1
++1
++0
++2
++1
++2
++2
++0
+diff --git a/tests/NativeIpv6Udp.stl b/tests/NativeIpv6Udp.stl
+new file mode 100644
+index 0000000..4a53da7
+--- /dev/null
++++ b/tests/NativeIpv6Udp.stl
+@@ -0,0 +1,67 @@
++// IPv6 datagrams and mixed protocol/family readiness.
++ep = memAlloc(24)
++remote = memAlloc(24)
++sender = memAlloc(24)
++p = memAlloc(4)
++memFill(p uint8 77 4)
++writeln ipv6Endpoint("::1" 0 0 ep)
++a = udpOpen6()
++b = udpOpen6()
++v = tcpOpen()
++writeln netFamily(a)
++writeln netFamily(v)
++writeln udpBind6(a ep)
++writeln udpBind6(b ep)
++writeln udpLocalEndpoint6(b ep)
++writeln udpLocalEndpoint6(a remote)
++ap = udpLocalPort(a)
++bp = udpLocalPort(b)
++writeln udpSetBlocking(b 0)
++writeln udpSenderEndpoint6(b sender)
++writeln udpReceiveFrom6(b p 4)
++writeln udpError()
++writeln udpSendTo6(a p 1 ep)
++writeln udpPoll(b 1 2000)
++writeln udpReceiveFrom6(b p 4)
++writeln memLoad8(p)
++writeln udpSenderEndpoint6(b sender)
++writeln ipv6Text(sender)
++writeln memLoad16(memSlice(sender 16 2)) == ap
++writeln udpSenderPort(b) == ap
++writeln udpSendTo6(a p 0 ep)
++writeln udpPoll(b 1 2000)
++writeln udpReceiveFrom6(b p 4)
++writeln udpSenderEndpoint6(b sender)
++writeln udpSendTo6(a p 4 ep)
++writeln udpPoll(b 1 2000)
++writeln udpReceiveFrom6(b p 1)
++writeln tcpError()
++writeln udpSenderEndpoint6(b sender)
++writeln udpError()
++writeln udpConnect6(a ep)
++writeln udpConnect6(b remote)
++writeln udpPeerEndpoint6(a sender)
++writeln udpPeerPort(a) == bp
++writeln udpSend(a p 1)
++writeln udpPoll(b 1 2000)
++writeln udpReceive(b p 4)
++writeln udpSenderEndpoint6(b sender)
++writeln tcpBind(v ipv4(127 0 0 1) 0)
++writeln tcpListen(v 1)
++records = memAlloc(32)
++memStore64(records v)
++memStore32(memSlice(records 8 4) uint32 1)
++memStore64(memSlice(records 16 8) b)
++memStore32(memSlice(records 24 4) uint32 2)
++writeln netPollMany(records 2 2000)
++writeln memLoad32(memSlice(records 12 4))
++writeln memLoad32(memSlice(records 28 4))
++writeln tcpCloseAll()
++writeln udpCount()
++writeln udpCloseAll()
++memFree(records)
++memFree(p)
++memFree(ep)
++memFree(remote)
++memFree(sender)
++writeln memLiveCount()
+diff --git a/tests/RunNativeValidation.ps1 b/tests/RunNativeValidation.ps1
+index fcfb5bc..298c27b 100644
+--- a/tests/RunNativeValidation.ps1
++++ b/tests/RunNativeValidation.ps1
+@@ -71,6 +71,7 @@ try {
+     $results += Invoke-Suite 'native-tcp' (Join-Path $PSScriptRoot 'NativeTcpSmoke.ps1') ''
+     $results += Invoke-Suite 'native-tcp-ready' (Join-Path $PSScriptRoot 'NativeTcpReadySmoke.ps1') ''
+     $results += Invoke-Suite 'native-udp' (Join-Path $PSScriptRoot 'NativeUdpSmoke.ps1') ''
++    $results += Invoke-Suite 'native-ipv6' (Join-Path $PSScriptRoot 'NativeIpv6Smoke.ps1') ''
+     if ($AggregateFixture) {
+         $fixture = (Resolve-Path -LiteralPath $AggregateFixture).Path
+         $results += Invoke-Suite 'aggregate-abi' (Join-Path $PSScriptRoot 'NativeAggregateABISmoke.ps1') (' -FixtureDll "' + $fixture + '"')
+diff --git a/tests/verify_ipv6_endpoint.py b/tests/verify_ipv6_endpoint.py
+new file mode 100644
+index 0000000..cc446df
+--- /dev/null
++++ b/tests/verify_ipv6_endpoint.py
+@@ -0,0 +1,79 @@
++"""Execute isolated x86-64 instruction sequences extracted from the emitter.
++Linux x86-64 only; no C# compiler or Windows PE is run.
++"""
++import ctypes
++import mmap
++from pathlib import Path
++import random
++import re
++import struct
++
++source = (Path(__file__).resolve().parents[1] / "STL/Compiler/Native/X64Emitter.cs").read_text()
++
++def method(name, following):
++    return source.split(name, 1)[1].split(following, 1)[0]
++
++def emit_bytes(body, address=0, offset=0):
++    code = bytearray()
++    for name, args in re.findall(r"(Emit|Int32)\(([^;]+?)\);", body):
++        if name == "Emit":
++            for arg in args.split(","):
++                arg = arg.strip().replace("(byte)", "").replace("offset", str(offset))
++                code.append(int(arg, 0))
++        else:
++            m = re.fullmatch(r"address(?: \+ (\d+))?", args.strip())
++            assert m, args
++            code.extend(struct.pack("<i", address + int(m.group(1) or 0)))
++    return bytes(code)
++
++def native(code):
++    page = mmap.mmap(-1, len(code), prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
++    page.write(code)
++    ptr = ctypes.addressof(ctypes.c_char.from_buffer(page))
++    return page, ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)(ptr)
++
++# SysV RDI=input, RSI=output -> Win64 emitter's RCX=input, RDX=output.
++convert = emit_bytes(method("private void WriteIpv6Endpoint()", "private void CheckSocketAddress"))
++region, to_record = native(bytes.fromhex("4889f94889f2") + convert + b"\xc3")
++copy_body = method("private void CopyIpv6Endpoint()", "private void WriteIpv6Endpoint")
++copy = b"".join(emit_bytes(copy_body, offset=x) for x in (0, 8, 16))
++copy_region, copy_record = native(bytes.fromhex("4889f94889f2") + copy + b"\xc3")
++
++# Build a private sockaddr at RSP+0 (zeroed). Execute the actual stores
++# in MakeIpv6Sockaddr; validation, stack allocation and final copy are
++# supplied by this small adapter, not the emitter.
++make_body = method("private int MakeIpv6Sockaddr(int endpoint)", "public void MachineIpv6Parse")
++make_body = make_body[make_body.index("Emit(0x66, 0xC7"):make_body.index("return address;")]
++make = emit_bytes(make_body)
++start = bytes.fromhex("4883ec284889fa31c0")
++for x in (0, 8, 16, 24):
++    start += bytes.fromhex("48894424") + bytes([x])
++end = b""
++for x in (0, 8, 16, 24):
++    end += bytes.fromhex("488b4424") + bytes([x]) + bytes.fromhex("488946") + bytes([x])
++end += bytes.fromhex("4883c428c3")
++make_region, to_sockaddr = native(start + make + end)
++
++rng = random.Random(24)
++for i in range(4096):
++    ip = rng.randbytes(16)
++    port = rng.randrange(65536)
++    scope = rng.randrange(1 << 32)
++    flow = rng.randrange(1 << 32)
++    endpoint = ip + struct.pack("<HHI", port, 0, scope)
++    sockaddr = struct.pack("<H", 23) + struct.pack(">H", port) + struct.pack("<I", flow) + ip + struct.pack("<I", scope)
++    a = ctypes.create_string_buffer(sockaddr)
++    b = ctypes.create_string_buffer(b"x" * 32)
++    to_record(a, b)
++    assert b.raw[:24] == endpoint and b.raw[24:32] == b"x" * 8
++    c = ctypes.create_string_buffer(b"x" * 32)
++    copy_record(b, c)
++    assert c.raw[:24] == endpoint and c.raw[24:32] == b"x" * 8
++    d = ctypes.create_string_buffer(b"x" * 40)
++    to_sockaddr(c, d)
++    assert d.raw[:28] == sockaddr[:4] + b"\0" * 4 + sockaddr[8:28]
++    assert d.raw[28:32] == b"\0" * 4 and d.raw[32:40] == b"x" * 8
++
++assert "TcpSlotSize = 64" in source
++assert "0x4C, 0x29, 0xD0, 0x48, 0xC1, 0xE8, 0x06" in source
++print("PASS 12288 extracted IPv6 endpoint machine-code operations (random addresses, port, scope, canaries)")

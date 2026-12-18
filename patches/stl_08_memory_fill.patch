@@ -1,0 +1,81 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -1323,5 +1323,5 @@
+             switch (name)
+             {
+-                case "memAlloc": case "memFree": case "memCopy":
++                case "memAlloc": case "memFree": case "memCopy": case "memFill":
+                 case "memLoad8": case "memLoad16": case "memLoad32": case "memLoad64":
+                 case "memStore8": case "memStore16": case "memStore32": case "memStore64":
+@@ -1344,5 +1344,5 @@
+             }
+             int expected = name == "nativeRdtsc" ? 0 :
+-                name == "memCopy" ? 3 : name.StartsWith("memStore", StringComparison.Ordinal) ? 2 : 1;
++                (name == "memCopy" || name == "memFill") ? 3 : name.StartsWith("memStore", StringComparison.Ordinal) ? 2 : 1;
+             if (name == "asm64")
+             {
+@@ -1423,5 +1423,13 @@
+                 emitter.MachineCopy(destination, source);
++            }
++            else if (name == "memFill")
++            {
++                int destination = emitter.NewSlot(); emitter.StoreSlot(destination);
++                MachineArgument(args[1], ValueKind.uint8, name);
++                int value = emitter.NewSlot(); emitter.StoreSlot(value);
++                MachineArgument(args[2], ValueKind.uint64, name);
++                emitter.MachineFill(destination, value);
+             }
+             else if (name.StartsWith("memLoad", StringComparison.Ordinal))
+                 emitter.MachineLoad(IntegerBits(result));
+             else
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -429,6 +429,25 @@
++            RaxToValue();
++        }
++
++        public void MachineFill(int destinationSlot, int valueSlot)
++        {
++            ValueToRax();
++            CompareRaxConstant(64UL * 1024 * 1024);
++            RuntimeCheck(0x86, "memFill: size exceeds 64 MiB");
++            Emit(0x49, 0x89, 0xC0); // mov r8,rax (count)
++            LoadPointerRcx(destinationSlot);
++            Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, "memFill: null destination");
++            LoadPointerRdx(valueSlot);
++            Emit(0x48, 0x89, 0xC8); // mov rax,rcx (return original address)
++            Emit(0x4D, 0x85, 0xC0); // test r8,r8
++            Emit(0x74, 0x0A);       // jz end
++            Emit(0x88, 0x11);       // mov [rcx],dl
++            Emit(0x48, 0xFF, 0xC1); // inc rcx
++            Emit(0x49, 0xFF, 0xC8); // dec r8
++            Emit(0x75, 0xF6);       // jnz loop
+             RaxToValue();
+         }
+ 
+         public void MachineTimestamp()
+         {
+             Emit(0x0F, 0xAE, 0xE8); // lfence
+diff --git a/tests/NativeMemoryFill.stl b/tests/NativeMemoryFill.stl
+new file mode 100644
+--- /dev/null
++++ b/tests/NativeMemoryFill.stl
+@@ -0,0 +1,8 @@
++p = memAlloc(8)
++memFill(p uint8 170 uint64 8)
++writeln memLoad32(p)
++memFill(p + uint64 2 uint8 0 uint64 2)
++writeln memLoad32(p)
++memFill(p uint8 255 uint64 0)
++writeln memLoad8(p)
++memFree(p)
+diff --git a/tests/NativeMemoryFill.expected.txt b/tests/NativeMemoryFill.expected.txt
+new file mode 100644
+--- /dev/null
++++ b/tests/NativeMemoryFill.expected.txt
+@@ -0,0 +1,3 @@
++2863311530
++43690
++170

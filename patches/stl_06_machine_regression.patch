@@ -1,0 +1,46 @@
+diff --git a/tests/roadmap/machine_invalid_jump.stl b/tests/roadmap/machine_invalid_jump.stl
+new file mode 100644
+index 0000000..dbba732
+--- /dev/null
++++ b/tests/roadmap/machine_invalid_jump.stl
+@@ -0,0 +1 @@
++writeln asm64 { jmp missing }
+diff --git a/tests/roadmap/machine_invalid_stack.stl b/tests/roadmap/machine_invalid_stack.stl
+new file mode 100644
+index 0000000..b79fd94
+--- /dev/null
++++ b/tests/roadmap/machine_invalid_stack.stl
+@@ -0,0 +1 @@
++:rsp = 1
+diff --git a/tests/roadmap/machine_isolation.expected.txt b/tests/roadmap/machine_isolation.expected.txt
+new file mode 100644
+index 0000000..31f8929
+--- /dev/null
++++ b/tests/roadmap/machine_isolation.expected.txt
+@@ -0,0 +1,6 @@
++10
++42
++42
++42
++12
++102
+diff --git a/tests/roadmap/machine_isolation.stl b/tests/roadmap/machine_isolation.stl
+new file mode 100644
+index 0000000..aceaf57
+--- /dev/null
++++ b/tests/roadmap/machine_isolation.stl
+@@ -0,0 +1,14 @@
++function registerLocal(n) {
++    :eax = n
++    :eax + 1
++    return :eax
++}
++:eax = 42
++writeln registerLocal(9)
++writeln :eax
++writeln asm64(6) { :rax * 7 }
++writeln :eax
++:rax = uint64 18446744073709551615
++:eax = 12
++writeln :rax
++writeln asm64(99) { :r12 = :rax :r12 spill 0 :r12 = 3 :r15 restore 0 :rax = :r15 :rax + :r12 }

@@ -1,0 +1,8 @@
+p = memAlloc(8)
+memFill(p uint8 170 uint64 8)
+writeln memLoad32(p)
+memFill(p + uint64 2 uint8 0 uint64 2)
+writeln memLoad32(p)
+memFill(p uint8 255 uint64 0)
+writeln memLoad8(p)
+memFree(p)

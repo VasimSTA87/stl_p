@@ -1,0 +1,665 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 5883f81..96dfdb5 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -604,6 +604,7 @@ namespace STL.Compiler.Native
+                 }
+                 functions.Add(name, definition);
+             }
++            CollectRawStructureLayouts(root);
+             InferSignatures(root);
+             PrepareParallelImports();
+             var foreignImports = emitter.PrepareForeignImports(foreignOrder);
+@@ -1125,6 +1126,8 @@ namespace STL.Compiler.Native
+                     if (arg.HasValue) types[i] = arg.Value;
+                     else known = false;
+                 }
++                if (IsRawStructureIntrinsic(call.NativeName))
++                    return ResolveRawStructureCall(call).Result;
+                 if (IsArrayMemoryIntrinsic(call.NativeName))
+                     return ArrayMemoryKind(call.NativeName, args, known && types.Length != 0 ? (ValueKind?)types[0] : null);
+                 if (IsMachineIntrinsic(call.NativeName))
+@@ -1414,6 +1417,176 @@ namespace STL.Compiler.Native
+             return true;
+         }
+ 
++        // A raw layout is immutable metadata derived from the explicitly typed
++        // field declarations of an existing top-level STL struct. The ordinary
++        // struct's values and later retyping remain separate from raw memory.
++        private sealed class RawField
++        {
++            internal ValueKind Kind;
++            internal int Offset, Size;
++        }
++
++        private sealed class RawLayout
++        {
++            internal int Size, Alignment;
++            internal readonly Dictionary<string, RawField> Fields =
++                new Dictionary<string, RawField>(StringComparer.Ordinal);
++        }
++
++        private readonly Dictionary<string, RawLayout> rawLayouts =
++            new Dictionary<string, RawLayout>(StringComparer.Ordinal);
++
++        private static int RawFieldSize(ValueKind kind)
++        {
++            int bits = IsSizedInteger(kind) ? IntegerBits(kind) : FloatBits(kind);
++            return Math.Max(1, bits / 8); // uint1 occupies one independent byte
++        }
++
++        private static int AlignRaw(int value, int alignment)
++        {
++            return checked((value + alignment - 1) & ~(alignment - 1));
++        }
++
++        private void CollectRawStructureLayouts(BlockStatement root)
++        {
++            foreach (Statement child in root.NativeStatements)
++            {
++                var structure = child as StructAssigmentStatement;
++                if (structure == null || structure.NativeFields.Count == 0) continue;
++                var layout = new RawLayout { Alignment = 1 };
++                int cursor = 0;
++                bool eligible = true;
++                foreach (string field in structure.NativeFields)
++                {
++                    var typed = structure.NativeInitializers[field] as ExplicitTypeExpression;
++                    if (typed == null) { eligible = false; break; }
++                    ValueKind kind = ExplicitKind(typed.TypeName);
++                    int size = RawFieldSize(kind);
++                    cursor = AlignRaw(cursor, size);
++                    layout.Fields.Add(field, new RawField { Kind = kind, Offset = cursor, Size = size });
++                    cursor = checked(cursor + size);
++                    layout.Alignment = Math.Max(layout.Alignment, size);
++                }
++                if (!eligible) continue;
++                layout.Size = AlignRaw(cursor, layout.Alignment);
++                if (rawLayouts.ContainsKey(structure.NativeName))
++                    throw StructureError("duplicate raw structure '" + structure.NativeName + "'.");
++                rawLayouts.Add(structure.NativeName, layout);
++            }
++        }
++
++        private sealed class RawStructureCall
++        {
++            internal RawLayout Layout;
++            internal RawField Field;
++            internal ValueKind Result = ValueKind.uint64;
++        }
++
++        private static bool IsRawStructureIntrinsic(string name)
++        {
++            switch (name)
++            {
++                case "structSize": case "structAlign": case "structOffset": case "structFieldSize":
++                case "structAlloc": case "structAt": case "structAddr":
++                case "structRead": case "structWrite": return true;
++                default: return false;
++            }
++        }
++
++        private static string RawName(Expression expression, string context)
++        {
++            var literal = expression as ValueExpression;
++            var value = literal == null ? null : literal.NativeValue as StringValue;
++            if (value == null)
++                throw StructureError(context + " must be a quoted literal.");
++            return value.ToString();
++        }
++
++        private RawStructureCall ResolveRawStructureCall(FunctionalExpression call)
++        {
++            string name = call.NativeName;
++            var args = call.NativeArguments;
++            bool query = name == "structSize" || name == "structAlign" ||
++                name == "structOffset" || name == "structFieldSize";
++            bool allocation = name == "structAlloc";
++            int expected = name == "structSize" || name == "structAlign" ? 1 :
++                query || allocation ? 2 : name == "structWrite" ? 4 : 3;
++            if (args.Count != expected) throw BuiltinArity(name, expected);
++
++            string schema = RawName(args[query || allocation ? 0 : 1], name + " structure name");
++            RawLayout layout;
++            if (!rawLayouts.TryGetValue(schema, out layout))
++                throw StructureError("raw layout '" + schema + "' requires a nonempty top-level struct with explicitly typed numeric fields.");
++            var result = new RawStructureCall { Layout = layout };
++            if (name == "structOffset" || name == "structFieldSize" || name == "structAddr" ||
++                name == "structRead" || name == "structWrite")
++            {
++                string field = RawName(args[query ? 1 : 2], name + " field name");
++                if (!layout.Fields.TryGetValue(field, out result.Field))
++                    throw StructureError("unknown raw field '" + schema + "." + field + "'.");
++                if (name == "structRead" || name == "structWrite") result.Result = result.Field.Kind;
++            }
++            return result;
++        }
++
++        private ValueKind EmitRawStructureIntrinsic(FunctionalExpression call)
++        {
++            string name = call.NativeName;
++            var args = call.NativeArguments;
++            RawStructureCall info = ResolveRawStructureCall(call);
++            if (name == "structSize") emitter.LoadInteger((ulong)info.Layout.Size);
++            else if (name == "structAlign") emitter.LoadInteger((ulong)info.Layout.Alignment);
++            else if (name == "structOffset") emitter.LoadInteger((ulong)info.Field.Offset);
++            else if (name == "structFieldSize") emitter.LoadInteger((ulong)info.Field.Size);
++            else if (name == "structAlloc")
++            {
++                MachineArgument(args[1], ValueKind.uint64, name);
++                emitter.RawStructureAlloc(info.Layout.Size);
++            }
++            else
++            {
++                MachineArgument(args[0], ValueKind.uint64, name);
++                int address = emitter.NewSlot(); emitter.StoreSlot(address);
++                if (name == "structAt")
++                {
++                    MachineArgument(args[2], ValueKind.uint64, name);
++                    int index = emitter.NewSlot(); emitter.StoreSlot(index);
++                    emitter.LoadSlot(address); emitter.RequireRawStructureBase();
++                    emitter.LoadInteger((ulong)info.Layout.Size);
++                    emitter.MachinePointerIndex(address, index);
++                    emitter.RawStructureAddress(0, info.Layout.Size);
++                }
++                else if (name == "structWrite")
++                {
++                    // Evaluate the value before accessing the address, just
++                    // as for an ordinary function call.
++                    ValueKind kind = info.Field.Kind;
++                    if (!EmitRuntimeRead(args[3], source => ConvertTyped(source, kind, false, "structWrite")))
++                        ConvertTyped(EmitExpression(args[3]), kind, false, "structWrite");
++                    int value = emitter.NewSlot(); emitter.StoreSlot(value);
++                    emitter.LoadSlot(address);
++                    emitter.RawStructureAddress(info.Field.Offset, info.Field.Size);
++                    int field = emitter.NewSlot(); emitter.StoreSlot(field);
++                    emitter.LoadSlot(value);
++                    emitter.RawStructureWrite(field, TypedArrayTag(kind));
++                }
++                else
++                {
++                    emitter.LoadSlot(address);
++                    emitter.RawStructureAddress(info.Field.Offset, info.Field.Size);
++                    if (name == "structRead")
++                    {
++                        emitter.RawStructureRead(TypedArrayTag(info.Field.Kind));
++                        // Invalid raw float representations and unsigned
++                        // float negatives must not enter typed expressions.
++                        if (IsSizedFloat(info.Field.Kind))
++                            ConvertTyped(info.Field.Kind, info.Field.Kind, false, "structRead");
++                    }
++                }
++            }
++            return info.Result;
++        }
++
+         private static bool IsArrayMemoryIntrinsic(string name)
+         {
+             return name == "arrayByteSize" || name == "arrayToMem" ||
+@@ -1485,7 +1658,8 @@ namespace STL.Compiler.Native
+ 
+         internal static bool IsMachineIntrinsic(string name)
+         {
+-            if (name.StartsWith(":", StringComparison.Ordinal) || IsArrayMemoryIntrinsic(name)) return true;
++            if (name.StartsWith(":", StringComparison.Ordinal) || IsArrayMemoryIntrinsic(name) ||
++                IsRawStructureIntrinsic(name)) return true;
+             bool store, bigEndian; ValueKind kind;
+             if (TryMemoryAccess(name, out store, out kind, out bigEndian)) return true;
+             switch (name)
+@@ -1557,6 +1731,7 @@ namespace STL.Compiler.Native
+         {
+             string name = call.NativeName;
+             var args = call.NativeArguments;
++            if (IsRawStructureIntrinsic(name)) return EmitRawStructureIntrinsic(call);
+             if (IsArrayMemoryIntrinsic(name)) return EmitArrayMemoryIntrinsic(call);
+             ValueKind result = MachineResultKind(name, args.Count);
+             if (name.StartsWith(":", StringComparison.Ordinal))
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 5564f86..da5c90c 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -414,6 +414,65 @@ namespace STL.Compiler.Native
+             RaxToValue();
+         }
+ 
++        public void RawStructureAlloc(int size)
++        {
++            ValueToRax();
++            CheckRaxNonzero("structAlloc: zero record count");
++            CompareRaxConstant((64UL * 1024 * 1024) / (ulong)size);
++            RuntimeCheck(0x86, "structAlloc: allocation exceeds 64 MiB");
++            Emit(0x48, 0x69, 0xC0); Int32(size); // mul bounded count by stride
++            RaxToValue();
++            MachineAlloc();
++        }
++
++        public void RequireRawStructureBase()
++        {
++            ValueToRax();
++            CheckRaxNonzero("raw structure: null address");
++        }
++
++        public void RawStructureAddress(int offset, int size)
++        {
++            ValueToRax();
++            CheckRaxNonzero("raw structure: null address");
++            if (offset != 0)
++            {
++                Emit(0x48, 0x05); Int32(offset); // add rax,offset
++                RuntimeCheck(0x83, "raw structure: field address overflow");
++            }
++            if (size > 1)
++            {
++                // Check the last byte without changing the returned pointer.
++                Emit(0x48, 0x89, 0xC2); // mov rdx,rax
++                Emit(0x48, 0x81, 0xC2); Int32(size - 1);
++                RuntimeCheck(0x83, "raw structure: address range overflow");
++            }
++            RaxToValue();
++        }
++
++        public void RawStructureRead(int tag)
++        {
++            ValueToRax();
++            if (tag == 4)
++            {
++                Emit(0x0F, 0xB6, 0x00); // uint1 is a full byte in structs
++                CompareRaxConstant(1);
++                RuntimeCheck(0x86, "structRead: invalid uint1 byte");
++                RaxToValue();
++            }
++            else ReadPackedElement(tag);
++        }
++
++        public void RawStructureWrite(int field, int tag)
++        {
++            // Float encoders may change XMM0; return the original converted value.
++            if (tag == 4) { MachineStore(field, 8, false); return; }
++            int value = NewSlot(); StoreSlot(value);
++            Emit(0x48, 0x8B, 0x84, 0x24); Int32(field);
++            WritePackedElement(tag);
++            LoadSlot(value);
++        }
++
+         public void MachineFree()
+         {
+             ValueToRax();
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index 1b414d7..dd8002c 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -66,7 +66,7 @@ namespace STL.Editor
+         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex structSize structAlign structOffset structFieldSize structAlloc structAt structAddr structRead structWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+diff --git a/docs/STL-RAW-STRUCTURES.md b/docs/STL-RAW-STRUCTURES.md
+new file mode 100644
+index 0000000..c0172c9
+--- /dev/null
++++ b/docs/STL-RAW-STRUCTURES.md
+@@ -0,0 +1,98 @@
++# STL Native — raw scalar structure layouts (patch 14)
++
++Requires patches 08–13 (10 v2). No new declaration syntax is required.
++The existing top-level struct syntax remains an ordinary STL structure.
++When every declared field has an explicit numeric type prefix, the Native
++compiler also derives immutable layout metadata from the declaration.
++
++```stl
++struct Record {
++    code = uint8 0
++    value = uint64 0
++    active = uint1 0
++}
++```
++
++The declared ordinary values remain accessible as Record.code, Record.value,
++etc. They are not pointers into a raw allocation. A later change to an
++ordinary field's value or type does not modify its original raw layout.
++An empty structure or one containing an untyped, string, array or other
++non-explicitly-numeric field is not eligible. Such ordinary structures
++continue to work as before.
++
++## Layout rules
++
++- Field order is declaration order.
++- Each scalar field is naturally aligned to its byte width (1, 2, 4 or 8).
++- The structure alignment is the maximum field alignment.
++- The total size is rounded up to the structure alignment.
++- uint1 is a separate byte (0 or 1), unlike bit-packed uint1 arrays.
++- Integers use little endian and two's complement; floats use STL's existing
++  packed representation (E4M3 for float8, binary16/32/64 for the others).
++- A raw read validates uint1 bytes and rejects invalid/nonfinite or
++  out-of-range floating-point representations under existing STL rules.
++
++For Record above, the offsets are 0, 8, 16; alignment 8; size 24.
++This is a natural scalar layout compatible with common x64 scalar C layouts,
++not a complete foreign ABI implementation: nested structures, inline arrays,
++unions, bitfields, custom packing, calling-convention classification and
++automatic FFI marshalling are not implemented by this patch.
++
++## Intrinsics
++
++All schema and field names must be quoted compile-time literals.
++All operations are Native-only, including the four metadata queries.
++
++| Function | Return |
++| --- | --- |
++| structSize(name) | uint64 total record bytes, including padding |
++| structAlign(name) | uint64 record alignment |
++| structOffset(name field) | uint64 byte offset |
++| structFieldSize(name field) | uint64 field byte width |
++| structAlloc(name count) | uint64 address of zero-initialized records |
++| structAt(base name index) | uint64 address of record at index |
++| structAddr(base name field) | uint64 field address |
++| structRead(base name field) | Value with the declared scalar type |
++| structWrite(base name field value) | Written value, in the declared type |
++
++Layout queries can be used in functions and even before the ordinary
++structure declaration executes because layouts are collected at compile
++time. The structure declaration itself must be top-level as before.
++
++structAlloc requires a positive record count and a total allocation at most
++64 MiB. It zeroes the records and padding; it does not copy ordinary
++structure initializer values. Use structWrite to initialize fields.
++The returned allocation must be freed once with memFree. Interior record
++and field addresses must not be freed separately.
++
++structAt checks multiplication, addition and record-end overflow.
++structAddr, structRead and structWrite check null and field-range overflow.
++They do not prove allocation ownership, actual bounds or alignment; the
++programmer must supply live, properly aligned buffers of sufficient size.
++Writes perform checked conversion using STL's existing scalar type rules.
++
++## Example
++
++```stl
++p = structAlloc("Record" 2)
++r = structAt(p "Record" 1)
++structWrite(r "Record" "value" uint64 18446744073709551615)
++writeln structRead(r "Record" "value")
++writeln structSize("Record")
++memFree(p)
++```
++
++Outputs: 18446744073709551615, then 24.
++
++## Regression tests
++
++After the ordinary development build, run from the repository root:
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/NativeRawStructuresSmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++```
++
++Use actual assembly path and 64-bit Windows PowerShell 5.1. The suite checks
++all 17 scalar types, natural padding, immutable layout, ordinary structure
++compatibility, function specialization, independent records, raw float bits
++and invalid address/type/size cases.
+diff --git a/tests/NativeRawStructures.expected.txt b/tests/NativeRawStructures.expected.txt
+new file mode 100644
+index 0000000..493f51f
+--- /dev/null
++++ b/tests/NativeRawStructures.expected.txt
+@@ -0,0 +1,62 @@
++24
++8
++0
++1
++2
++8
++16
++8
++42
++0
++1
++255
++-32768
++18446744073709551615
++7
++1
++0
++18446744073709551615
++-32768
++18446744073709551615
++1
++0
++123
++18446744073709551615
++5
++24
++8
++24
++-128
++65535
++-2147483648
++4294967295
++-9223372036854775808
++-128
++65535
++-2147483648
++4294967295
++-9223372036854775808
++32
++8
++8
++16
++-1.5
++2.5
++-3.25
++4.5
++-5.5
++6.25
++-7.5
++8.125
++-1.5
++2.5
++-3.25
++4.5
++-5.5
++6.25
++-7.5
++8.125
++188
++49792
++3232759808
++13843502304583483392
+diff --git a/tests/NativeRawStructures.stl b/tests/NativeRawStructures.stl
+new file mode 100644
+index 0000000..cc841d1
+--- /dev/null
++++ b/tests/NativeRawStructures.stl
+@@ -0,0 +1,104 @@
++// The same declaration still creates an ordinary STL structure.
++struct Record {
++    flag = uint1 0
++    code = uint8 0
++    word = int16 0
++    wide = uint64 42
++    tail = uint8 0
++}
++writeln structSize("Record")
++writeln structAlign("Record")
++writeln structOffset("Record" "flag")
++writeln structOffset("Record" "code")
++writeln structOffset("Record" "word")
++writeln structOffset("Record" "wide")
++writeln structOffset("Record" "tail")
++writeln structFieldSize("Record" "wide")
++writeln Record.wide
++p = structAlloc("Record" 2)
++writeln structRead(p "Record" "wide")
++writeln structWrite(p "Record" "flag" 1)
++writeln structWrite(p "Record" "code" 255)
++writeln structWrite(p "Record" "word" int16 -32768)
++writeln structWrite(p "Record" "wide" uint64 18446744073709551615)
++writeln structWrite(p "Record" "tail" 7)
++writeln memLoad8(p)
++writeln memLoad32(ptrIndex(p 1 4))
++writeln memLoad64(structAddr(p "Record" "wide"))
++writeln structRead(p "Record" "word")
++
++function wideRead(address) {
++    return structRead(address "Record" "wide")
++}
++writeln wideRead(p)
++q = structAt(p "Record" 1)
++writeln q == ptrIndex(p 1 24)
++writeln structRead(q "Record" "wide")
++structWrite(q "Record" "wide" uint64 123)
++writeln wideRead(q)
++writeln wideRead(p)
++
++// Changing an ordinary field does not change its declared binary schema.
++Record.wide = int32 5
++writeln Record.wide
++writeln structSize("Record")
++writeln structFieldSize("Record" "wide")
++memFree(p)
++
++struct AllInts {
++    i8 = int8 0
++    u16 = uint16 0
++    i32 = int32 0
++    u32 = uint32 0
++    i64 = int64 0
++}
++p = structAlloc("AllInts" 1)
++writeln structSize("AllInts")
++writeln structWrite(p "AllInts" "i8" int8 -128)
++writeln structWrite(p "AllInts" "u16" uint16 65535)
++writeln structWrite(p "AllInts" "i32" int32 -2147483648)
++writeln structWrite(p "AllInts" "u32" uint32 4294967295)
++writeln structWrite(p "AllInts" "i64" int64 -9223372036854775808)
++writeln structRead(p "AllInts" "i8")
++writeln structRead(p "AllInts" "u16")
++writeln structRead(p "AllInts" "i32")
++writeln structRead(p "AllInts" "u32")
++writeln structRead(p "AllInts" "i64")
++memFree(p)
++
++struct Reals {
++    f8 = float8 0
++    u8 = ufloat8 0
++    f16 = float16 0
++    u16 = ufloat16 0
++    f32 = float32 0
++    u32 = ufloat32 0
++    f64 = float64 0
++    u64 = ufloat64 0
++}
++writeln structSize("Reals")
++writeln structAlign("Reals")
++writeln structOffset("Reals" "f32")
++writeln structOffset("Reals" "f64")
++p = structAlloc("Reals" 1)
++writeln structWrite(p "Reals" "f8" float8 -1.5)
++writeln structWrite(p "Reals" "u8" ufloat8 2.5)
++writeln structWrite(p "Reals" "f16" float16 -3.25)
++writeln structWrite(p "Reals" "u16" ufloat16 4.5)
++writeln structWrite(p "Reals" "f32" float32 -5.5)
++writeln structWrite(p "Reals" "u32" ufloat32 6.25)
++writeln structWrite(p "Reals" "f64" float64 -7.5)
++writeln structWrite(p "Reals" "u64" ufloat64 8.125)
++writeln structRead(p "Reals" "f8")
++writeln structRead(p "Reals" "u8")
++writeln structRead(p "Reals" "f16")
++writeln structRead(p "Reals" "u16")
++writeln structRead(p "Reals" "f32")
++writeln structRead(p "Reals" "u32")
++writeln structRead(p "Reals" "f64")
++writeln structRead(p "Reals" "u64")
++writeln memLoad8(structAddr(p "Reals" "f8"))
++writeln memLoad16(structAddr(p "Reals" "f16"))
++writeln memLoad32(structAddr(p "Reals" "f32"))
++writeln memLoad64(structAddr(p "Reals" "f64"))
++memFree(p)
+diff --git a/tests/NativeRawStructuresSmoke.ps1 b/tests/NativeRawStructuresSmoke.ps1
+new file mode 100644
+index 0000000..f7e1e95
+--- /dev/null
++++ b/tests/NativeRawStructuresSmoke.ps1
+@@ -0,0 +1,78 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-raw-structure-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(10000)) { throw 'Native binary file test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = $out.Result.Trim() -replace "`r`n","`n"
++        if ($p.ExitCode -ne $exitCode -or ($exitCode -eq 0 -and $actual -cne $expected) -or
++            ($exitCode -ne 0 -and !$actual.Contains($expected))) {
++            throw "Expected exit=$exitCode, output=$expected; got exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++try {
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeRawStructures.stl')
++    $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeRawStructures.expected.txt')).Trim() -replace "`r`n","`n"
++    Test-Run $source $expected
++    Write-Host 'PASS raw layout, all scalar types, raw bytes, records and ordinary struct compatibility'
++    $schema = 'struct R { b = uint1 0 wide = uint64 0 }' + "`n"
++    Test-Run ($schema + 'writeln structAlloc("R" 0)') 'zero record count' 2
++    Test-Run ($schema + 'writeln structAlloc("R" 10000000)') 'allocation exceeds' 2
++    Test-Run ($schema + 'writeln structAt(0 "R" 1)') 'null address' 2
++    Test-Run ($schema + 'writeln structRead(0 "R" "wide")') 'null address' 2
++    Test-Run ($schema + 'writeln structAddr(uint64 18446744073709551615 "R" "wide")') 'field address overflow' 2
++    Test-Run ($schema + 'writeln structAt(uint64 18446744073709551615 "R" 0)') 'address range overflow' 2
++    Test-Run ($schema + 'p=structAlloc("R" 1) memStore8(p 2) writeln structRead(p "R" "b")') 'invalid uint1 byte' 2
++    Test-Run ($schema + 'p=structAlloc("R" 1) structWrite(p "R" "b" 2)') 'integer overflow' 2
++    Test-Run ('struct F { x = float32 0 }' + "`n" +
++        'p=structAlloc("F" 1) memStore32(p uint32 #7FC00000) writeln structRead(p "F" "x")') 'floating-point overflow' 2
++    Test-Run ('struct F { x = float16 0 }' + "`n" +
++        'p=structAlloc("F" 1) memStore16(p uint16 #7C00) writeln structRead(p "F" "x")') 'floating-point overflow' 2
++    foreach ($bad in @('writeln structSize("Missing")','writeln structSize()',
++        ($schema + 'writeln structOffset("R" "missing")'),
++        ($schema + 'n = "R" writeln structSize(n)'),
++        ('struct Legacy { x = 1 }' + "`n" + 'writeln structSize("Legacy")'),
++        ($schema + 'structWrite(1 "R" "b")'))) {
++        $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++        $failed = $false
++        try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++        catch {
++            $e = $_.Exception
++            while ($e.InnerException) { $e = $e.InnerException }
++            if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++            $failed = $true
++        }
++        if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
++    }
++    $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@('writeln structSize("R")',$root,'<main>',$false))
++    if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
++        throw 'Interpreter accepted native-only layout.'
++    }
++    Write-Host 'PASS runtime and compile-time rejection'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }

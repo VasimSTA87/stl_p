@@ -1,0 +1,40 @@
+diff --git a/tests/NativeMemoryRegression.expected.txt b/tests/NativeMemoryRegression.expected.txt
+new file mode 100644
+index 0000000..f1a3ddb
+--- /dev/null
++++ b/tests/NativeMemoryRegression.expected.txt
+@@ -0,0 +1,9 @@
++0
++18446744073709486335
++52
++18
++18446744073709486335
++4660
++305419896
++255
++0
+diff --git a/tests/NativeMemoryRegression.stl b/tests/NativeMemoryRegression.stl
+new file mode 100644
+index 0000000..ee6e341
+--- /dev/null
++++ b/tests/NativeMemoryRegression.stl
+@@ -0,0 +1,19 @@
++p = memAlloc(32)
++writeln memLoad64(p)
++memStore64(p uint64 18446744073709551615)
++memStore8(p + uint64 1 uint8 0)
++writeln memLoad64(p)
++memStore16(p + uint64 8 uint16 4660)
++writeln memLoad8(p + uint64 8)
++writeln memLoad8(p + uint64 9)
++memStore32(p + uint64 12 uint32 305419896)
++q = memAlloc(32)
++memCopy(q p 16)
++writeln memLoad64(q)
++writeln memLoad16(q + uint64 8)
++writeln memLoad32(q + uint64 12)
++memStore8(q uint8 0)
++writeln memLoad8(p)
++writeln memLoad8(q)
++memFree(q)
++memFree(p)

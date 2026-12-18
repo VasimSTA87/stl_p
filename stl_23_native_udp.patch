@@ -1,0 +1,1438 @@
+diff --git a/ROADMAP.md b/ROADMAP.md
+index b011a2a..9d62f52 100644
+--- a/ROADMAP.md
++++ b/ROADMAP.md
+@@ -81,3 +81,16 @@
+   сокетами. UDP, IPv6, TLS, асинхронне DNS, IOCP та повноцінні фонові
+   мережеві потоки залишаються майбутніми задачами; інтеграцію Windows
+   потрібно перевірити після звичайного збирання.
++
++## UDP та спільне очікування сокетів (0.3, патч 23)
++- Додано 26 вбудованих функцій Native x64: UDP/IPv4, приймання з
++  адресою/портом відправника, обмін із заданим peer, тайм-аути,
++  неблокуючий режим, broadcast, окремі лічильники й керування сокетами,
++  а також netPollMany для змішаних TCP/UDP записів.
++- Спільний ліміт 64 сокети з розрізненням протоколів, неповторюваними
++  токенами, перевіреними ручними буферами та спільним кешем кодів
++  Winsock. Нульова UDP-дейтаграма не є EOF; оброблено WSAEMSGSIZE.
++- Додано NativeUdpSmoke до загальної перевірки, окремий тест Win64 ABI
++  із локальними Linux-сокетами та документацію STL-NATIVE-UDP.md.
++  Повна інтеграція Windows, IPv6, multicast, TLS/DTLS, асинхронні
++  операції та потокобезпечний доступ ще не підтверджені/не реалізовані.
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 9ab6695..9529919 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -339,7 +339,7 @@ namespace STL.Compiler.Native
+ 
+         private readonly Dictionary<string, X64Emitter.Label> threadEntries =
+             new Dictionary<string, X64Emitter.Label>(StringComparer.Ordinal);
+-        private bool threadApiUsed, threadLifecycleUsed, syncApiUsed, clockApiUsed, tcpApiUsed, tcpPollUsed, tcpResolveUsed;
++        private bool threadApiUsed, threadLifecycleUsed, syncApiUsed, clockApiUsed, tcpApiUsed, tcpPollUsed, tcpResolveUsed, udpApiUsed;
+         private readonly Dictionary<string, ForeignSignature> tcpImports = new Dictionary<string, ForeignSignature>(StringComparer.Ordinal);
+ 
+         private static bool IsTcpIntrinsic(string name)
+@@ -358,6 +358,40 @@ namespace STL.Compiler.Native
+             }
+         }
+ 
++        private static bool IsUdpIntrinsic(string name)
++        {
++            switch (name)
++            {
++                case "udpOpen": case "udpBind": case "udpConnect": case "udpSend": case "udpReceive":
++                case "udpSendTo": case "udpReceiveFrom": case "udpSenderAddress": case "udpSenderPort":
++                case "udpLocalAddress": case "udpLocalPort": case "udpPeerAddress": case "udpPeerPort":
++                case "udpSetBlocking": case "udpSetReceiveTimeout": case "udpSetSendTimeout": case "udpSetBroadcast":
++                case "udpPendingBytes": case "udpSocketError": case "udpPoll": case "udpPollMany": case "netPollMany":
++                case "udpCount": case "udpClose": case "udpCloseAll": case "udpError": return true;
++                default: return false;
++            }
++        }
++
++        private static ValueKind UdpResultKind(string name, int count)
++        {
++            int arity = name == "udpSendTo" ? 5 :
++                name == "udpOpen" || name == "udpCount" || name == "udpCloseAll" || name == "udpError" ? 0 :
++                name == "udpBind" || name == "udpConnect" || name == "udpSend" || name == "udpReceive" ||
++                name == "udpReceiveFrom" || name == "udpPoll" || name == "udpPollMany" || name == "netPollMany" ? 3 :
++                name == "udpSetBlocking" || name == "udpSetReceiveTimeout" || name == "udpSetSendTimeout" ||
++                name == "udpSetBroadcast" ? 2 : 1;
++            if (count != arity) throw BuiltinArity(name, arity);
++            switch (name)
++            {
++                case "udpOpen": case "udpCount": case "udpCloseAll": return ValueKind.uint64;
++                case "udpSend": case "udpReceive": case "udpSendTo": case "udpReceiveFrom":
++                case "udpLocalPort": case "udpPeerPort": case "udpSenderPort": case "udpSocketError":
++                case "udpPoll": case "udpPollMany": case "netPollMany": case "udpError": return ValueKind.int32;
++                case "udpLocalAddress": case "udpPeerAddress": case "udpSenderAddress": case "udpPendingBytes": return ValueKind.int64;
++                default: return ValueKind.uint1;
++            }
++        }
++
+         // Explicit numeric types preserve opaque handles and exact byte counts.
+         private static ValueKind TcpResultKind(string name, int count)
+         {
+@@ -386,6 +420,9 @@ namespace STL.Compiler.Native
+                 "bind", "connect", "listen", "accept", "send", "recv", "shutdown", "setsockopt",
+                 "getsockname", "getpeername", "closesocket", "ioctlsocket", "getsockopt" })
+                 tcpImports.Add(export, ThreadImport("ws2_32.dll", export));
++            if (udpApiUsed)
++                foreach (string export in new[] { "sendto", "recvfrom" })
++                    tcpImports.Add(export, ThreadImport("ws2_32.dll", export));
+             if (tcpPollUsed)
+                 foreach (string export in new[] { "select", "__WSAFDIsSet" })
+                     tcpImports.Add(export, ThreadImport("ws2_32.dll", export));
+@@ -818,7 +855,7 @@ namespace STL.Compiler.Native
+             if (syncApiUsed) emitter.MachineSyncCloseAll(threadGetId);
+             if (tcpApiUsed)
+             {
+-                emitter.MachineTcpCloseAll(threadGetId);
++                emitter.MachineTcpCloseAll(threadGetId, 0); // all socket kinds on shutdown
+                 emitter.FinishTcp(tcpImports["WSACleanup"]);
+             }
+             emitter.EndFrame(true);
+@@ -1410,6 +1447,12 @@ namespace STL.Compiler.Native
+                     syncApiUsed = true;
+                     return SyncResultKind(call.NativeName, args.Count);
+                 }
++                if (IsUdpIntrinsic(call.NativeName))
++                {
++                    tcpApiUsed = udpApiUsed = true;
++                    if (call.NativeName == "udpPoll" || call.NativeName == "udpPollMany" || call.NativeName == "netPollMany") tcpPollUsed = true;
++                    return UdpResultKind(call.NativeName, args.Count);
++                }
+                 if (IsTcpIntrinsic(call.NativeName))
+                 {
+                     if (call.NativeName != "ipv4") tcpApiUsed = true;
+@@ -2262,7 +2305,7 @@ namespace STL.Compiler.Native
+         {
+             if (name.StartsWith(":", StringComparison.Ordinal) || IsArrayMemoryIntrinsic(name) ||
+                 IsRawStructureIntrinsic(name) || IsThreadIntrinsic(name) || IsSyncIntrinsic(name) ||
+-                IsClockIntrinsic(name) || IsTcpIntrinsic(name)) return true;
++                IsClockIntrinsic(name) || IsTcpIntrinsic(name) || IsUdpIntrinsic(name)) return true;
+             bool store, bigEndian; ValueKind kind;
+             if (TryMemoryAccess(name, out store, out kind, out bigEndian)) return true;
+             string operation; int width, arity;
+@@ -2342,6 +2385,81 @@ namespace STL.Compiler.Native
+             ConvertInteger(source, target, false, context);
+         }
+ 
++        private int EmitSocketWord(Expression argument, ValueKind kind, string name)
++        {
++            MachineArgument(argument, kind, name);
++            int slot = emitter.NewSlot(); emitter.StoreSlot(slot); return slot;
++        }
++
++        private ValueKind EmitUdpIntrinsic(FunctionalExpression call)
++        {
++            string name = call.NativeName;
++            var args = call.NativeArguments;
++            ValueKind result = UdpResultKind(name, args.Count);
++            ForeignSignature error = tcpImports["WSAGetLastError"];
++            const int udp = 2;
++            if (name == "udpOpen") emitter.MachineTcpOpen(threadGetId, tcpImports["WSASocketW"], error, udp);
++            else if (name == "udpCount" || name == "udpError")
++                emitter.MachineTcpStats(threadGetId, name == "udpError", udp);
++            else if (name == "udpCloseAll") emitter.MachineTcpCloseAll(threadGetId, udp);
++            else if (name == "udpPoll" || name == "udpPollMany" || name == "netPollMany")
++            {
++                int first = EmitSocketWord(args[0], ValueKind.uint64, name);
++                int second = EmitSocketWord(args[1], name == "udpPoll" ? ValueKind.uint8 : ValueKind.uint32, name);
++                int timeout = EmitSocketWord(args[2], ValueKind.uint32, name);
++                if (name == "udpPoll") emitter.MachineTcpPoll(first, second, timeout, threadGetId, udp);
++                else emitter.MachineTcpPollMany(first, second, timeout, threadGetId, name == "netPollMany" ? 0 : udp);
++            }
++            else
++            {
++                int token = EmitSocketWord(args[0], ValueKind.uint64, name);
++                if (name == "udpClose") emitter.MachineTcpClose(token, threadGetId, udp);
++                else if (name == "udpPendingBytes")
++                    emitter.MachineTcpPending(token, threadGetId, tcpImports["ioctlsocket"], error, udp);
++                else if (name == "udpSocketError")
++                    emitter.MachineTcpSocketError(token, threadGetId, tcpImports["getsockopt"], error, udp);
++                else if (name == "udpSenderPort" || name == "udpSenderAddress")
++                    emitter.MachineUdpSender(token, name == "udpSenderPort", threadGetId);
++                else if (name == "udpLocalAddress" || name == "udpPeerAddress" || name == "udpLocalPort" || name == "udpPeerPort")
++                    emitter.MachineTcpEndpoint(token, name.EndsWith("Port", StringComparison.Ordinal), threadGetId,
++                        tcpImports[name.StartsWith("udpLocal", StringComparison.Ordinal) ? "getsockname" : "getpeername"], error, udp);
++                else if (name == "udpBind" || name == "udpConnect")
++                {
++                    int ip = EmitSocketWord(args[1], ValueKind.uint32, name);
++                    int port = EmitSocketWord(args[2], ValueKind.uint16, name);
++                    emitter.MachineTcpAddressOperation(token, ip, port, threadGetId,
++                        tcpImports[name == "udpBind" ? "bind" : "connect"], error, udp);
++                }
++                else if (name == "udpSend" || name == "udpReceive" || name == "udpSendTo" || name == "udpReceiveFrom")
++                {
++                    int buffer = EmitSocketWord(args[1], ValueKind.uint64, name);
++                    int count = EmitSocketWord(args[2], ValueKind.uint32, name);
++                    if (name == "udpSendTo")
++                    {
++                        int ip = EmitSocketWord(args[3], ValueKind.uint32, name);
++                        int port = EmitSocketWord(args[4], ValueKind.uint16, name);
++                        emitter.MachineUdpSendTo(token, buffer, count, ip, port, threadGetId, tcpImports["sendto"], error);
++                    }
++                    else if (name == "udpReceiveFrom")
++                        emitter.MachineUdpReceiveFrom(token, buffer, count, threadGetId, tcpImports["recvfrom"], error);
++                    else emitter.MachineTcpTransfer(token, buffer, count, threadGetId,
++                        tcpImports[name == "udpSend" ? "send" : "recv"], error, udp, name == "udpSend");
++                }
++                else
++                {
++                    bool flag = name == "udpSetBlocking" || name == "udpSetBroadcast";
++                    int argument = EmitSocketWord(args[1], flag ? ValueKind.uint1 : ValueKind.uint32, name);
++                    if (name == "udpSetBlocking")
++                        emitter.MachineTcpBlocking(token, argument, threadGetId, tcpImports["ioctlsocket"], error, udp);
++                    else if (name == "udpSetBroadcast")
++                        emitter.MachineTcpSetOption(token, argument, 0xFFFF, 0x20, threadGetId, tcpImports["setsockopt"], error, udp);
++                    else emitter.MachineTcpTimeout(token, argument, name == "udpSetReceiveTimeout", threadGetId,
++                        tcpImports["setsockopt"], error, udp);
++                }
++            }
++            return result;
++        }
++
+         private ValueKind EmitTcpIntrinsic(FunctionalExpression call)
+         {
+             string name = call.NativeName;
+@@ -2543,6 +2661,7 @@ namespace STL.Compiler.Native
+             if (IsThreadIntrinsic(name)) return EmitThreadIntrinsic(call);
+             if (IsSyncIntrinsic(name)) return EmitSyncIntrinsic(call);
+             if (IsTcpIntrinsic(name)) return EmitTcpIntrinsic(call);
++            if (IsUdpIntrinsic(name)) return EmitUdpIntrinsic(call);
+             if (IsClockIntrinsic(name))
+             {
+                 if (args.Count != 0) throw BuiltinArity(name, 0);
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 20f9983..f00073b 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -2567,10 +2567,12 @@ namespace STL.Compiler.Native
+             LoadSlot(closed); EndFrame(false);
+         }
+ 
+-        // IPv4/TCP: owner-only, blocking Winsock. Registry header contains
+-        // low 62-bit sequence, live count, cached DWORD last error, padding.
+-        // Each record contains a tagged token and the full native SOCKET.
+-        private const int TcpCapacity = 64, TcpSlotSize = 16, TcpHeaderSize = 32;
++        // Owner-only Winsock IPv4 TCP/UDP registry (64 sockets total).
++        // Header: sequence (0), TCP live count (8), shared DWORD last error
++        // (16), padding, UDP live count (24). Each 32-byte slot:
++        // token (0), SOCKET (8), kind DWORD (16: 1 TCP, 2 UDP), sender-valid
++        // DWORD (20), last UDP sender address DWORD (24), port DWORD (28).
++        private const int TcpCapacity = 64, TcpSlotSize = 32, TcpHeaderSize = 32;
+         private int tcpRegistry = -1;
+         private readonly Label tcpFind = new Label();
+         private readonly Label tcpCloseSlot = new Label();
+@@ -2652,13 +2654,15 @@ namespace STL.Compiler.Native
+             return SaveRax();
+         }
+ 
+-        private void TcpPublish(int context, ForeignSignature error)
++        private void TcpPublish(int context, ForeignSignature error, int kind = 1)
+         {
+             var failed = new Label(); var done = new Label();
+             Emit(0x48, 0x83, 0xF8, 0xFF); // INVALID_SOCKET == UINT64_MAX, not zero
+             JumpCondition(0x84, failed);
+             LoadPointerRcx(context);
+             Emit(0x48, 0x89, 0x41, 0x08);
++            Emit(0x48, 0xC7, 0x41, 0x10); Int32(kind);
++            Emit(0x48, 0xC7, 0x41, 0x18); Int32(0);
+             int registry = TcpRegistry();
+             Emit(0x48, 0x8B, 0x05); DataReference(registry);
+             Emit(0x48, 0xFF, 0xC0);
+@@ -2667,7 +2671,7 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0x89, 0x05); DataReference(registry);
+             Emit(0x48, 0x0F, 0xBA, 0xE8, 0x3E, 0x48, 0x0F, 0xBA, 0xE8, 0x3F);
+             Emit(0x48, 0x89, 0x01);
+-            Emit(0x48, 0xFF, 0x05); DataReference(registry + 8);
++            Emit(0x48, 0xFF, 0x05); DataReference(registry + (kind == 2 ? 24 : 8));
+             TcpClearError(); RaxToValue(); Jump(done);
+             Mark(failed); TcpSaveError(error); LoadInteger(0);
+             Mark(done);
+@@ -2675,28 +2679,30 @@ namespace STL.Compiler.Native
+ 
+         // Resolve the full SOCKET, which may be zero. Only the token
+         // lookup result (record pointer) is tested for nonzero.
+-        private void LoadTcpSocket(int token, ForeignSignature owner)
++        private void LoadTcpSocket(int token, ForeignSignature owner, int kind = 1)
+         {
+             CheckThreadOwner(owner);
+             LoadPointerRcx(token); CallRaw(tcpFind);
+             CheckRaxNonzero("tcp: invalid or closed token");
++            Emit(0x83, 0x78, 0x10, (byte)kind);
++            RuntimeCheck(0x84, "network: incompatible socket kind");
+             Emit(0x48, 0x8B, 0x48, 0x08);
+         }
+ 
+-        public void MachineTcpOpen(ForeignSignature owner, ForeignSignature open, ForeignSignature error)
++        public void MachineTcpOpen(ForeignSignature owner, ForeignSignature open, ForeignSignature error, int kind = 1)
+         {
+             CheckThreadOwner(owner);
+             int context = TcpFreeSlot();
+-            // WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0,
++            // WSASocketW(AF_INET, SOCK_STREAM/DGRAM, IPPROTO_TCP/UDP, NULL, 0,
+             // WSA_FLAG_NO_HANDLE_INHERIT). Blocking, non-overlapped socket.
+             Emit(0xB9); Int32(2);
+-            Emit(0xBA); Int32(1);
+-            Emit(0x41, 0xB8); Int32(6);
++            Emit(0xBA); Int32(kind == 2 ? 2 : 1);
++            Emit(0x41, 0xB8); Int32(kind == 2 ? 17 : 6);
+             Emit(0x45, 0x31, 0xC9);
+             Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0);
+             Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0x80);
+             CallImport(open.IatOffset);
+-            TcpPublish(context, error);
++            TcpPublish(context, error, kind);
+         }
+ 
+         public void MachineTcpAccept(int token, ForeignSignature owner, ForeignSignature accept, ForeignSignature error)
+@@ -2717,8 +2723,7 @@ namespace STL.Compiler.Native
+             return address;
+         }
+ 
+-        public void MachineTcpAddressOperation(int token, int ip, int port,
+-            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
++        private int TcpMakeAddress(int ip, int port)
+         {
+             int address = TcpSockaddr();
+             // sockaddr_in layout: little-endian family, network-order
+@@ -2730,7 +2735,14 @@ namespace STL.Compiler.Native
+             Emit(0x8B, 0x84, 0x24); Int32(ip);
+             Emit(0x0F, 0xC8); // bswap eax
+             Emit(0x89, 0x84, 0x24); Int32(address + 4);
+-            LoadTcpSocket(token, owner);
++            return address;
++        }
++
++        public void MachineTcpAddressOperation(int token, int ip, int port,
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind = 1)
++        {
++            int address = TcpMakeAddress(ip, port);
++            LoadTcpSocket(token, owner, kind);
+             Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
+             Emit(0x41, 0xB8); Int32(16);
+             CallImport(operation.IatOffset);
+@@ -2750,17 +2762,29 @@ namespace STL.Compiler.Native
+             TcpBoolResult(error);
+         }
+ 
+-        public void MachineTcpTransfer(int token, int buffer, int count,
+-            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
++        private void CheckSocketTransfer(int buffer, int count, int kind, bool send)
+         {
+-            // Ownership and buffer checks precede the Winsock access.
+-            CheckThreadOwner(owner);
+             LoadSlot(count); ValueToRax();
+-            CheckRaxNonzero("tcp: transfer length must be positive");
+-            CompareRaxConstant(2147483647UL);
+-            RuntimeCheck(0x86, "tcp: transfer length exceeds INT_MAX");
++            // A zero-byte UDP send is a valid empty datagram. Require an
++            // actual live pointer even for zero length; receives need space.
++            if (kind == 1 || !send)
++                CheckRaxNonzero(kind == 2 ? "udp: receive length must be positive" : "tcp: transfer length must be positive");
++            CompareRaxConstant(kind == 2 ? 65507UL : 2147483647UL);
++            RuntimeCheck(0x86, kind == 2 ? "udp: length exceeds 65507" : "tcp: transfer length exceeds INT_MAX");
+             LoadSlot(count); MachineMemoryCheck(buffer, false);
+-            LoadTcpSocket(token, owner);
++        }
++
++        public void MachineTcpTransfer(int token, int buffer, int count,
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind = 1, bool send = false)
++        {
++            CheckThreadOwner(owner);
++            CheckSocketTransfer(buffer, count, kind, send);
++            LoadTcpSocket(token, owner, kind);
++            if (kind == 2 && !send)
++            {
++                // Only recvfrom establishes fresh sender metadata.
++                Emit(0xC7, 0x40, 0x14); Int32(0);
++            }
+             LoadPointerRdx(buffer); LoadR8(count);
+             Emit(0x45, 0x31, 0xC9); // flags=0
+             CallImport(operation.IatOffset);
+@@ -2773,16 +2797,89 @@ namespace STL.Compiler.Native
+             Mark(done);
+         }
+ 
+-        public void MachineTcpTimeout(int token, int duration, bool receive,
++        public void MachineUdpSendTo(int token, int buffer, int count, int ip, int port,
+             ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
+         {
+-            MachineTcpSetOption(token, duration, 0xFFFF, receive ? 0x1006 : 0x1005, owner, operation, error);
++            CheckThreadOwner(owner);
++            CheckSocketTransfer(buffer, count, 2, true);
++            int address = TcpMakeAddress(ip, port);
++            LoadTcpSocket(token, owner, 2);
++            LoadPointerRdx(buffer); LoadR8(count);
++            Emit(0x45, 0x31, 0xC9); // flags=0
++            Emit(0x48, 0x8D, 0x84, 0x24); Int32(address);
++            Emit(0x48, 0x89, 0x44, 0x24, 0x20); // fifth arg sockaddr*
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(16); // sixth arg int
++            CallImport(operation.IatOffset);
++            var failed = new Label(); var done = new Label();
++            Emit(0x85, 0xC0); JumpCondition(0x88, failed);
++            TcpClearError(); Emit(0x89, 0xC0); RaxToValue(); Jump(done);
++            Mark(failed); TcpSaveError(error); LoadInteger(ulong.MaxValue);
++            Mark(done);
+         }
+ 
+-        public void MachineTcpSetOption(int token, int value, int level, int option,
++        public void MachineUdpReceiveFrom(int token, int buffer, int count,
+             ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
+         {
+-            LoadTcpSocket(token, owner);
++            CheckThreadOwner(owner);
++            CheckSocketTransfer(buffer, count, 2, false);
++            int address = TcpSockaddr();
++            int length = NewSlot();
++            Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(16);
++            LoadTcpSocket(token, owner, 2);
++            // Invalidate earlier sender data before this receive attempt.
++            // RAX is the slot, RCX the complete native SOCKET.
++            Emit(0xC7, 0x40, 0x14); Int32(0);
++            int context = SaveRax();
++            LoadPointerRdx(buffer); LoadR8(count);
++            Emit(0x45, 0x31, 0xC9);
++            Emit(0x48, 0x8D, 0x84, 0x24); Int32(address);
++            Emit(0x48, 0x89, 0x44, 0x24, 0x20); // sockaddr*
++            Emit(0x48, 0x8D, 0x84, 0x24); Int32(length);
++            Emit(0x48, 0x89, 0x44, 0x24, 0x28); // int*
++            CallImport(operation.IatOffset);
++            var failed = new Label(); var done = new Label();
++            Emit(0x85, 0xC0); JumpCondition(0x88, failed);
++            // Even a zero-length datagram has a valid source endpoint.
++            Emit(0x89, 0xC0);
++            int received = SaveRax();
++            Emit(0x83, 0xBC, 0x24); Int32(length); Emit(16);
++            RuntimeCheck(0x84, "udp: unexpected sender address length");
++            Emit(0x66, 0x83, 0xBC, 0x24); Int32(address); Emit(2);
++            RuntimeCheck(0x84, "udp: unexpected sender family");
++            LoadPointerRcx(context);
++            Emit(0x8B, 0x84, 0x24); Int32(address + 4);
++            Emit(0x0F, 0xC8, 0x89, 0x41, 0x18); // bswap eax; address
++            Emit(0x0F, 0xB7, 0x84, 0x24); Int32(address + 2);
++            Emit(0x66, 0xC1, 0xC0, 0x08, 0x89, 0x41, 0x1C);
++            Emit(0xC7, 0x41, 0x14); Int32(1);
++            TcpClearError(); LoadSlot(received); Jump(done);
++            // WSAEMSGSIZE discards the remainder for UDP; report -1 and
++            // leave sender metadata invalid even if partial bytes arrived.
++            Mark(failed); TcpSaveError(error); LoadInteger(ulong.MaxValue);
++            Mark(done);
++        }
++
++        public void MachineUdpSender(int token, bool port, ForeignSignature owner)
++        {
++            LoadTcpSocket(token, owner, 2);
++            var absent = new Label(); var done = new Label();
++            Emit(0x83, 0x78, 0x14, 0x00); JumpCondition(0x84, absent);
++            Emit(0x8B, 0x40, (byte)(port ? 28 : 24));
++            RaxToValue(); Jump(done);
++            Mark(absent); LoadInteger(ulong.MaxValue);
++            Mark(done);
++        }
++
++        public void MachineTcpTimeout(int token, int duration, bool receive,
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind = 1)
++        {
++            MachineTcpSetOption(token, duration, 0xFFFF, receive ? 0x1006 : 0x1005, owner, operation, error, kind);
++        }
++
++        public void MachineTcpSetOption(int token, int value, int level, int option,
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind = 1)
++        {
++            LoadTcpSocket(token, owner, kind);
+             Emit(0xBA); Int32(level);
+             Emit(0x41, 0xB8); Int32(option);
+             Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(value); // DWORD*
+@@ -2795,13 +2892,13 @@ namespace STL.Compiler.Native
+         private readonly Label tcpResolveRuntime = new Label();
+ 
+         public void MachineTcpBlocking(int token, int enabled, ForeignSignature owner,
+-            ForeignSignature ioctl, ForeignSignature error)
++            ForeignSignature ioctl, ForeignSignature error, int kind = 1)
+         {
+             // FIONBIO expects 1 to enable *nonblocking*, opposite to API flag.
+             LoadSlot(enabled); ValueToRax();
+             Emit(0x83, 0xF0, 0x01);
+             int mode = SaveRax();
+-            LoadTcpSocket(token, owner);
++            LoadTcpSocket(token, owner, kind);
+             Emit(0xBA); Int32(unchecked((int)0x8004667E));
+             Emit(0x4C, 0x8D, 0x84, 0x24); Int32(mode);
+             CallImport(ioctl.IatOffset);
+@@ -2809,10 +2906,10 @@ namespace STL.Compiler.Native
+         }
+ 
+         public void MachineTcpPending(int token, ForeignSignature owner,
+-            ForeignSignature ioctl, ForeignSignature error)
++            ForeignSignature ioctl, ForeignSignature error, int kind = 1)
+         {
+             int value = NewSlot(); ClearNamedRoot(value);
+-            LoadTcpSocket(token, owner);
++            LoadTcpSocket(token, owner, kind);
+             Emit(0xBA); Int32(0x4004667F); // FIONREAD
+             Emit(0x4C, 0x8D, 0x84, 0x24); Int32(value);
+             CallImport(ioctl.IatOffset);
+@@ -2825,12 +2922,12 @@ namespace STL.Compiler.Native
+         }
+ 
+         public void MachineTcpSocketError(int token, ForeignSignature owner,
+-            ForeignSignature getOption, ForeignSignature error)
++            ForeignSignature getOption, ForeignSignature error, int kind = 1)
+         {
+             int value = NewSlot(), length = NewSlot();
+             ClearNamedRoot(value);
+             Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(4);
+-            LoadTcpSocket(token, owner);
++            LoadTcpSocket(token, owner, kind);
+             Emit(0xBA); Int32(0xFFFF); // SOL_SOCKET
+             Emit(0x41, 0xB8); Int32(0x1007); // SO_ERROR
+             Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(value);
+@@ -2861,7 +2958,7 @@ namespace STL.Compiler.Native
+ 
+         // poll record: uint64 token, uint32 requested mask, uint32 result.
+         // Single-socket API uses the same helper with a private stack record.
+-        public void MachineTcpPoll(int token, int mask, int timeout, ForeignSignature owner)
++        public void MachineTcpPoll(int token, int mask, int timeout, ForeignSignature owner, int kind = 1)
+         {
+             CheckThreadOwner(owner);
+             int record = NewSlot(), interests = NewSlot();
+@@ -2870,6 +2967,7 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0x8D, 0x8C, 0x24); Int32(record);
+             Emit(0xBA); Int32(1);
+             LoadR8(timeout);
++            Emit(0x41, 0xB9); Int32(kind); // 0 mixed, 1 TCP, 2 UDP
+             CallRaw(tcpPollRuntime);
+             ValueToRax();
+             var done = new Label();
+@@ -2879,25 +2977,27 @@ namespace STL.Compiler.Native
+             Mark(done);
+         }
+ 
+-        public void MachineTcpPollMany(int buffer, int count, int timeout, ForeignSignature owner)
++        public void MachineTcpPollMany(int buffer, int count, int timeout, ForeignSignature owner, int kind = 1)
+         {
+             CheckThreadOwner(owner);
+             TcpCheckRecords(buffer, count, 4, "tcpPollMany");
+             LoadPointerRcx(buffer); LoadPointerRdx(count); LoadR8(timeout);
++            Emit(0x41, 0xB9); Int32(kind); // 0 mixed, 1 TCP, 2 UDP
+             CallRaw(tcpPollRuntime);
+         }
+ 
+-        // Private helper accepts RCX=records, RDX=count, R8D=milliseconds.
++        // Private helper accepts RCX=records, RDX=count, R8D=milliseconds, R9D=kind.
+         // It uses full Win64 fd_set objects (DWORD count, 4-byte padding,
+         // 64 SOCKET words) in its own rootless stack frame; no caller
+         // frame growth, allocation or shared scratch memory is required.
+         public void EmitTcpPollRuntime(ForeignSignature select, ForeignSignature isSet, ForeignSignature error)
+         {
+             Mark(tcpPollRuntime); BeginFrame(false);
+-            int original = NewSlot(), count = NewSlot(), timeout = NewSlot();
++            int original = NewSlot(), count = NewSlot(), timeout = NewSlot(), kind = NewSlot();
+             Emit(0x48, 0x89, 0x8C, 0x24); Int32(original);
+             Emit(0x48, 0x89, 0x94, 0x24); Int32(count);
+             Emit(0x4C, 0x89, 0x84, 0x24); Int32(timeout);
++            Emit(0x4C, 0x89, 0x8C, 0x24); Int32(kind);
+             int cursor = NewSlot(), remaining = NewSlot(), handle = NewSlot(), mask = NewSlot();
+             int seen = NewSlot(), ready = NewSlot(), time = NewSlot();
+             ClearNamedRoot(seen); ClearNamedRoot(ready);
+@@ -2916,12 +3016,18 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0x8B, 0x09);
+             CallRaw(tcpFind);
+             CheckRaxNonzero("tcpPoll: invalid or closed token");
++            var anyKind = new Label();
++            Emit(0x8B, 0x94, 0x24); Int32(kind);
++            Emit(0x85, 0xD2); JumpCondition(0x84, anyKind);
++            Emit(0x39, 0x50, 0x10); // record kind vs requested kind
++            RuntimeCheck(0x84, "network: incompatible socket kind");
++            Mark(anyKind);
+             Emit(0x48, 0x8B, 0x50, 0x08);
+             Emit(0x48, 0x89, 0x94, 0x24); Int32(handle);
+             // One bit per registry slot. Reject duplicate tokens instead of
+             // creating duplicate descriptor entries inside a set.
+             Emit(0x4C, 0x8D, 0x15); DataReference(TcpRegistry() + TcpHeaderSize);
+-            Emit(0x4C, 0x29, 0xD0, 0x48, 0xC1, 0xE8, 0x04);
++            Emit(0x4C, 0x29, 0xD0, 0x48, 0xC1, 0xE8, 0x05);
+             Emit(0x48, 0x0F, 0xAB, 0x84, 0x24); Int32(seen);
+             RuntimeCheck(0x83, "tcpPoll: duplicate token");
+             LoadPointerRcx(cursor);
+@@ -3103,12 +3209,12 @@ namespace STL.Compiler.Native
+         }
+ 
+         public void MachineTcpEndpoint(int token, bool port, ForeignSignature owner,
+-            ForeignSignature operation, ForeignSignature error)
++            ForeignSignature operation, ForeignSignature error, int kind = 1)
+         {
+             int address = TcpSockaddr();
+             int length = NewSlot();
+             Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(16);
+-            LoadTcpSocket(token, owner);
++            LoadTcpSocket(token, owner, kind);
+             Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
+             Emit(0x4C, 0x8D, 0x84, 0x24); Int32(length);
+             CallImport(operation.IatOffset);
+@@ -3133,25 +3239,24 @@ namespace STL.Compiler.Native
+             Mark(done);
+         }
+ 
+-        public void MachineTcpClose(int token, ForeignSignature owner)
++        public void MachineTcpClose(int token, ForeignSignature owner, int kind = 1)
+         {
+-            CheckThreadOwner(owner);
+-            LoadPointerRcx(token); CallRaw(tcpFind);
+-            CheckRaxNonzero("tcp: invalid or closed token");
++            LoadTcpSocket(token, owner, kind);
+             Emit(0x48, 0x89, 0xC1); CallRaw(tcpCloseSlot);
+         }
+ 
+-        public void MachineTcpStats(ForeignSignature owner, bool error)
++        public void MachineTcpStats(ForeignSignature owner, bool error, int kind = 1)
+         {
+             CheckThreadOwner(owner);
+             if (error) { Emit(0x48, 0x63, 0x05); DataReference(TcpRegistry() + 16); }
+-            else { Emit(0x48, 0x8B, 0x05); DataReference(TcpRegistry() + 8); }
++            else { Emit(0x48, 0x8B, 0x05); DataReference(TcpRegistry() + (kind == 2 ? 24 : 8)); }
+             RaxToValue();
+         }
+ 
+-        public void MachineTcpCloseAll(ForeignSignature owner)
++        public void MachineTcpCloseAll(ForeignSignature owner, int kind = 1)
+         {
+             CheckThreadOwner(owner);
++            Emit(0xB9); Int32(kind); // 0 all, otherwise one protocol
+             CallRaw(tcpCloseAll);
+         }
+ 
+@@ -3182,14 +3287,23 @@ namespace STL.Compiler.Native
+             var failed = new Label(); var done = new Label();
+             Emit(0x85, 0xC0); JumpCondition(0x85, failed);
+             LoadPointerRcx(context);
++            var isUdp = new Label(); var counted = new Label();
++            Emit(0x83, 0x79, 0x10, 0x02); JumpCondition(0x84, isUdp);
++            Emit(0x48, 0xFF, 0x0D); DataReference(registry + 8); Jump(counted);
++            Mark(isUdp);
++            Emit(0x48, 0xFF, 0x0D); DataReference(registry + 24);
++            Mark(counted);
+             Emit(0x48, 0xC7, 0x01); Int32(0);
+             Emit(0x48, 0xC7, 0x41, 0x08); Int32(0);
+-            Emit(0x48, 0xFF, 0x0D); DataReference(registry + 8);
++            Emit(0x48, 0xC7, 0x41, 0x10); Int32(0);
++            Emit(0x48, 0xC7, 0x41, 0x18); Int32(0);
+             TcpClearError(); LoadInteger(1); Jump(done);
+             Mark(failed); TcpSaveError(error); LoadInteger(0);
+             Mark(done); EndFrame(false);
+ 
+             Mark(tcpCloseAll); BeginFrame(false);
++            int kind = NewSlot();
++            Emit(0x48, 0x89, 0x8C, 0x24); Int32(kind);
+             Emit(0x48, 0x8D, 0x05); DataReference(registry + TcpHeaderSize);
+             int cursor = SaveRax();
+             LoadInteger(TcpCapacity);
+@@ -3200,6 +3314,11 @@ namespace STL.Compiler.Native
+             Mark(next);
+             LoadPointerRcx(cursor);
+             Emit(0x48, 0x83, 0x39, 0x00); JumpCondition(0x84, skip);
++            var closeThis = new Label();
++            Emit(0x8B, 0x84, 0x24); Int32(kind);
++            Emit(0x85, 0xC0); JumpCondition(0x84, closeThis);
++            Emit(0x39, 0x41, 0x10); JumpCondition(0x85, skip);
++            Mark(closeThis);
+             CallRaw(tcpCloseSlot);
+             ValueToRax(); CheckRaxNonzero("tcp: close-all failed");
+             Emit(0x48, 0xFF, 0x84, 0x24); Int32(closed);
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index d58e3be..584e440 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -66,7 +66,7 @@ namespace STL.Editor
+         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount threadStart threadWait threadReady threadJoin threadJoinAll threadCount threadId threadSleep eventCreate eventSet eventReset semaphoreCreate semaphoreRelease mutexCreate mutexRelease syncWait syncPoll syncClose syncCount syncCloseAll clockTicks clockFrequency ipv4 tcpOpen tcpBind tcpConnect tcpListen tcpAccept tcpSend tcpReceive tcpShutdown tcpSetReceiveTimeout tcpSetSendTimeout tcpLocalPort tcpPeerPort tcpLocalAddress tcpPeerAddress tcpClose tcpCount tcpCloseAll tcpError tcpSetBlocking tcpPendingBytes tcpSocketError tcpPoll tcpPollMany tcpSetNoDelay tcpSetKeepAlive tcpResolve4 tcpResolveAll4 atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount threadStart threadWait threadReady threadJoin threadJoinAll threadCount threadId threadSleep eventCreate eventSet eventReset semaphoreCreate semaphoreRelease mutexCreate mutexRelease syncWait syncPoll syncClose syncCount syncCloseAll clockTicks clockFrequency ipv4 tcpOpen tcpBind tcpConnect tcpListen tcpAccept tcpSend tcpReceive tcpShutdown tcpSetReceiveTimeout tcpSetSendTimeout tcpLocalPort tcpPeerPort tcpLocalAddress tcpPeerAddress tcpClose tcpCount tcpCloseAll tcpError tcpSetBlocking tcpPendingBytes tcpSocketError tcpPoll tcpPollMany tcpSetNoDelay tcpSetKeepAlive tcpResolve4 tcpResolveAll4 udpOpen udpBind udpConnect udpSend udpReceive udpSendTo udpReceiveFrom udpSenderAddress udpSenderPort udpLocalAddress udpLocalPort udpPeerAddress udpPeerPort udpSetBlocking udpSetReceiveTimeout udpSetSendTimeout udpSetBroadcast udpPendingBytes udpSocketError udpPoll udpPollMany netPollMany udpCount udpClose udpCloseAll udpError atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+diff --git a/docs/STL-NATIVE-TCP-READY.md b/docs/STL-NATIVE-TCP-READY.md
+index 2b4811d..bb30a4b 100644
+--- a/docs/STL-NATIVE-TCP-READY.md
++++ b/docs/STL-NATIVE-TCP-READY.md
+@@ -171,7 +171,11 @@ ADDRINFOW traversal, truncation, 32-bit address extremes, direct resolver
+ errors, and freeing the entire list. Some list/error cases use synthetic
+ resolver responses. It does not run the C# emitter or Windows executable.
+ 
+-Still pending: UDP, IPv6, TLS, asynchronous DNS, cross-thread socket access,
++Patch 23 adds [UDP and mixed TCP/UDP readiness](STL-NATIVE-UDP.md).
++The same record layout is used by udpPollMany and netPollMany; tcpPollMany
++remains TCP-only.
++
++Still pending: IPv6, TLS, asynchronous DNS, cross-thread socket access,
+ IOCP and full Windows integrated verification.
+ 
+ Microsoft API references:
+diff --git a/docs/STL-NATIVE-TCP.md b/docs/STL-NATIVE-TCP.md
+index c920276..d3a9308 100644
+--- a/docs/STL-NATIVE-TCP.md
++++ b/docs/STL-NATIVE-TCP.md
+@@ -6,6 +6,7 @@ required. The intrinsics are Native-only (including the pure IPv4 helper)
+ and are not emulated by the interpreter. Sockets initially use blocking
+ IPv4/TCP and belong to the main/owner thread. Patch 22 adds
+ [nonblocking readiness and IPv4 name resolution](STL-NATIVE-TCP-READY.md).
++Patch 23 adds [UDP and mixed TCP/UDP readiness](STL-NATIVE-UDP.md).
+ 
+ ## Functions
+ 
+@@ -27,8 +28,8 @@ IPv4/TCP and belong to the main/owner thread. Patch 22 adds
+ | tcpLocalAddress(s) | int64 IPv4 address (0..4294967295), or -1 |
+ | tcpPeerAddress(s) | int64 remote IPv4 address, or -1 |
+ | tcpClose(s) | uint1: 1 success (consumes token), 0 OS failure (retains token) |
+-| tcpCount() | uint64 number of live socket tokens |
+-| tcpCloseAll() | uint64 number closed; fatal if any close fails |
++| tcpCount() | uint64 number of live TCP socket tokens |
++| tcpCloseAll() | uint64 number of TCP sockets closed; fatal if any close fails |
+ | tcpError() | int32 cached Winsock error (0 if none) |
+ 
+ Addresses are unsigned host-order words, e.g. ipv4(127 0 0 1) ==
+@@ -45,7 +46,8 @@ if it failed. For example, a failed connect returns 0, a failed read
+ returns -1. The runtime obtains WSAGetLastError before another imported
+ function can overwrite it and caches the result. Successful individual
+ socket operations clear the cache; tcpCount, tcpError, ipv4 and an empty
+-tcpCloseAll do not change it. Endpoint query results are signed to leave
++tcpCloseAll do not change it. From patch 23 udpError shares the same
++cache; successful UDP calls also clear it. Endpoint query results are signed to leave
+ -1 distinguishable from the entire valid unsigned address/port domain.
+ 
+ Invalid tokens, using a token from another API, exceeded registry limit,
+@@ -81,9 +83,10 @@ not replace validation of application-level messages received from a peer.
+ 
+ WSAStartup(0x0202, WSADATA*) runs once when a program uses socket APIs.
+ The opaque token is neither an operating-system SOCKET nor a pointer.
+-The high two bits of a TCP token are 11 with a unique low-62-bit sequence;
++The high two bits of a TCP or UDP token are 11 with a unique low-62-bit sequence;
+ synchronization tokens are 10 and thread tokens have the high bit clear.
+-The 64 records are reused but their tokens never are. Zero and foreign or
++The 64 records are shared with UDP from patch 23 and are reused, but
++their tokens never are. TCP calls reject UDP tokens and vice versa. Zero and foreign or
+ stale tokens are rejected before socket operations. Failed open/accept
+ does not consume a record; failed close retains it.
+ 
+diff --git a/docs/STL-NATIVE-UDP.md b/docs/STL-NATIVE-UDP.md
+new file mode 100644
+index 0000000..c068c95
+--- /dev/null
++++ b/docs/STL-NATIVE-UDP.md
+@@ -0,0 +1,158 @@
++# STL Native — UDP/IPv4 and mixed socket readiness (patch 23)
++
++Apply after patch 22 (which includes the patch 21a reflection test fix).
++Native Windows x64 uses the system Winsock 2.2 DLL directly. All socket
++operations remain owner-thread only; the interpreter does not emulate them.
++No third-party network library is needed.
++
++## API
++
++| Intrinsic | Result |
++| --- | --- |
++| udpOpen() | uint64 socket token, or 0 on OS failure |
++| udpBind(s ip port) | uint1 success (1) / OS failure (0) |
++| udpConnect(s ip port) | uint1; set the default peer, no connection handshake |
++| udpSend(s buffer count) | int32 bytes sent to default peer, or -1 |
++| udpReceive(s buffer count) | int32 bytes received, or -1 |
++| udpSendTo(s buffer count ip port) | int32 bytes sent to specified endpoint, or -1 |
++| udpReceiveFrom(s buffer count) | int32 bytes received; records source endpoint, or -1 |
++| udpSenderAddress(s) | int64 last successful recvfrom source IPv4 address, or -1 |
++| udpSenderPort(s) | int32 last successful recvfrom source port, or -1 |
++| udpLocalAddress(s), udpPeerAddress(s) | int64 IPv4 address, or -1 |
++| udpLocalPort(s), udpPeerPort(s) | int32 port, or -1 |
++| udpSetBlocking(s enabled) | uint1; 1 blocking, 0 nonblocking |
++| udpSetReceiveTimeout(s ms), udpSetSendTimeout(s ms) | uint1; uint32 milliseconds, 0 disables timeout |
++| udpSetBroadcast(s enabled) | uint1; explicitly enable/disable SO_BROADCAST |
++| udpPendingBytes(s) | int64 FIONREAD result, or -1 |
++| udpSocketError(s) | int32 SO_ERROR value, or -1 if query fails |
++| udpPoll(s mask ms) | int32 readiness mask, 0 timeout, or -1 |
++| udpPollMany(records count ms) | int32 number of ready UDP records, or -1 |
++| netPollMany(records count ms) | int32 number of ready TCP/UDP records, or -1 |
++| udpCount() | uint64 live UDP sockets |
++| udpClose(s) | uint1; success consumes token, failure retains token |
++| udpCloseAll() | uint64 count of UDP sockets closed; fatal on close failure |
++| udpError() | int32 cached last Winsock API error |
++
++Use ipv4(a b c d) from the TCP API to build uint32 host-order addresses,
++or tcpResolve4(host) / tcpResolveAll4(host buffer capacity) for IPv4 name
++resolution. Ports are uint16; binding port 0 asks the OS for an ephemeral
++port. Address and port return types leave -1 available as an error sentinel.
++The TCP and UDP APIs convert address and port to network order internally.
++
++## Datagram semantics
++
++- UDP retains message boundaries; it is not a reliable byte stream. No
++  delivery, ordering, uniqueness, authentication or confidentiality is
++  guaranteed. A successful send means the local OS accepted the datagram,
++  not that the remote endpoint received it. udpConnect only associates a
++  default peer and allows the use of udpSend / udpReceive.
++- Buffer arguments must be uint64 addresses within live tracked manual
++  allocations and the entire uint32 count must fit. A datagram send accepts
++  0..65507 bytes (maximum IPv4 UDP payload); a receive accepts 1..65507.
++  Even a zero-byte send requires a live pointer. An empty received datagram
++  returns 0, **not EOF**. Do not retry a short datagram send as if it were TCP.
++- On WSAEMSGSIZE (10040) the receive returns -1 and the remainder of the
++  oversized datagram is discarded; the buffer may contain partial data.
++  Use an adequately sized buffer and treat data from failed calls as invalid.
++- udpReceiveFrom updates sender metadata on success, including an empty
++  datagram. A later receive attempt invalidates the previous metadata;
++  udpReceive never populates it. The metadata queries return -1 when
++  unavailable and do not modify the cached error. They do not authenticate
++  a sender. The next datagram may come from a different peer.
++- In nonblocking mode, WSAEWOULDBLOCK (10035) is recoverable. Wait for
++  readiness, then retry. FIONREAD for message-oriented Winsock sockets
++  reports total queued bytes, not the length of the next datagram. A value
++  of zero cannot distinguish empty datagrams from an empty queue.
++- Broadcast is off by default. Use loopback for local-only applications.
++  Binding every interface can expose a service to other machines; validate
++  received input. IPv6, multicast, TLS/DTLS, asynchronous DNS and IOCP are
++  not implemented here.
++
++## Lifetime, errors and mixed readiness
++
++There is one 64-slot registry shared by TCP and UDP, with separate counts,
++protocol checks and a common monotonically increasing opaque token
++sequence. tcpCloseAll() closes TCP only; udpCloseAll() closes UDP only.
++Normal exit closes both after workers are joined. A TCP operation on a UDP
++token (or the reverse), invalid/closed tokens, invalid masks, duplicate
++poll tokens, or out-of-bounds buffers are fatal programming errors.
++
++tcpError() and udpError() return the same cached Winsock API error; read
++it immediately after a failed operation. Successful network operations
++clear that cache; count/error/sender queries and empty close-all calls do
++not change it. udpSocketError reads the socket-specific pending error
++instead, and may clear that pending error. As with TCP, worker threads may
++not access a buffer concurrently with socket I/O.
++
++udpPoll and udpPollMany use the existing [readiness API](STL-NATIVE-TCP-READY.md).
++netPollMany accepts a mixture of TCP and UDP tokens in 1..64 tracked
++16-byte records; the protocol-specific variants reject the other kind:
++
++| Offset | Type | Meaning |
++| --- | --- | --- |
++| 0 | uint64 | socket token |
++| 8 | uint32 | requested mask (1 read, 2 write, 4 exception; combine 1..7) |
++| 12 | uint32 | returned readiness mask |
++
++Timeout is uint32 milliseconds: 0 immediate, 4294967295 infinite. On
++success or timeout the output fields are overwritten (0 = not ready);
++on select failure they are unchanged. Return value counts ready records
++rather than individual set memberships. A readable UDP socket may contain
++an empty datagram. Use nonblocking I/O with readiness in event loops.
++
++## Loopback example
++
++```stl
++ip = ipv4(127 0 0 1)
++receiver = udpOpen()
++sender = udpOpen()
++if receiver != uint64 0 && sender != uint64 0 {
++    if udpBind(receiver ip 0) == uint1 1 {
++        p = memAlloc(1)
++        memStore8(p uint8 42)
++        if udpSendTo(sender p 1 ip udpLocalPort(receiver)) == int32 1 {
++            if udpPoll(receiver 1 2000) == int32 1 {
++                if udpReceiveFrom(receiver p 1) == int32 1 {
++                    writeln memLoad8(p)
++                }
++            }
++        }
++        memFree(p)
++    }
++}
++udpCloseAll()
++```
++
++Expected output on success: 42.
++
++## Validation
++
++After a normal Windows developer build:
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/NativeUdpSmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/RunNativeValidation.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++```
++
++The smoke suite only uses local IPv4 addresses, ephemeral ports, finite
++waits, and tests empty/truncated packets, sender metadata, shared errors,
++mixed polling, timeouts, capacity, protocol restrictions and cleanup.
++Independent host-side Win64 ABI mirror on x86-64 Linux:
++
++```bash
++gcc -std=c11 -O2 -Wall -Wextra -Werror tests/NativeUdpAbiFixture.c tests/NativeUdpAbiFixture.S -o /tmp/stl-udp-abi
++/tmp/stl-udp-abi
++```
++
++The handwritten assembly mirror calls ms_abi C shims for real UDP loopback
++sockets. It tests address order, 5th/6th arguments, full-width and zero
++socket handles, empty/truncated receives, mixed registry indexing,
++protocol checks, stale tokens, and selective/failed closes. It is not
++execution of the C# emitter or generated Windows PE.
++
++Microsoft API references:
++- https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-sendto
++- https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-recvfrom
++- https://learn.microsoft.com/en-us/windows/win32/winsock/summary-of-socket-ioctl-opcodes-2
++- https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-setsockopt
++- https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-select
+diff --git a/tests/NativeUdp.expected.txt b/tests/NativeUdp.expected.txt
+new file mode 100644
+index 0000000..be47934
+--- /dev/null
++++ b/tests/NativeUdp.expected.txt
+@@ -0,0 +1,59 @@
++2
++1
++1
++1
++1
++1
++2130706433
++1
++1
++1
++1
++1
++-1
++-1
++10035
++10035
++0
++0
++1
++1
++1
++1
++165
++2130706433
++1
++0
++1
++0
++1
++0
++4
++1
++-1
++10040
++-1
++10040
++1
++1
++1
++2130706433
++0
++1
++1
++1
++165
++-1
++1
++1
++1
++0
++2
++1
++1
++0
++2
++1
++1
++0
++0
+diff --git a/tests/NativeUdp.stl b/tests/NativeUdp.stl
+new file mode 100644
+index 0000000..dc1d1e0
+--- /dev/null
++++ b/tests/NativeUdp.stl
+@@ -0,0 +1,77 @@
++// Local IPv4 only; ports are dynamically assigned.
++ip = ipv4(127 0 0 1)
++a = udpOpen()
++b = udpOpen()
++t = tcpOpen()
++writeln udpCount()
++writeln tcpCount()
++writeln udpBind(a ip 0)
++writeln udpBind(b ip 0)
++ap = udpLocalPort(a)
++bp = udpLocalPort(b)
++writeln ap > int32 0
++writeln bp > int32 0
++writeln udpLocalAddress(a)
++writeln udpSetBroadcast(a 1)
++writeln udpSetBroadcast(a 0)
++writeln udpSetReceiveTimeout(b 1000)
++writeln udpSetSendTimeout(a 1000)
++writeln udpSetBlocking(b 0)
++writeln udpSenderAddress(b)
++p = memAlloc(4)
++q = memAlloc(4)
++writeln udpReceiveFrom(b q 4)
++writeln udpError()
++writeln tcpError()
++writeln udpPoll(b 1 0)
++writeln udpError()
++memFill(p uint8 165 4)
++writeln udpSendTo(a p 1 ip bp)
++writeln udpPoll(b 1 2000)
++writeln udpPendingBytes(b)
++writeln udpReceiveFrom(b q 4)
++writeln memLoad8(q)
++writeln udpSenderAddress(b)
++writeln udpSenderPort(b) == ap
++writeln udpSendTo(a p 0 ip bp)
++writeln udpPoll(b 1 2000)
++writeln udpReceiveFrom(b q 4)
++writeln udpSenderPort(b) == ap
++writeln udpError()
++writeln udpSendTo(a p 4 ip bp)
++writeln udpPoll(b 1 2000)
++writeln udpReceiveFrom(b q 1)
++writeln udpError()
++writeln udpSenderAddress(b)
++writeln udpError()
++writeln udpConnect(a ip bp)
++writeln udpConnect(b ip ap)
++writeln udpPeerPort(a) == bp
++writeln udpPeerAddress(b)
++writeln udpSocketError(a)
++writeln udpSend(a p 1)
++writeln udpPoll(b 1 2000)
++writeln udpReceive(b q 4)
++writeln memLoad8(q)
++writeln udpSenderPort(b)
++writeln tcpBind(t ip 0)
++writeln tcpListen(t 2)
++rec = memAlloc(32)
++memStore64(rec t)
++memStore32(memSlice(rec 8 4) uint32 1)
++memStore64(memSlice(rec 16 8) b)
++memStore32(memSlice(rec 24 4) uint32 2)
++writeln netPollMany(rec 2 2000)
++writeln memLoad32(memSlice(rec 12 4))
++writeln memLoad32(memSlice(rec 28 4))
++writeln udpPollMany(memSlice(rec 16 16) 1 0)
++writeln tcpCloseAll()
++writeln tcpCount()
++writeln udpCount()
++writeln udpClose(a)
++writeln udpCloseAll()
++writeln udpCount()
++memFree(rec)
++memFree(p)
++memFree(q)
++writeln memLiveCount()
+diff --git a/tests/NativeUdpAbiFixture.S b/tests/NativeUdpAbiFixture.S
+new file mode 100644
+index 0000000..fb5c920
+--- /dev/null
++++ b/tests/NativeUdpAbiFixture.S
+@@ -0,0 +1,144 @@
++/* SysV adapters for a handwritten mirror of the new Win64 UDP sequences.
++   The C shims perform real IPv4 loopback I/O on Linux. */
++.intel_syntax noprefix
++.text
++
++/* RDI=record, RSI=buffer, EDX=count, ECX=host IP, R8D=host port. */
++.globl mirror_udp_sendto
++mirror_udp_sendto:
++    sub rsp,104
++    mov qword ptr [rsp+48],0
++    mov qword ptr [rsp+56],0
++    mov word ptr [rsp+48],2
++    rol r8w,8
++    mov [rsp+50],r8w
++    bswap ecx
++    mov [rsp+52],ecx
++    mov r8d,edx
++    mov rdx,rsi
++    mov rcx,[rdi+8]
++    xor r9d,r9d
++    lea rax,[rsp+48]
++    mov [rsp+32],rax
++    mov qword ptr [rsp+40],16
++    call fake_sendto
++    test eax,eax
++    js io_fail
++    mov dword ptr [rip+udp_error],0
++    add rsp,104
++    ret
++io_fail:
++    call fake_error
++    mov [rip+udp_error],eax
++    mov eax,-1
++    add rsp,104
++    ret
++
++/* RDI=record, RSI=buffer, EDX=count. */
++.globl mirror_udp_recvfrom
++mirror_udp_recvfrom:
++    sub rsp,104
++    mov dword ptr [rdi+20],0
++    mov [rsp+72],rdi
++    mov qword ptr [rsp+64],16
++    mov qword ptr [rsp+48],0
++    mov qword ptr [rsp+56],0
++    mov r8d,edx
++    mov rdx,rsi
++    mov rcx,[rdi+8]
++    xor r9d,r9d
++    lea rax,[rsp+48]
++    mov [rsp+32],rax
++    lea rax,[rsp+64]
++    mov [rsp+40],rax
++    call fake_recvfrom
++    test eax,eax
++    js io_fail
++    mov [rsp+80],eax
++    cmp dword ptr [rsp+64],16
++    jne unexpected
++    cmp word ptr [rsp+48],2
++    jne unexpected
++    mov rcx,[rsp+72]
++    mov eax,[rsp+52]
++    bswap eax
++    mov [rcx+24],eax
++    movzx eax,word ptr [rsp+50]
++    rol ax,8
++    mov [rcx+28],eax
++    mov dword ptr [rcx+20],1
++    mov dword ptr [rip+udp_error],0
++    mov eax,[rsp+80]
++    add rsp,104
++    ret
++unexpected:
++    mov eax,-2
++    add rsp,104
++    ret
++
++/* RDI=token, ESI=kind (0 accepts both). 32-byte stride, tag 11. */
++.globl mirror_lookup
++mirror_lookup:
++    mov rax,rdi
++    shr rax,62
++    cmp eax,3
++    jne 3f
++    lea rax,[rip+slots]
++    mov edx,64
++1:  cmp [rax],rdi
++    je 2f
++    add rax,32
++    dec edx
++    jne 1b
++    jmp 3f
++2:  test esi,esi
++    jz 4f
++    cmp [rax+16],esi
++    je 4f
++3:  xor eax,eax
++4:  ret
++
++/* RDI=record pointer, RSI=seen mask pointer. Return 1 iff new slot. */
++.globl mirror_mark
++mirror_mark:
++    lea r10,[rip+slots]
++    mov rax,rdi
++    sub rax,r10
++    shr rax,5
++    bts [rsi],rax
++    setnc al
++    movzx eax,al
++    ret
++
++/* RDI=record pointer. Close only on success, decrement correct kind. */
++.globl mirror_udp_close_slot
++mirror_udp_close_slot:
++    sub rsp,104
++    mov [rsp+72],rdi
++    mov rcx,[rdi+8]
++    call fake_close
++    test eax,eax
++    jne close_fail
++    mov rcx,[rsp+72]
++    cmp dword ptr [rcx+16],2
++    je udp_count
++    dec qword ptr [rip+tcp_live]
++    jmp clear
++udp_count:
++    dec qword ptr [rip+udp_live]
++clear:
++    mov qword ptr [rcx],0
++    mov qword ptr [rcx+8],0
++    mov qword ptr [rcx+16],0
++    mov qword ptr [rcx+24],0
++    mov dword ptr [rip+udp_error],0
++    mov eax,1
++    add rsp,104
++    ret
++close_fail:
++    call fake_error
++    mov [rip+udp_error],eax
++    xor eax,eax
++    add rsp,104
++    ret
++.section .note.GNU-stack,"",@progbits
+diff --git a/tests/NativeUdpAbiFixture.c b/tests/NativeUdpAbiFixture.c
+new file mode 100644
+index 0000000..b155758
+--- /dev/null
++++ b/tests/NativeUdpAbiFixture.c
+@@ -0,0 +1,136 @@
++/* Linux/GCC test of the handwritten ABI and registry mirror, not a Windows PE. */
++#define _GNU_SOURCE
++#include <arpa/inet.h>
++#include <assert.h>
++#include <errno.h>
++#include <poll.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#define ABI __attribute__((ms_abi))
++#define IP UINT32_C(0x7f000001)
++#define TAG UINT64_C(0x1234567800000000)
++#define TOKEN UINT64_C(0xc000000000000000)
++typedef struct { uint64_t token, handle; uint32_t kind, valid, ip, port; } Slot;
++_Static_assert(sizeof(Slot)==32 && offsetof(Slot,kind)==16 &&
++               offsetof(Slot,valid)==20 && offsetof(Slot,ip)==24 &&
++               offsetof(Slot,port)==28,"registry layout");
++Slot slots[64];
++uint64_t tcp_live,udp_live;
++int udp_error;
++static int zero_fd=-1, used_zero, fail_close, malformed;
++static uint64_t seq;
++extern int mirror_udp_sendto(Slot*,const void*,uint32_t,uint32_t,uint32_t);
++extern int mirror_udp_recvfrom(Slot*,void*,uint32_t);
++extern Slot *mirror_lookup(uint64_t,uint32_t);
++extern int mirror_mark(Slot*,uint64_t*), mirror_udp_close_slot(Slot*);
++
++static int fdof(uint64_t h) {
++    if (!h) { assert(zero_fd>=0); return zero_fd; }
++    assert((h & UINT64_C(0xffffffff00000000))==TAG);
++    return (int)(uint32_t)h;
++}
++static Slot *open_slot(uint32_t kind) {
++    for (unsigned i=0;i<64;i++) if (!slots[i].token) {
++        int fd=socket(AF_INET,kind==2?SOCK_DGRAM:SOCK_STREAM,0);
++        assert(fd>=0);
++        uint64_t h=TAG|(uint32_t)fd;
++        if (!used_zero) { used_zero=1; zero_fd=fd; h=0; }
++        slots[i]=(Slot){.token=TOKEN|++seq,.handle=h,.kind=kind};
++        if(kind==2) udp_live++; else tcp_live++;
++        return slots+i;
++    }
++    return NULL;
++}
++static uint16_t bind_local(Slot *s) {
++    struct sockaddr_in a={.sin_family=AF_INET,.sin_addr={htonl(IP)}};
++    socklen_t n=sizeof(a);
++    assert(!bind(fdof(s->handle),(struct sockaddr*)&a,n));
++    assert(!getsockname(fdof(s->handle),(struct sockaddr*)&a,&n));
++    return ntohs(a.sin_port);
++}
++static void ready(Slot *s) {
++    struct pollfd p={fdof(s->handle),POLLIN,0};
++    assert(poll(&p,1,2000)==1 && (p.revents&POLLIN));
++}
++ABI int fake_sendto(uint64_t h,const void *buf,int len,int flags,
++                    const struct sockaddr_in *a,int alen) {
++    assert(!flags && len>=0 && len<=65507 && alen==16);
++    assert(a->sin_family==AF_INET && ntohl(a->sin_addr.s_addr)==IP);
++    for (unsigned i=0;i<8;i++) assert(!a->sin_zero[i]);
++    return (int)sendto(fdof(h),buf,(size_t)len,0,(const struct sockaddr*)a,16);
++}
++ABI int fake_recvfrom(uint64_t h,void *buf,int len,int flags,
++                      struct sockaddr_in *a,int *alen) {
++    assert(!flags && len>0 && *alen==16);
++    socklen_t n=(socklen_t)*alen;
++    int got=(int)recvfrom(fdof(h),buf,(size_t)len,MSG_TRUNC|MSG_DONTWAIT,(struct sockaddr*)a,&n);
++    *alen=(int)n;
++    if (got>len) { errno=EMSGSIZE; return -1; } /* Winsock truncation */
++    if (got>=0 && malformed) *alen=8;
++    return got;
++}
++ABI int fake_error(void) { return errno==EAGAIN?10035:errno==EMSGSIZE?10040:errno; }
++ABI int fake_close(uint64_t h) {
++    if(fail_close) { errno=EIO; return -1; }
++    int r=close(fdof(h)); if(!h && !r) zero_fd=-1; return r;
++}
++static unsigned close_all(uint32_t kind) {
++    unsigned n=0;
++    for(unsigned i=0;i<64;i++) if(slots[i].token && (!kind || slots[i].kind==kind)) {
++        assert(mirror_udp_close_slot(slots+i)); n++;
++    }
++    return n;
++}
++int main(void) {
++    Slot *a=open_slot(2),*b=open_slot(2),*t=open_slot(1);
++    assert(!a->handle && b->handle>UINT32_MAX && udp_live==2 && tcp_live==1);
++    uint16_t ap=bind_local(a),bp=bind_local(b);
++    assert(ap && bp);
++    unsigned char p[4]={165,1,2,3},q[4]={0};
++    assert(mirror_udp_recvfrom(b,q,4)==-1 && udp_error==10035 && !b->valid);
++    assert(mirror_udp_sendto(a,p,4,IP,bp)==4 && !udp_error);
++    ready(b);
++    assert(mirror_udp_recvfrom(b,q,4)==4 && !memcmp(p,q,4));
++    assert(b->valid && b->ip==IP && b->port==ap && !udp_error);
++    assert(mirror_udp_sendto(a,p,0,IP,bp)==0);
++    ready(b);
++    assert(mirror_udp_recvfrom(b,q,4)==0 && b->valid && b->port==ap);
++    assert(mirror_udp_sendto(a,p,4,IP,bp)==4);
++    ready(b);
++    assert(mirror_udp_recvfrom(b,q,1)==-1 && udp_error==10040 && !b->valid);
++    assert(mirror_udp_recvfrom(b,q,4)==-1 && udp_error==10035 && !b->valid);
++    assert(mirror_udp_sendto(a,p,1,IP,bp)==1);
++    ready(b);
++    malformed=1;
++    assert(mirror_udp_recvfrom(b,q,4)==-2 && !b->valid);
++    malformed=0;
++    puts("PASS Win64 sendto/recvfrom ABI, 64-bit/zero SOCKET, byte order, empty/truncated datagrams and sender invalidation");
++
++    assert(mirror_lookup(a->token,2)==a && mirror_lookup(a->token,0)==a);
++    assert(!mirror_lookup(a->token,1) && !mirror_lookup(t->token,2) && !mirror_lookup(0,0));
++    uint64_t old=a->token;
++    fail_close=1;
++    assert(!mirror_udp_close_slot(a) && a->token==old && udp_live==2);
++    fail_close=0;
++    assert(mirror_udp_close_slot(a) && !mirror_lookup(old,0) && udp_live==1);
++    Slot *next=open_slot(2);
++    assert(a==next && next->token!=old && !next->valid && !next->ip && !next->port);
++    for(unsigned i=3;i<64;i++) assert(open_slot(i%2?1:2));
++    assert(tcp_live+udp_live==64 && !open_slot(2));
++    uint64_t seen=0;
++    for(unsigned i=0;i<64;i++) {
++        assert(mirror_lookup(slots[i].token,0)==slots+i);
++        assert(mirror_mark(slots+i,&seen) && !mirror_mark(slots+i,&seen));
++    }
++    assert(seen==UINT64_MAX);
++    uint64_t tc=tcp_live,uc=udp_live;
++    assert(close_all(1)==tc && tcp_live==0 && udp_live==uc);
++    assert(close_all(2)==uc && !udp_live && !tcp_live);
++    assert(open_slot(1) && open_slot(2) && close_all(0)==2);
++    puts("PASS mixed 64-slot registry, kind checks, slot 63, duplicate detection, stale tokens and selective cleanup");
++}
+diff --git a/tests/NativeUdpSmoke.ps1 b/tests/NativeUdpSmoke.ps1
+new file mode 100644
+index 0000000..e4b1624
+--- /dev/null
++++ b/tests/NativeUdpSmoke.ps1
+@@ -0,0 +1,96 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-native-udp-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(30000)) { throw 'Native UDP test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = $out.Result.Trim() -replace "`r`n","`n"
++        if ($p.ExitCode -ne $exitCode -or ($exitCode -eq 0 -and $actual -cne $expected) -or
++            ($exitCode -ne 0 -and !$actual.Contains($expected))) {
++            throw "Expected exit=$exitCode, output=$expected; got exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++function Test-Rejected([string]$bad) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $failed = $false
++    try { Invoke-StlCompile -Method $compile -Source $bad -OutputPath $exe -BaseDirectory $root }
++    catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++        $failed = $true
++    }
++    if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
++}
++
++try {
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeUdp.stl')
++    $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeUdp.expected.txt')).Trim() -replace "`r`n","`n"
++    Test-Run $source $expected
++    Write-Host 'PASS UDP loopback, empty datagrams, truncation, endpoint tracking, connected UDP and mixed readiness'
++
++    Test-Run 's=udpOpen() udpBind(s ipv4(127 0 0 1) 0) udpSetReceiveTimeout(s 50) p=memAlloc(1) writeln udpReceiveFrom(s p 1) writeln udpError()>int32 0 memFree(p)' "-1`n1"
++    Test-Run 'a=udpOpen() udpClose(a) b=udpOpen() writeln a!=b writeln udpCount()' "1`n1"
++    Test-Run 'i=0 while i<32 { tcpOpen() udpOpen() i=i+1 } writeln tcpCount() writeln udpCount() writeln udpCloseAll() writeln tcpCount() writeln udpCount() writeln tcpCloseAll()' "32`n32`n32`n32`n0`n32"
++    Test-Run 'i=0 while i<32 { tcpOpen() udpOpen() i=i+1 } udpOpen()' 'limit of 64 live sockets' 2
++    Test-Run 'a=udpOpen() udpClose(a) b=udpOpen() udpClose(a)' 'invalid or closed token' 2
++    Test-Run 'a=udpOpen() tcpClose(a)' 'incompatible socket kind' 2
++    Test-Run 'a=tcpOpen() udpClose(a)' 'incompatible socket kind' 2
++    Test-Run 'a=udpOpen() tcpPoll(a 1 0)' 'incompatible socket kind' 2
++    Test-Run 'a=tcpOpen() udpPoll(a 1 0)' 'incompatible socket kind' 2
++    Test-Run 'a=udpOpen() p=memAlloc(16) memStore64(p a) memStore32(memSlice(p 8 4) uint32 1) tcpPollMany(p 1 0)' 'incompatible socket kind' 2
++    Test-Run 'a=tcpOpen() p=memAlloc(16) memStore64(p a) memStore32(memSlice(p 8 4) uint32 1) udpPollMany(p 1 0)' 'incompatible socket kind' 2
++    Test-Run 'a=udpOpen() p=memAlloc(16) memStore64(p a) memStore32(memSlice(p 8 4) uint32 0) netPollMany(p 1 0)' 'mask must be 1..7' 2
++    Test-Run 'a=udpOpen() p=memAlloc(32) memStore64(p a) memStore32(memSlice(p 8 4) uint32 1) memStore64(memSlice(p 16 8) a) memStore32(memSlice(p 24 4) uint32 2) netPollMany(p 2 0)' 'duplicate token' 2
++    Test-Run 'a=udpOpen() p=memAlloc(1) udpSendTo(a p 2 0 0)' 'range exceeds allocation' 2
++    Test-Run 'a=udpOpen() p=memAlloc(1) udpReceiveFrom(a p 0)' 'receive length must be positive' 2
++    Test-Run 'a=udpOpen() p=memAlloc(1) udpSendTo(a p 65508 0 0)' 'length exceeds 65507' 2
++    Test-Run 'a=udpOpen() p=memAlloc(1) memFree(p) udpSendTo(a p 0 0 0)' 'address not in a live STL allocation' 2
++    Test-Run 'a=udpOpen() udpSetBroadcast(a uint8 2)' 'integer overflow' 2
++    Test-Run 'a=udpOpen() udpBind(a 0 uint32 65536)' 'integer overflow' 2
++    Write-Host 'PASS timeouts, shared capacity, selective close, stale/wrong kind, duplicate records and bounds'
++
++    foreach ($bad in @(
++        'udpOpen(1)', 'udpSendTo(1 2 3 4)', 'udpReceiveFrom(1 2)', 'udpSenderPort()', 'udpError(1)',
++        'udpBind(1 "localhost" 80)', 'udpSetBroadcast(1 "yes")', 'netPollMany(1 2)',
++        'function bad() { udpOpen() return uint64 1 } threadStart("bad")',
++        'function bad(x) { udpPoll(x 1 0) return x } threadStart("bad" 1)',
++        'function udpOpen() { return uint64 1 }',
++        'extern("udpSendTo" "kernel32.dll" "GetTickCount64" "uint64")'
++    )) { Test-Rejected $bad }
++    foreach ($snippet in @('udpOpen()', 'udpCount()', 'udpSenderPort(1)', 'netPollMany(1 1 0)')) {
++        $result = Invoke-StlExecute -Service $service -Source $snippet -BaseDirectory $root -CurrentFile '<main>'
++        if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
++            throw "Interpreter accepted a Native-only UDP intrinsic: $snippet"
++        }
++    }
++    Write-Host 'PASS compile-time restrictions and interpreter rejection'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }
+diff --git a/tests/RunNativeValidation.ps1 b/tests/RunNativeValidation.ps1
+index e641615..fcfb5bc 100644
+--- a/tests/RunNativeValidation.ps1
++++ b/tests/RunNativeValidation.ps1
+@@ -70,6 +70,7 @@ try {
+     $results += Invoke-Suite 'native-sync' (Join-Path $PSScriptRoot 'NativeSyncSmoke.ps1') ''
+     $results += Invoke-Suite 'native-tcp' (Join-Path $PSScriptRoot 'NativeTcpSmoke.ps1') ''
+     $results += Invoke-Suite 'native-tcp-ready' (Join-Path $PSScriptRoot 'NativeTcpReadySmoke.ps1') ''
++    $results += Invoke-Suite 'native-udp' (Join-Path $PSScriptRoot 'NativeUdpSmoke.ps1') ''
+     if ($AggregateFixture) {
+         $fixture = (Resolve-Path -LiteralPath $AggregateFixture).Path
+         $results += Invoke-Suite 'aggregate-abi' (Join-Path $PSScriptRoot 'NativeAggregateABISmoke.ps1') (' -FixtureDll "' + $fixture + '"')

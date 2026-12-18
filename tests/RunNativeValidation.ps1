@@ -4,7 +4,9 @@ param(
     [switch] $Managed,
     [string] $BridgeDirectory = (Join-Path $PSScriptRoot '..\examples\managed'),
     [string] $LogDirectory = (Join-Path $PSScriptRoot 'validation-logs'),
-    [ValidateRange(30,3600)] [int] $TimeoutSeconds = 600
+    [ValidateRange(30,3600)] [int] $TimeoutSeconds = 600,
+    [string] $AggregateFixture,
+    [switch] $Bootstrap
 )
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSEdition -ne 'Desktop' -or -not [Environment]::Is64BitProcess) {
@@ -12,6 +14,7 @@ if ($PSVersionTable.PSEdition -ne 'Desktop' -or -not [Environment]::Is64BitProce
 }
 $assembly = (Resolve-Path -LiteralPath $AssemblyPath).Path
 if (-not (Test-Path -LiteralPath $assembly -PathType Leaf)) { throw 'STL assembly not found.' }
+if ([IO.Path]::GetExtension($assembly) -ine '.exe') { throw 'Pass the built STL.exe; editor worker tests require an executable.' }
 $logRoot = [IO.Path]::GetFullPath($LogDirectory)
 [IO.Directory]::CreateDirectory($logRoot) | Out-Null
 $run = Join-Path $logRoot (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
@@ -23,12 +26,12 @@ foreach ($flag in $guiFlags) {
     $oldFlags[$flag] = [Environment]::GetEnvironmentVariable($flag, 'Process')
     [Environment]::SetEnvironmentVariable($flag, $(if ($DesktopGui) { '1' } else { '0' }), 'Process')
 }
-function Invoke-Suite([string]$name,[string]$script,[string]$extra) {
+function Invoke-Suite([string]$name,[string]$script,[string]$extra,[ValidateSet('AssemblyPath','Exe')][string]$pathParameter = 'AssemblyPath') {
     $stdout = Join-Path $run ($name + '.stdout.txt')
     $stderr = Join-Path $run ($name + '.stderr.txt')
     # Windows filenames cannot contain quotation marks. Quote every path for
     # Start-Process, whose ArgumentList is passed as one command-line string.
-    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $script + '" -AssemblyPath "' + $assembly + '"' + $extra
+    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $script + '" -' + $pathParameter + ' "' + $assembly + '"' + $extra
     $process = Start-Process -FilePath $ps -ArgumentList $arguments -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     $timedOut = $false
     try {
@@ -40,7 +43,7 @@ function Invoke-Suite([string]$name,[string]$script,[string]$extra) {
         }
         $code = if ($timedOut) { -1 } else { $process.ExitCode }
     } finally { $process.Dispose() }
-    $passes = @(Get-Content -LiteralPath $stdout | Where-Object { $_ -match '^PASS ' }).Count
+    $passes = @(Get-Content -LiteralPath $stdout | Where-Object { $_ -match '^PASS(?:\s|:)' }).Count
     $state = if ($timedOut) { 'TIMEOUT' } elseif ($code -eq 0 -and $passes -gt 0) { 'PASS' } else { 'FAIL' }
     $record = [PSCustomObject]@{ Suite=$name; Status=$state; PassLines=$passes; ExitCode=$code; Stdout=$stdout; Stderr=$stderr }
     Write-Host "$name : $state ($passes PASS lines)"
@@ -53,6 +56,29 @@ function Invoke-Suite([string]$name,[string]$script,[string]$extra) {
 $results = @()
 try {
     $results += Invoke-Suite 'native' (Join-Path $PSScriptRoot 'NativeCompilerSmoke.ps1') ''
+    $results += Invoke-Suite 'machine' (Join-Path $PSScriptRoot 'NativeMachineSmoke.ps1') ''
+    $results += Invoke-Suite 'editor-worker' (Join-Path $PSScriptRoot 'EditorWorkerSmoke.ps1') '' 'Exe'
+    $results += Invoke-Suite 'no-emulated-lowlevel' (Join-Path $PSScriptRoot 'NoEmulatedLowLevelSmoke.ps1') '' 'Exe'
+    $results += Invoke-Suite 'typed-bitwise' (Join-Path $PSScriptRoot 'TypedBitwiseSmoke.ps1') ''
+    $results += Invoke-Suite 'array-memory' (Join-Path $PSScriptRoot 'NativeArrayMemorySmoke.ps1') ''
+    $results += Invoke-Suite 'binary-files' (Join-Path $PSScriptRoot 'NativeBinaryFilesSmoke.ps1') ''
+    $results += Invoke-Suite 'raw-structures' (Join-Path $PSScriptRoot 'NativeRawStructuresSmoke.ps1') ''
+    $results += Invoke-Suite 'composite-layouts' (Join-Path $PSScriptRoot 'NativeCompositeLayoutsSmoke.ps1') ''
+    $results += Invoke-Suite 'tracked-memory' (Join-Path $PSScriptRoot 'NativeTrackedMemorySmoke.ps1') ''
+    $results += Invoke-Suite 'atomic-words' (Join-Path $PSScriptRoot 'NativeAtomicWordsSmoke.ps1') ''
+    $results += Invoke-Suite 'native-threads' (Join-Path $PSScriptRoot 'NativeThreadsSmoke.ps1') ''
+    $results += Invoke-Suite 'native-sync' (Join-Path $PSScriptRoot 'NativeSyncSmoke.ps1') ''
+    $results += Invoke-Suite 'native-tcp' (Join-Path $PSScriptRoot 'NativeTcpSmoke.ps1') ''
+    $results += Invoke-Suite 'native-tcp-ready' (Join-Path $PSScriptRoot 'NativeTcpReadySmoke.ps1') ''
+    $results += Invoke-Suite 'native-udp' (Join-Path $PSScriptRoot 'NativeUdpSmoke.ps1') ''
+    $results += Invoke-Suite 'native-ipv6' (Join-Path $PSScriptRoot 'NativeIpv6Smoke.ps1') ''
+    if ($AggregateFixture) {
+        $fixture = (Resolve-Path -LiteralPath $AggregateFixture).Path
+        $results += Invoke-Suite 'aggregate-abi' (Join-Path $PSScriptRoot 'NativeAggregateABISmoke.ps1') (' -FixtureDll "' + $fixture + '"')
+    } else { Write-Host 'SKIP aggregate ABI (use -AggregateFixture <x64 fixture DLL>)' }
+    if ($Bootstrap) {
+        $results += Invoke-Suite 'bootstrap' (Join-Path $PSScriptRoot 'BootstrapSmoke.ps1') ''
+    } else { Write-Host 'SKIP experimental bootstrap (use -Bootstrap)' }
     if ($Managed) {
         $bridge = (Resolve-Path -LiteralPath $BridgeDirectory).Path
         foreach ($dll in @('stlmanaged.dll','ManagedDemo.dll')) {
@@ -63,7 +89,7 @@ try {
     if (-not $DesktopGui) { Write-Host 'SKIP interactive desktop checks (use -DesktopGui on an interactive desktop)' }
 } finally {
     foreach ($flag in $guiFlags) { [Environment]::SetEnvironmentVariable($flag, $oldFlags[$flag], 'Process') }
-    $summary = [PSCustomObject]@{ Assembly=$assembly; DesktopGui=[bool]$DesktopGui; Managed=[bool]$Managed; Suites=$results }
+    $summary = [PSCustomObject]@{ Assembly=$assembly; DesktopGui=[bool]$DesktopGui; Managed=[bool]$Managed; AggregateFixture=$AggregateFixture; Bootstrap=[bool]$Bootstrap; Suites=$results }
     $summary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $run 'summary.json') -Encoding UTF8
     Write-Host "Validation logs: $run"
 }

@@ -1,0 +1,1033 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 63c5b7a..4332cd8 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -605,6 +605,7 @@ namespace STL.Compiler.Native
+                 functions.Add(name, definition);
+             }
+             CollectRawStructureLayouts(root);
++            ResolveForeignAggregates();
+             // Raw schema declarations are compile-time only. Remove only the
+             // top-level declaration statements; a call in any expression is invalid.
+             var executableRoot = new BlockStatement();
+@@ -1260,11 +1261,13 @@ namespace STL.Compiler.Native
+ 
+         private static ValueKind ForeignResultKind(ForeignKind kind)
+         {
++            if (kind == ForeignKind.Aggregate) return ValueKind.uint64;
+             string name = kind.SizedName();
+             return name == null ? ValueKind.Number : ExplicitKind(name);
+         }
+         private static bool AcceptsForeignArgument(ForeignKind target, ValueKind source)
+         {
++            if (target == ForeignKind.Aggregate) return source == ValueKind.uint64;
+             ValueKind expected = ForeignArgumentKind(target);
+             return source == expected || (expected == ValueKind.Number && IsSizedNumeric(source)) ||
+                 (source == ValueKind.RuntimeNumeric && target.SizedName() != null) ||
+@@ -1282,6 +1285,7 @@ namespace STL.Compiler.Native
+                 var originals = new int[arguments.Count];
+                 var slots = new int[arguments.Count];
+                 var sourceKinds = new ValueKind[arguments.Count];
++                var aggregateCopies = new List<int>();
+                 var taggedArguments = new RuntimeCell[arguments.Count];
+                 // Evaluate every argument first (as the interpreter does), retaining
+                 // original references across any allocation in later arguments.
+@@ -1302,10 +1306,19 @@ namespace STL.Compiler.Native
+                         throw new CompilerException("Native: incorrect extern argument type for '" + call.NativeName + "'.", 0);
+                     originals[i] = emitter.NewSlot();
+                     emitter.StoreSlot(originals[i]);
++                    if (foreign.Parameters[i] == ForeignKind.Aggregate)
++                    {
++                        // Take the by-value snapshot when this argument is evaluated,
++                        // before a later argument can alter or release the input.
++                        int size = foreign.ParameterAggregateSizes[i];
++                        slots[i] = emitter.PrepareForeignAggregate(originals[i], size);
++                        if (!ForeignSignature.IsRegisterAggregate(size)) aggregateCopies.Add(slots[i]);
++                    }
+                 }
+                 int bufferIndex = -1;
+                 for (int i = 0; i < arguments.Count; i++)
+                 {
++                    if (foreign.Parameters[i] == ForeignKind.Aggregate) continue;
+                     if (foreign.Parameters[i] == ForeignKind.EnumCallback)
+                     {
+                         slots[i] = emitter.PrepareEnumCallback(callbackEntries[ForeignSignature.CallbackName(arguments[i])]);
+@@ -1364,7 +1377,20 @@ namespace STL.Compiler.Native
+                 bool discardMessageResult = discardResult &&
+                     string.Equals(foreign.Library, "user32.dll", StringComparison.OrdinalIgnoreCase) &&
+                     (foreign.Export == "DispatchMessageW" || foreign.Export == "DispatchMessageA");
+-                emitter.ForeignCall(foreign, slots, discardMessageResult);
++                int aggregateResult = foreign.Result == ForeignKind.Aggregate ?
++                    emitter.PrepareForeignAggregateResult(foreign.ResultAggregateSize) : -1;
++                emitter.ForeignCall(foreign, slots, discardMessageResult, aggregateResult);
++                if (aggregateCopies.Count != 0)
++                {
++                    int returnValue = emitter.NewSlot(); emitter.StoreSlot(returnValue);
++                    foreach (int copy in aggregateCopies) emitter.ReleaseForeignAggregate(copy);
++                    emitter.LoadSlot(returnValue);
++                }
++                if (aggregateResult >= 0 && discardResult)
++                {
++                    emitter.LoadSlot(aggregateResult);
++                    emitter.MachineFree(); // discarded returned record must not leak
++                }
+                 if (dialogBuffer >= 0) slots[0] = dialogBuffer;
+                 if (bufferIndex >= 0)
+                 {
+@@ -1606,6 +1632,22 @@ namespace STL.Compiler.Native
+             finally { rawResolving.Remove(name); }
+         }
+ 
++        private void ResolveForeignAggregates()
++        {
++            foreach (ForeignSignature signature in foreignOrder)
++            {
++                if (!signature.HasAggregates) continue;
++                if (signature.Result == ForeignKind.Aggregate)
++                    signature.ResultAggregateSize = ResolveRawLayout(signature.ResultAggregateName).Size;
++                signature.ParameterAggregateSizes = new int[signature.Parameters.Length];
++                for (int i = 0; i < signature.Parameters.Length; i++)
++                    if (signature.Parameters[i] == ForeignKind.Aggregate)
++                        signature.ParameterAggregateSizes[i] = ResolveRawLayout(signature.ParameterAggregateNames[i]).Size;
++                if (signature.HasHiddenAggregateResult && signature.Parameters.Length >= 12)
++                    throw StructureError("extern '" + signature.Alias + "' has more than 12 ABI arguments including the hidden return pointer.");
++            }
++        }
++
+         // Literal dotted paths can select nested fields and constant indices.
+         // Return a copy: the original layout metadata must remain immutable.
+         private static RawField ResolveRawField(RawLayout layout, string path)
+@@ -1648,7 +1690,8 @@ namespace STL.Compiler.Native
+         {
+             internal RawLayout Layout;
+             internal RawField Field;
+-            internal bool Element, Read, Write;
++            internal bool Element, Read, Write, Bits;
++            internal int BitOffset, BitWidth;
+             internal ValueKind Result = ValueKind.uint64;
+         }
+ 
+@@ -1660,7 +1703,7 @@ namespace STL.Compiler.Native
+                 case "structSize": case "structAlign": case "structOffset": case "structFieldSize":
+                 case "structFieldCount": case "structFieldStride":
+                 case "structAlloc": case "structAt": case "structCheckedAt": case "structCheck": case "structAddr":
+-                case "structRead": case "structWrite":
++                case "structRead": case "structWrite": case "structBitsRead": case "structBitsWrite":
+                 case "structElemAddr": case "structElemRead": case "structElemWrite": return true;
+                 default: return false;
+             }
+@@ -1686,15 +1729,16 @@ namespace STL.Compiler.Native
+                 name == "structFieldCount" || name == "structFieldStride";
+             bool allocation = name == "structAlloc";
+             bool element = name.StartsWith("structElem", StringComparison.Ordinal);
+-            bool read = name == "structRead" || name == "structElemRead";
+-            bool write = name == "structWrite" || name == "structElemWrite";
++            bool bits = name == "structBitsRead" || name == "structBitsWrite";
++            bool read = name == "structRead" || name == "structElemRead" || name == "structBitsRead";
++            bool write = name == "structWrite" || name == "structElemWrite" || name == "structBitsWrite";
+             int expected = name == "structSize" || name == "structAlign" ? 1 :
+-                query || allocation || name == "structCheck" ? 2 : 3 + (element ? 1 : 0) + (write ? 1 : 0);
++                query || allocation || name == "structCheck" ? 2 : 3 + (element ? 1 : 0) + (bits ? 2 : 0) + (write ? 1 : 0);
+             if (args.Count != expected) throw BuiltinArity(name, expected);
+ 
+             string schema = RawName(args[query || allocation ? 0 : 1], name + " structure name");
+             var result = new RawStructureCall { Layout = ResolveRawLayout(schema),
+-                Element = element, Read = read, Write = write };
++                Element = element, Read = read, Write = write, Bits = bits };
+             if (!allocation && name != "structSize" && name != "structAlign" && name != "structAt" && name != "structCheckedAt" && name != "structCheck")
+             {
+                 string field = RawName(args[query ? 1 : 2], name + " field name");
+@@ -1704,6 +1748,17 @@ namespace STL.Compiler.Native
+                     if (result.Field.Nested != null || (!element && result.Field.Count != 1))
+                         throw StructureError(name + " requires a scalar field or scalar array element.");
+                     result.Result = result.Field.Kind;
++                    if (bits)
++                    {
++                        ValueKind kind = result.Field.Kind;
++                        if (kind != ValueKind.uint8 && kind != ValueKind.uint16 &&
++                            kind != ValueKind.uint32 && kind != ValueKind.uint64)
++                            throw StructureError(name + " requires uint8, uint16, uint32 or uint64 storage.");
++                        int storage = IntegerBits(kind);
++                        result.BitOffset = RawLiteralInt(args[3], 0, storage - 1, "bit offset");
++                        result.BitWidth = RawLiteralInt(args[4], 1, storage - result.BitOffset, "bit width");
++                        result.Result = ValueKind.uint64;
++                    }
+                 }
+             }
+             return result;
+@@ -1729,7 +1784,22 @@ namespace STL.Compiler.Native
+             {
+                 MachineArgument(args[0], ValueKind.uint64, name);
+                 int address = emitter.NewSlot(); emitter.StoreSlot(address);
+-                if (name == "structCheck")
++                if (info.Bits)
++                {
++                    int value = -1;
++                    if (info.Write)
++                    {
++                        MachineArgument(args[5], ValueKind.uint64, name);
++                        value = emitter.NewSlot(); emitter.StoreSlot(value);
++                    }
++                    // Validate the entire record against tracked memory before RMW.
++                    emitter.LoadInteger((ulong)info.Layout.Size);
++                    emitter.MachineMemoryCheck(address, false);
++                    emitter.RawStructureAddress(info.Field.Offset, info.Field.Size);
++                    int field = emitter.NewSlot(); emitter.StoreSlot(field);
++                    emitter.RawStructureBits(field, IntegerBits(info.Field.Kind), info.BitOffset, info.BitWidth, value);
++                }
++                else if (name == "structCheck")
+                 {
+                     emitter.LoadInteger((ulong)info.Layout.Size);
+                     emitter.MachineMemoryCheck(address, false);
+@@ -3697,7 +3767,7 @@ namespace STL.Compiler.Native
+ {
+     internal enum ForeignKind { I32, U32, F64, Utf8, Utf16, NullPointer, Void, I64, U64, F32, Handle, OutBytes, InOutBytes, EnumCallback, DialogCallback, WindowClass, FileDialog,
+         TypedInt8, TypedUInt8, TypedInt16, TypedUInt16, TypedInt32, TypedUInt32,
+-        TypedInt64, TypedUInt64, TypedFloat32, TypedFloat64 }
++        TypedInt64, TypedUInt64, TypedFloat32, TypedFloat64, Aggregate }
+ 
+     internal static class ForeignKinds
+     {
+@@ -3732,6 +3802,16 @@ namespace STL.Compiler.Native
+         internal string Alias, Library, Export;
+         internal ForeignKind Result;
+         internal ForeignKind[] Parameters;
++        internal string ResultAggregateName;
++        internal string[] ParameterAggregateNames;
++        internal int ResultAggregateSize;
++        internal int[] ParameterAggregateSizes;
++        internal bool HasAggregates
++        { get { return Result == ForeignKind.Aggregate || (Parameters != null && Array.IndexOf(Parameters, ForeignKind.Aggregate) >= 0); } }
++        internal static bool IsRegisterAggregate(int size)
++        { return size == 1 || size == 2 || size == 4 || size == 8; }
++        internal bool HasHiddenAggregateResult
++        { get { return Result == ForeignKind.Aggregate && !IsRegisterAggregate(ResultAggregateSize); } }
+         internal int IatOffset;
+         // USER/GDI object handles have 32 significant bits on Win64. Do not
+         // apply this rule to HMODULE, arbitrary pointers, or third-party DLLs.
+@@ -3947,6 +4027,18 @@ namespace STL.Compiler.Native
+             throw Invalid("unsupported " + (result ? "return" : "parameter") + " type '" + text + "'.");
+         }
+ 
++        private static ForeignKind ParseAggregateKind(string text, bool result, out string schema)
++        {
++            schema = null;
++            if (!text.StartsWith("struct:", StringComparison.Ordinal)) return ParseKind(text, result);
++            schema = text.Substring(7);
++            if (schema.Length == 0 || schema.Length > 128 || (!Letter(schema[0]) && schema[0] != '_'))
++                throw Invalid("invalid aggregate schema name.");
++            foreach (char c in schema)
++                if (!Letter(c) && !Digit(c) && c != '_') throw Invalid("invalid aggregate schema name.");
++            return ForeignKind.Aggregate;
++        }
++
+         internal static string CallbackName(Expression expression)
+         {
+             var literal = expression as ValueExpression;
+@@ -3982,13 +4074,19 @@ namespace STL.Compiler.Native
+             if (export.Length > 255) throw Invalid("export name too long.");
+             foreach (char c in export) if (c < 33 || c > 126) throw Invalid("export must be printable ASCII.");
+             var signature = new ForeignSignature { Alias = alias, Library = library, Export = export,
+-                Result = ParseKind(words[3], true), Parameters = new ForeignKind[args.Count - 4] };
++                Parameters = new ForeignKind[args.Count - 4], ParameterAggregateNames = new string[args.Count - 4] };
++            signature.Result = ParseAggregateKind(words[3], true, out signature.ResultAggregateName);
+             int bufferCount = 0;
+             for (int i = 0; i < signature.Parameters.Length; i++)
+             {
+-                signature.Parameters[i] = ParseKind(words[i + 4], false);
++                signature.Parameters[i] = ParseAggregateKind(words[i + 4], false, out signature.ParameterAggregateNames[i]);
+                 if (signature.Parameters[i].IsBuffer()) bufferCount++;
+             }
++            if (signature.HasAggregates)
++                foreach (ForeignKind parameter in signature.Parameters)
++                    if (parameter.IsBuffer() || parameter == ForeignKind.EnumCallback ||
++                        parameter == ForeignKind.DialogCallback || parameter == ForeignKind.WindowClass)
++                        throw Invalid("aggregate signatures cannot contain managed byte buffers or callback adapters.");
+             // Reject multiple buffers until aliasing (the same array passed twice)
+             // can preserve the exact pointer identity and in/out semantics.
+             if (bufferCount > 1) throw Invalid("at most one mutable byte buffer is supported per declaration.");
+@@ -4035,7 +4133,12 @@ namespace STL.Compiler.Native
+         {
+             if (!string.Equals(Library, other.Library, StringComparison.OrdinalIgnoreCase) || Export != other.Export ||
+                 Result != other.Result || Parameters.Length != other.Parameters.Length) return false;
+-            for (int i = 0; i < Parameters.Length; i++) if (Parameters[i] != other.Parameters[i]) return false;
++            if (Result == ForeignKind.Aggregate && ResultAggregateName != other.ResultAggregateName) return false;
++            for (int i = 0; i < Parameters.Length; i++)
++            {
++                if (Parameters[i] != other.Parameters[i]) return false;
++                if (Parameters[i] == ForeignKind.Aggregate && ParameterAggregateNames[i] != other.ParameterAggregateNames[i]) return false;
++            }
+             return true;
+         }
+     }
+@@ -4132,6 +4235,8 @@ namespace STL.Compiler.Native
+         internal static void Declare(FunctionalExpression call)
+         {
+             ForeignSignature signature = ForeignSignature.Parse(call);
++            if (signature.HasAggregates)
++                throw new Exception("STL extern: aggregate signatures require the Native x64 compiler.");
+             if (Array.IndexOf(signature.Parameters, ForeignKind.WindowClass) >= 0)
+                 throw new Exception("STL extern: windowclass is currently native EXE only; compile this program instead of running it in the editor.");
+             if (IntPtr.Size != 8 || Environment.OSVersion.Platform != PlatformID.Win32NT)
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 800bf2c..7cef17e 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -610,6 +610,41 @@ namespace STL.Compiler.Native
+             RaxToValue();
+         }
+ 
++        // Explicit bit slices within a checked unsigned scalar storage unit.
++        // All shifts are compile-time constants, with width=64 handled separately.
++        public void RawStructureBits(int field, int storage, int offset, int width, int value)
++        {
++            ulong mask = width == 64 ? ulong.MaxValue : (1UL << width) - 1;
++            if (value >= 0)
++            {
++                LoadSlot(value); ValueToRax();
++                CompareRaxConstant(mask);
++                RuntimeCheck(0x86, "structBitsWrite: value exceeds bit width");
++            }
++            LoadSlot(field); MachineLoad(storage, false, false); ValueToRax();
++            if (value < 0)
++            {
++                if (offset != 0) Emit(0x48, 0xC1, 0xE8, (byte)offset);
++                if (width < 64)
++                {
++                    Emit(0x49, 0xBA); Int64(unchecked((long)mask));
++                    Emit(0x4C, 0x21, 0xD0); // and rax,r10
++                }
++                RaxToValue();
++            }
++            else
++            {
++                Emit(0x49, 0xBA); Int64(unchecked((long)~(mask << offset)));
++                Emit(0x4C, 0x21, 0xD0);
++                LoadPointerRdx(value);
++                if (offset != 0) Emit(0x48, 0xC1, 0xE2, (byte)offset);
++                Emit(0x48, 0x09, 0xD0); // or rax,rdx
++                RaxToValue();
++                MachineStore(field, storage, false);
++                LoadSlot(value); // return the unshifted written value
++            }
++        }
++
+         private void MachineByteSwap(int width)
+         {
+             switch (width)
+@@ -1671,6 +1706,48 @@ namespace STL.Compiler.Native
+ 
+         // Convert arguments before loading any volatile ABI registers. Subsequent
+         // conversions can call the tracked allocator/CRT, so all words are rooted.
++        // The source must be a live tracked STL range. The small ABI values
++        // are loaded exactly once. Larger ones get private 16-byte aligned
++        // CRT copies (Win64 calloc alignment), not aliases of user memory.
++        public int PrepareForeignAggregate(int source, int size)
++        {
++            LoadInteger((ulong)size);
++            MachineMemoryCheck(source, false);
++            if (ForeignSignature.IsRegisterAggregate(size))
++            {
++                MachineLoad(size * 8, false, false);
++                int word = NewSlot(); StoreSlot(word); return word;
++            }
++            Emit(0xB9); Int32(1);
++            Emit(0xBA); Int32(size);
++            CallImport(PeWriter.CallocIat);
++            CheckRaxNonzero("extern: aggregate temporary allocation failed");
++            Emit(0xA8, 0x0F); RuntimeCheck(0x84, "extern: aggregate temporary alignment");
++            int copy = SaveRax();
++            LoadPointerRcx(copy); LoadPointerRdx(source);
++            Emit(0x41, 0xB8); Int32(size);
++            CallImport(PeWriter.MemmoveIat);
++            return copy;
++        }
++
++        public void ReleaseForeignAggregate(int copy)
++        {
++            LoadPointerRcx(copy); CallImport(PeWriter.FreeIat);
++        }
++
++        public int PrepareForeignAggregateResult(int size)
++        {
++            LoadInteger((ulong)size);
++            MachineAlloc();
++            if (!ForeignSignature.IsRegisterAggregate(size))
++            {
++                ValueToRax(); Emit(0xA8, 0x0F);
++                RuntimeCheck(0x84, "extern: aggregate result alignment");
++                RaxToValue();
++            }
++            int result = NewSlot(); StoreSlot(result); return result;
++        }
++
+         public int PrepareForeignArgument(ForeignKind kind, bool gdiHandle = false)
+         {
+             if (kind == ForeignKind.Utf16)
+@@ -2211,36 +2288,54 @@ namespace STL.Compiler.Native
+             Mark(done); EndFrame(false);
+         }
+ 
+-        public void ForeignCall(ForeignSignature signature, int[] slots, bool discardResult = false)
++        public void ForeignCall(ForeignSignature signature, int[] slots, bool discardResult = false, int aggregateResult = -1)
+         {
+-            // Win64 uses positional registers for the first four arguments.
+-            // Stack arguments 5..12 use the reserved outgoing area [rsp+32..88].
+-            // Copy them before loading any volatile argument registers.
+-            for (int i = 4; i < slots.Length; i++)
++            // A large returned record adds a hidden first ABI argument.
++            // All subsequent positions (including XMM choices and stack slots)
++            // shift by one. The existing 12-slot outgoing area remains bounded.
++            int shift = signature.HasHiddenAggregateResult ? 1 : 0;
++            int total = slots.Length + shift;
++            if (total > 12 || (signature.Result == ForeignKind.Aggregate && aggregateResult < 0))
++                throw new InvalidOperationException("Invalid aggregate ABI call.");
++            for (int i = 4; i < total; i++)
+             {
+-                Emit(0x48, 0x8B, 0x84, 0x24); Int32(slots[i]); // mov rax,[rsp+slot]
+-                Emit(0x48, 0x89, 0x84, 0x24); Int32(i * 8); // mov [rsp+8*i],rax
++                Emit(0x48, 0x8B, 0x84, 0x24); Int32(slots[i - shift]);
++                Emit(0x48, 0x89, 0x84, 0x24); Int32(i * 8);
+             }
+-            for (int i = 0; i < Math.Min(4, slots.Length); i++)
++            for (int i = 0; i < Math.Min(4, total); i++)
+             {
+-                if (signature.Parameters[i] == ForeignKind.F64 || signature.Parameters[i] == ForeignKind.F32 ||
+-                    signature.Parameters[i] == ForeignKind.TypedFloat64 || signature.Parameters[i] == ForeignKind.TypedFloat32)
++                if (i < shift) { LoadPointerRcx(aggregateResult); continue; }
++                int slot = slots[i - shift];
++                ForeignKind kind = signature.Parameters[i - shift];
++                if (kind == ForeignKind.F64 || kind == ForeignKind.F32 ||
++                    kind == ForeignKind.TypedFloat64 || kind == ForeignKind.TypedFloat32)
+                 {
+-                    Emit(signature.Parameters[i] == ForeignKind.F32 || signature.Parameters[i] == ForeignKind.TypedFloat32 ? (byte)0xF3 : (byte)0xF2,
+-                        0x0F, 0x10, (byte)(0x84 + i * 8), 0x24); Int32(slots[i]);
++                    Emit(kind == ForeignKind.F32 || kind == ForeignKind.TypedFloat32 ? (byte)0xF3 : (byte)0xF2,
++                        0x0F, 0x10, (byte)(0x84 + i * 8), 0x24); Int32(slot);
+                 }
+                 else
+                 {
+                     switch (i)
+                     {
+-                        case 0: LoadPointerRcx(slots[i]); break;
+-                        case 1: LoadPointerRdx(slots[i]); break;
+-                        case 2: LoadR8(slots[i]); break;
+-                        case 3: LoadR9(slots[i]); break;
++                        case 0: LoadPointerRcx(slot); break;
++                        case 1: LoadPointerRdx(slot); break;
++                        case 2: LoadR8(slot); break;
++                        case 3: LoadR9(slot); break;
+                     }
+                 }
+             }
+             CallImport(signature.IatOffset);
++            if (signature.Result == ForeignKind.Aggregate)
++            {
++                if (shift == 0)
++                {
++                    RaxToValue();
++                    MachineStore(aggregateResult, signature.ResultAggregateSize * 8, false);
++                }
++                else CheckRaxEqualsSlot(aggregateResult, "extern: aggregate return pointer mismatch");
++                LoadSlot(aggregateResult);
++                return;
++            }
+             if (discardResult)
+             {
+                 // The external call already happened; the caller can still copy back buffers.
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index 4ea3c0a..3deeeca 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -66,7 +66,7 @@ namespace STL.Editor
+         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+diff --git a/docs/STL-AGGREGATE-ABI.md b/docs/STL-AGGREGATE-ABI.md
+new file mode 100644
+index 0000000..fbfa4fb
+--- /dev/null
++++ b/docs/STL-AGGREGATE-ABI.md
+@@ -0,0 +1,97 @@
++# STL Native — aggregate ABI and bit slices (patch 17)
++
++Apply after patch 16. This extends the raw layouts introduced in patches
++14–16; it does not change ordinary managed structures or scalar externs.
++
++## Win64 DLL declarations
++
++Use the literal type descriptor `"struct:Schema"` in an extern declaration
++to pass or return a C-compatible raw record (struct or union) by value.
++
++```stl
++extern("transform" "example.dll" "transform" "struct:Pair" "struct:Pair")
++rawStruct("Pair" 0 "x" "uint64" 1 "y" "uint64" 1)
++p = structAlloc("Pair" 1)
++structWrite(p "Pair" "x" uint64 10)
++structWrite(p "Pair" "y" uint64 20)
++r = transform(p)
++writeln structRead(r "Pair" "x")
++memFree(r)
++memFree(p)
++```
++
++Here `example.dll` and its export are illustrative. For a real DLL, the
++schema must match the native declaration, including packing,
++alignment, nested members and total size. The compiler cannot inspect
++the C declaration or verify that the DLL obeys its declared ABI.
++
++- The actual STL argument is an exact uint64 address; the complete
++  record must fit inside a live tracked STL allocation.
++- 1-, 2-, 4- and 8-byte records use the integer argument slots and RAX
++  return register. Other sizes use an independent aligned copy for each
++  argument and, for a returned record, a hidden first result pointer.
++- Each by-value argument is snapshotted at evaluation time, before the
++  next argument evaluates; the private copy is released after the call.
++  This is a bytewise copy, not a recursive copy of pointer targets.
++- The returned STL value is a new manually owned, tracked uint64
++  address. Call memFree when finished. A standalone discarded aggregate
++  return is released automatically. Never free a DLL-owned pointer as
++  though it were an STL allocation.
++- The hidden result pointer counts toward the existing limit of 12 ABI
++  argument slots. Floating-point arguments use their shifted positions.
++- For a C function taking a pointer rather than a record by value,
++  continue to use `"ptr"` instead.
++
++Only Native Win64, C-compatible POD layouts and the ordinary fixed
++x64 calling convention are supported. Nontrivial C++ objects, vectorcall,
++variable-argument functions, managed buffer/callback adapters mixed
++with aggregates, custom alignment above the supported layout limit,
++and interpreter execution of aggregate externs are not supported.
++
++ABI reference:
++https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention
++
++## Explicit bit slices
++
++```stl
++rawStruct("Flags" 0 "word" "uint32" 1)
++p = structAlloc("Flags" 1)
++structBitsWrite(p "Flags" "word" 4 3 uint64 5)
++writeln structBitsRead(p "Flags" "word" 4 3)
++writeln structRead(p "Flags" "word")
++memFree(p)
++```
++
++Prints 5 and 80. The offset (zero is the least significant bit) and width
++are compile-time untyped integer literals. Storage must be a scalar
++uint8, uint16, uint32 or uint64, including a constant-indexed array field.
++Read and write return uint64. A value that does not fit the chosen bit
++width is rejected at runtime instead of being truncated. Other bits in the
++storage unit are preserved. Access validates the whole record against
++tracked memory. These are non-atomic unsigned bit slices; neither signed
++bitfield semantics nor automatic MSVC C bitfield packing is provided.
++
++## Regression tests
++
++From an x64 MSVC Developer Command Prompt, after a standard development
++build of STL:
++
++```powershell
++cl /nologo /O2 /LD /TC tests\NativeAggregateFixture.c /link /OUT:stlaggregatefixture.dll
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/NativeAggregateABISmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe -FixtureDll .\stlaggregatefixture.dll
++```
++
++The smoke suite requires Windows PowerShell 5.1 x64 and covers existing
++composite layouts and tracked memory, small and indirect aggregate values,
++mixed integer/floating-point calls, 12-slot calls, byte snapshots, lifetime
++and signature rejections, and bit-slice reads and writes.
++
++A separate portable check for Linux x86-64 with GCC is available:
++
++```bash
++python3 tests/verify_aggregate_abi.py
++```
++
++It tests isolated machine-code ABI and mask/shift sequences against a GCC
++ms_abi fixture; it does not compile STL or validate the complete generated
++PE. Full Windows integration tests still need to be run.
+diff --git a/docs/STL-COMPOSITE-LAYOUTS.md b/docs/STL-COMPOSITE-LAYOUTS.md
+index c40738b..e4e799c 100644
+--- a/docs/STL-COMPOSITE-LAYOUTS.md
++++ b/docs/STL-COMPOSITE-LAYOUTS.md
+@@ -100,8 +100,10 @@ memFree(p)
+ The caller must choose a correct schema, lifetime, ABI signature and buffer
+ length. `ptr` is not a distinct STL pointer value type and has no automatic
+ ownership tracking. Existing restricted DLL signatures are unchanged.
+-Passing or returning aggregates by value, C bitfields, custom alignment
+-larger than 8, flexible arrays and automatic marshalling remain unsupported.
++Patch 17 adds C-compatible by-value aggregates and explicit unsigned bit
++slices; see [aggregate ABI and bit slices](STL-AGGREGATE-ABI.md). Automatic
++C bitfield packing, custom alignment larger than 8, flexible arrays and
++automatic marshalling remain unsupported.
+ 
+ ## Regression
+ 
+diff --git a/tests/NativeAggregateABI.expected.txt b/tests/NativeAggregateABI.expected.txt
+new file mode 100644
+index 0000000..477433b
+--- /dev/null
++++ b/tests/NativeAggregateABI.expected.txt
+@@ -0,0 +1,26 @@
++0
++164
++1
++42331
++9
++7
++3
++3
++4
++18364758544493064720
++12
++24
++39
++30
++6
++22
++28
++67
++17
++50
++51
++50
++4
++4
++0
++0
+diff --git a/tests/NativeAggregateABI.stl b/tests/NativeAggregateABI.stl
+new file mode 100644
+index 0000000..1b6b2b3
+--- /dev/null
++++ b/tests/NativeAggregateABI.stl
+@@ -0,0 +1,87 @@
++extern("turn1" "stlaggregatefixture.dll" "turn1" "struct:A1" "struct:A1")
++extern("turn2" "stlaggregatefixture.dll" "turn2" "struct:A2" "struct:A2")
++extern("turn3" "stlaggregatefixture.dll" "turn3" "struct:A3" "struct:A3")
++extern("turn4" "stlaggregatefixture.dll" "turn4" "struct:A4" "struct:A4")
++extern("turn8" "stlaggregatefixture.dll" "turn8" "struct:A8" "struct:A8")
++extern("mix24" "stlaggregatefixture.dll" "mix24" "struct:A24" "struct:A24" "float64" "uint64" "float32" "struct:A2" "uint64")
++extern("snap" "stlaggregatefixture.dll" "snapshot24" "uint64" "struct:A24" "uint64")
++extern("mixed" "stlaggregatefixture.dll" "mixed" "uint64" "uint64" "float64" "struct:A3" "float32" "struct:A8" "uint64")
++extern("mix11" "stlaggregatefixture.dll" "mix11" "struct:A24" "float64" "uint64" "float32" "uint64" "uint64" "uint64" "uint64" "uint64" "uint64" "uint64" "struct:A2")
++extern("mix12" "stlaggregatefixture.dll" "mix12" "struct:A2" "uint64" "uint64" "uint64" "uint64" "uint64" "uint64" "uint64" "uint64" "uint64" "uint64" "uint64" "struct:A2")
++rawStruct("A1" 0 "v" "uint8" 1)
++rawStruct("A2" 0 "v" "uint16" 1)
++rawStruct("A3" 0 "bytes" "uint8" 3)
++rawStruct("A4" 0 "v" "float32" 1)
++rawUnion("A8" 0 "v" "uint64" 1 "d" "float64" 1)
++rawStruct("A24" 0 "x" "uint64" 1 "y" "uint64" 1 "z" "uint64" 1)
++writeln memLiveCount()
++a1 = structAlloc("A1" 1)
++structWrite(a1 "A1" "v" 1)
++r = turn1(a1)
++writeln structRead(r "A1" "v")
++writeln structRead(a1 "A1" "v")
++memFree(r)
++memFree(a1)
++a2 = structAlloc("A2" 1)
++structWrite(a2 "A2" "v" 1)
++r = turn2(a2)
++writeln structRead(r "A2" "v")
++memFree(r)
++a3 = structAlloc("A3" 1)
++structElemWrite(a3 "A3" "bytes" 0 3)
++structElemWrite(a3 "A3" "bytes" 1 7)
++structElemWrite(a3 "A3" "bytes" 2 9)
++r = turn3(a3)
++writeln structElemRead(r "A3" "bytes" 0)
++writeln structElemRead(r "A3" "bytes" 1)
++writeln structElemRead(r "A3" "bytes" 2)
++writeln structElemRead(a3 "A3" "bytes" 0)
++memFree(r)
++a4 = structAlloc("A4" 1)
++structWrite(a4 "A4" "v" float32 2.5)
++r = turn4(a4)
++writeln structRead(r "A4" "v")
++memFree(r)
++memFree(a4)
++a8 = structAlloc("A8" 1)
++structWrite(a8 "A8" "v" uint64 0)
++r = turn8(a8)
++writeln structRead(r "A8" "v")
++memFree(r)
++structWrite(a8 "A8" "v" uint64 10)
++a24 = structAlloc("A24" 1)
++structWrite(a24 "A24" "x" uint64 10)
++structWrite(a24 "A24" "y" uint64 20)
++structWrite(a24 "A24" "z" uint64 30)
++r = mix24(a24 float64 2 uint64 3 float32 4 a2 uint64 5)
++writeln structRead(r "A24" "x")
++writeln structRead(r "A24" "y")
++writeln structRead(r "A24" "z")
++memFree(r)
++writeln mixed(uint64 1 float64 2 a3 float32 4 a8 uint64 6)
++r = mix11(float64 1 uint64 2 float32 3 uint64 4 uint64 5 uint64 6 uint64 7 uint64 8 uint64 9 uint64 10 a2)
++writeln structRead(r "A24" "x")
++writeln structRead(r "A24" "y")
++writeln structRead(r "A24" "z")
++memFree(r)
++r = mix12(uint64 1 uint64 2 uint64 3 uint64 4 uint64 5 uint64 6 uint64 7 uint64 8 uint64 9 uint64 10 uint64 11 a2)
++writeln structRead(r "A2" "v")
++memFree(r)
++function change(address) {
++    structWrite(address "A24" "x" uint64 50)
++    return uint64 7
++}
++writeln snap(a24 change(a24))
++writeln structRead(a24 "A24" "x")
++writeln snap(a24 uint64 1)
++writeln structRead(a24 "A24" "x")
++writeln memLiveCount()
++mix24(a24 float64 2 uint64 3 float32 4 a2 uint64 5)
++turn2(a2)
++writeln memLiveCount()
++memFree(a2)
++memFree(a3)
++memFree(a8)
++memFree(a24)
++writeln memLiveCount()
++writeln memLiveBytes()
+diff --git a/tests/NativeAggregateABISmoke.ps1 b/tests/NativeAggregateABISmoke.ps1
+new file mode 100644
+index 0000000..bc849e9
+--- /dev/null
++++ b/tests/NativeAggregateABISmoke.ps1
+@@ -0,0 +1,90 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath,
++      [Parameter(Mandatory=$true)][string]$FixtureDll)
++$ErrorActionPreference = 'Stop'
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-aggregate-abi-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(10000)) { throw 'Native aggregate test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = $out.Result.Trim() -replace "`r`n","`n"
++        if ($p.ExitCode -ne $exitCode -or ($exitCode -eq 0 -and $actual -cne $expected) -or
++            ($exitCode -ne 0 -and !$actual.Contains($expected))) {
++            throw "Expected exit=$exitCode, output=$expected; got exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++function Test-Rejected([string]$bad) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $failed = $false
++    try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++    catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++        $failed = $true
++    }
++    if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
++}
++
++try {
++    Copy-Item -LiteralPath (Resolve-Path -LiteralPath $FixtureDll).Path -Destination (Join-Path $root 'stlaggregatefixture.dll')
++    foreach ($name in @('NativeAggregateABI','NativeRawBits','NativeCompositeLayouts','NativeTrackedMemory')) {
++        $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot ($name + '.stl'))
++        $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot ($name + '.expected.txt'))).Trim() -replace "`r`n","`n"
++        Test-Run $source $expected
++        Write-Host "PASS $name"
++    }
++    $schema = 'rawStruct("R" 0 "q" "uint64" 1)' + "`n"
++    Test-Run ($schema + 'p=structAlloc("R" 1) structBitsWrite(p "R" "q" 0 3 8)') 'value exceeds bit width' 2
++    Test-Run ($schema + 'p=memAlloc(4) writeln structBitsRead(p "R" "q" 0 1)') 'range exceeds allocation' 2
++    Test-Run ($schema + 'p=structAlloc("R" 1) memFree(p) writeln structBitsRead(p "R" "q" 0 1)') 'not in a live STL allocation' 2
++    $ffi = 'extern("f" "stlaggregatefixture.dll" "turn8" "struct:R" "struct:R")' + "`n" + $schema
++    Test-Run ($ffi + 'p=memAlloc(4) writeln f(p)') 'range exceeds allocation' 2
++    Test-Run ($ffi + 'p=structAlloc("R" 1) memFree(p) writeln f(p)') 'not in a live STL allocation' 2
++    foreach ($bad in @(
++        'extern("f" "stlaggregatefixture.dll" "turn8" "struct:Missing" "uint64")',
++        'extern("f" "stlaggregatefixture.dll" "turn8" "struct:" "uint64")',
++        ($ffi + 'writeln f(uint32 1)'),
++        ($ffi + 'writeln f("abc")'),
++        ($ffi + 'writeln f()'),
++        ('extern("f" "stlaggregatefixture.dll" "turn8" "struct:R" "outbytes")' + "`n" + $schema),
++        ('extern("f" "stlaggregatefixture.dll" "turn8" "struct:R") extern("f" "stlaggregatefixture.dll" "turn8" "struct:S")' + "`n" + $schema),
++        ('extern("f" "stlaggregatefixture.dll" "mix11" "struct:R" "uint64" "uint64" "uint64" "uint64" "uint64" "uint64" "uint64" "uint64" "uint64" "uint64" "uint64" "uint64") rawStruct("R" 0 "q" "uint64" 3)'),
++        ($schema + 'writeln structBitsRead(1 "R" "q" 64 1)'),
++        ($schema + 'writeln structBitsRead(1 "R" "q" 63 2)'),
++        ($schema + 'writeln structBitsRead(1 "R" "q" 0 0)'),
++        ($schema + 'o=1 writeln structBitsRead(1 "R" "q" o 1)'),
++        ('rawStruct("R" 0 "q" "int64" 1) writeln structBitsRead(1 "R" "q" 0 1)'),
++        ('rawStruct("R" 0 "q" "uint8" 2) writeln structBitsRead(1 "R" "q" 0 1)')
++    )) { Test-Rejected $bad }
++    $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@('extern("f" "stlaggregatefixture.dll" "turn8" "struct:R")',$root,'<main>',$false))
++    if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
++        throw 'Interpreter accepted native-only aggregate signature.'
++    }
++    Write-Host 'PASS signature, bounds, bit range and native-only rejection'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }
+diff --git a/tests/NativeAggregateFixture.c b/tests/NativeAggregateFixture.c
+new file mode 100644
+index 0000000..4a0d27b
+--- /dev/null
++++ b/tests/NativeAggregateFixture.c
+@@ -0,0 +1,46 @@
++/* C ABI fixture: build as x64 DLL with MSVC, or as a Linux shared object
++   with GCC for the independent ms_abi machine-code checks. */
++#include <stdint.h>
++#if defined(_WIN32)
++#define API __declspec(dllexport)
++#else
++#define API __attribute__((ms_abi, visibility("default")))
++#endif
++typedef struct { uint8_t v; } A1;
++typedef struct { uint16_t v; } A2;
++typedef struct { uint8_t bytes[3]; } A3;
++typedef struct { float v; } A4;
++typedef union { uint64_t v; double d; } A8;
++typedef struct { uint64_t x, y, z; } A24;
++
++API A1 turn1(A1 a) { a.v ^= UINT8_C(0xA5); return a; }
++API A2 turn2(A2 a) { a.v ^= UINT16_C(0xA55A); return a; }
++API A3 turn3(A3 a) {
++    uint8_t t = a.bytes[0]; a.bytes[0] = a.bytes[2]; a.bytes[2] = t; return a;
++}
++API A4 turn4(A4 a) { a.v += 1.5f; return a; }
++API A8 turn8(A8 a) { a.v ^= UINT64_C(0xFEDCBA9876543210); return a; }
++
++API A24 mix24(A24 a, double b, uint64_t c, float d, A2 e, uint64_t f) {
++    A24 result = { a.x + (uint64_t)b, a.y + c + e.v, a.z + (uint64_t)d + f };
++    return result;
++}
++/* Explicitly force a write to the callee's value copy. */
++API uint64_t snapshot24(A24 a, uint64_t b) {
++    volatile A24 *p = &a;
++    uint64_t old = p->x;
++    p->x = 777;
++    return old + b;
++}
++API uint64_t mixed(uint64_t a, double b, A3 c, float d, A8 e, uint64_t f) {
++    return a + (uint64_t)b + c.bytes[1] + (uint64_t)d + e.v + f;
++}
++API A24 mix11(double a, uint64_t b, float c, uint64_t d, uint64_t e,
++    uint64_t f, uint64_t g, uint64_t h, uint64_t i, uint64_t j, A2 k) {
++    A24 v = { (uint64_t)a + b + (uint64_t)c, d + e + f + g, h + i + j + k.v };
++    return v;
++}
++API A2 mix12(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e,
++    uint64_t f, uint64_t g, uint64_t h, uint64_t i, uint64_t j, uint64_t k, A2 l) {
++    A2 v = { (uint16_t)(a+b+c+d+e+f+g+h+i+j+k+l.v) }; return v;
++}
+diff --git a/tests/NativeRawBits.expected.txt b/tests/NativeRawBits.expected.txt
+new file mode 100644
+index 0000000..7d898c9
+--- /dev/null
++++ b/tests/NativeRawBits.expected.txt
+@@ -0,0 +1,21 @@
++0
++227
++5
++5
++247
++1
++511
++65408
++4294967295
++4294967295
++18446744073709551615
++18446744073709551615
++0
++9223372036854775807
++0
++9223372036854775807
++0
++6
++6
++0
++0
+diff --git a/tests/NativeRawBits.stl b/tests/NativeRawBits.stl
+new file mode 100644
+index 0000000..c4eaa9c
+--- /dev/null
++++ b/tests/NativeRawBits.stl
+@@ -0,0 +1,29 @@
++rawStruct("Bits" 1 "b" "uint8" 1 "w" "uint16" 1 "d" "uint32" 1 "q" "uint64" 1)
++p = structAlloc("Bits" 2)
++structWrite(p "Bits" "b" uint8 255)
++writeln structBitsWrite(p "Bits" "b" 2 3 0)
++writeln structRead(p "Bits" "b")
++writeln structBitsWrite(p "Bits" "b" 2 3 5)
++writeln structBitsRead(p "Bits" "b" 2 3)
++writeln structRead(p "Bits" "b")
++writeln structBitsRead(p "Bits" "b" 7 1)
++writeln structBitsWrite(p "Bits" "w" 7 9 511)
++writeln structRead(p "Bits" "w")
++writeln structBitsWrite(p "Bits" "d" 0 32 uint64 4294967295)
++writeln structBitsRead(p "Bits" "d" 0 32)
++writeln structBitsWrite(p "Bits" "q" 0 64 uint64 18446744073709551615)
++writeln structBitsRead(p "Bits" "q" 0 64)
++writeln structBitsWrite(p "Bits" "q" 63 1 0)
++writeln structRead(p "Bits" "q")
++writeln structBitsRead(p "Bits" "q" 63 1)
++writeln structBitsRead(p "Bits" "q" 0 63)
++r = structCheckedAt(p "Bits" 1)
++writeln structBitsRead(r "Bits" "b" 0 8)
++memFree(p)
++rawStruct("Nested" 0 "blocks" "Bits" 2)
++p = structAlloc("Nested" 1)
++writeln structBitsWrite(p "Nested" "blocks[1].b" 1 3 6)
++writeln structBitsRead(p "Nested" "blocks[1].b" 1 3)
++writeln structRead(p "Nested" "blocks[0].b")
++memFree(p)
++writeln memLiveCount()
+diff --git a/tests/verify_aggregate_abi.py b/tests/verify_aggregate_abi.py
+new file mode 100644
+index 0000000..7442030
+--- /dev/null
++++ b/tests/verify_aggregate_abi.py
+@@ -0,0 +1,122 @@
++"""Linux x86_64 independent Win64 ABI and bit-slice machine-code tests.
++
++Compiles the portable C fixture with GCC ms_abi and executes isolated call
++shims mirroring the emitter's register/stack MOV instructions. No C# compiler
++or Windows PE is built. Requires GCC, Python 3 and x64 Linux.
++"""
++import ctypes as C
++import mmap
++import pathlib
++import platform
++import random
++import struct
++import subprocess
++import tempfile
++
++if platform.machine().lower() not in ('x86_64','amd64') or platform.system()!='Linux':
++    raise SystemExit('Requires Linux x64')
++R = random.Random(17)
++MASK = (1 << 64) - 1
++checks = 0
++def run(b, argtypes=(), args=()):
++    with mmap.mmap(-1,len(b),prot=mmap.PROT_READ|mmap.PROT_WRITE|mmap.PROT_EXEC) as m:
++        m.write(b)
++        f=C.CFUNCTYPE(C.c_uint64,*argtypes)(C.addressof(C.c_char.from_buffer(m)))
++        result=f(*args)
++        del f
++        return result
++def w32(n): return struct.pack('<I',n)
++def w64(n): return struct.pack('<Q',n & MASK)
++def float_word(n, single=False):
++    return int.from_bytes(struct.pack('<f' if single else '<d', n), 'little')
++def aligned(data):
++    buf=C.create_string_buffer(len(data)+15)
++    addr=(C.addressof(buf)+15)&~15
++    C.memmove(addr,data,len(data))
++    return buf,addr
++def call_ms(lib,name,arguments,return_size=0):
++    """arguments are prepared ABI words; type g/f/d. Large aggregates are
++    supplied as private aligned pointers, just as in the emitter."""
++    hidden = bool(return_size and return_size not in (1,2,4,8))
++    keep=None
++    if hidden:
++        keep,out=aligned(bytes(return_size))
++        arguments=[('g',out)]+arguments
++    assert len(arguments)<=12
++    # RSP aligned at call, first 96 bytes for 12 Win64 argument slots.
++    b=bytearray(bytes.fromhex('48 81 ec')+w32(248))
++    for i,(_,value) in enumerate(arguments):
++        b+=bytes.fromhex('48 b8')+w64(value)+bytes.fromhex('48 89 84 24')+w32(112+8*i)
++    for i in range(4,len(arguments)):
++        b+=bytes.fromhex('48 8b 84 24')+w32(112+8*i)+bytes.fromhex('48 89 84 24')+w32(8*i)
++    for i,(kind,_) in enumerate(arguments[:4]):
++        slot=112+8*i
++        if kind=='g':
++            b+=bytes.fromhex(['48 8b 8c 24','48 8b 94 24','4c 8b 84 24','4c 8b 8c 24'][i])+w32(slot)
++        else:
++            b+=bytes([0xf3 if kind=='f' else 0xf2,0x0f,0x10,0x84+8*i,0x24])+w32(slot)
++    b+=bytes.fromhex('48 b8')+w64(C.cast(getattr(lib,name),C.c_void_p).value)+bytes.fromhex('ff d0')
++    b+=bytes.fromhex('48 81 c4')+w32(248)+bytes.fromhex('c3')
++    result=run(b)
++    if hidden:
++        assert result==out
++        return C.string_at(out,return_size)
++    return result & ((1 << (return_size*8))-1) if return_size else result
++
++with tempfile.TemporaryDirectory() as d:
++    so=pathlib.Path(d)/'fixture.so'
++    src=pathlib.Path(__file__).with_name('NativeAggregateFixture.c')
++    subprocess.run(['gcc','-shared','-fPIC','-O2','-Wall','-Wextra','-Werror',str(src),'-o',str(so)],check=True)
++    lib=C.CDLL(str(so))
++    for _ in range(1000):
++        x=R.getrandbits(8)
++        assert call_ms(lib,'turn1',[('g',x)],1)==(x^0xa5); checks+=1
++        x=R.getrandbits(16)
++        assert call_ms(lib,'turn2',[('g',x)],2)==(x^0xa55a); checks+=1
++        x=R.getrandbits(64)
++        assert call_ms(lib,'turn8',[('g',x)],8)==(x^0xfedcba9876543210); checks+=1
++        x=R.randrange(1000)/2
++        assert call_ms(lib,'turn4',[('g',float_word(x,True))],4)==float_word(x+1.5,True); checks+=1
++        data=bytes(R.randrange(256) for _ in range(3)); keep,p=aligned(data)
++        assert call_ms(lib,'turn3',[('g',p)],3)==data[::-1]; checks+=1
++        x,y,z=(R.randrange(10000) for _ in range(3))
++        keep2,q=aligned(struct.pack('<QQQ',x,y,z))
++        b,c,d,e,f=(R.randrange(1000) for _ in range(5))
++        args=[('g',q),('d',float_word(b)),('g',c),('f',float_word(d,True)),('g',e),('g',f)]
++        assert struct.unpack('<QQQ',call_ms(lib,'mix24',args,24))==(x+b,y+c+e,z+d+f); checks+=1
++        assert call_ms(lib,'snapshot24',[('g',q),('g',c)])==x+c; checks+=1
++        # Snapshot helper deliberately writes its value-copy, so use a new copy
++        # for calls requiring the original value (the STL emitter does this).
++        assert call_ms(lib,'mixed',[('g',x),('d',float_word(b)),('g',p),('f',float_word(d,True)),('g',e),('g',f)])==x+b+data[1]+d+e+f; checks+=1
++        v=[R.randrange(1000) for _ in range(11)]
++        args=[('d',float_word(v[0])),('g',v[1]),('f',float_word(v[2],True))]+[('g',n) for n in v[3:]]
++        assert struct.unpack('<QQQ',call_ms(lib,'mix11',args,24))==(sum(v[:3]),sum(v[3:7]),sum(v[7:])); checks+=1
++        vals=[R.randrange(1000) for _ in range(12)]
++        assert call_ms(lib,'mix12',[('g',n) for n in vals],2)==sum(vals); checks+=1
++
++# Isolated bit read/RMW instructions, with byte guards around each storage unit.
++loads={8:'0f b6 07',16:'0f b7 07',32:'8b 07',64:'48 8b 07'}
++stores={8:'88 07',16:'66 89 07',32:'89 07',64:'48 89 07'}
++for storage in (8,16,32,64):
++    n=storage//8
++    for offset in range(storage):
++        for width in range(1,storage-offset+1):
++            mask=(1<<width)-1
++            # Source memory in RDI, new value in RSI. Match emitter mask/shifts.
++            load=bytes.fromhex(loads[storage])
++            read=load
++            if offset: read+=bytes([0x48,0xc1,0xe8,offset])
++            if width<64: read+=bytes.fromhex('49 ba')+w64(mask)+bytes.fromhex('4c 21 d0')
++            read+=b'\xc3'
++            write=load+bytes.fromhex('49 ba')+w64(~(mask<<offset))+bytes.fromhex('4c 21 d0 48 89 f2')
++            if offset: write+=bytes([0x48,0xc1,0xe2,offset])
++            write+=bytes.fromhex('48 09 d0')+bytes.fromhex(stores[storage])+bytes.fromhex('48 89 f0 c3')
++            old=R.getrandbits(storage); value=R.getrandbits(width)
++            data=C.create_string_buffer(b'\xaa'+old.to_bytes(n,'little')+b'\xbb')
++            addr=C.addressof(data)+1
++            assert run(read,(C.c_uint64,),(addr,))==(old>>offset)&mask
++            assert run(write,(C.c_uint64,C.c_uint64),(addr,value))==value
++            expected=(old&~(mask<<offset))|(value<<offset)
++            assert C.string_at(addr-1,n+2)==b'\xaa'+expected.to_bytes(n,'little')+b'\xbb'
++            checks+=3
++print(f'PASS {checks} isolated Win64 ABI and bit-slice machine-code checks')
