@@ -1,0 +1,48 @@
+diff --git a/tests/roadmap/type_invalid_assignment.stl b/tests/roadmap/type_invalid_assignment.stl
+new file mode 100644
+index 0000000..5a639c2
+--- /dev/null
++++ b/tests/roadmap/type_invalid_assignment.stl
+@@ -0,0 +1,3 @@
++a = int8 10
++a = 5000000
++writeln a
+diff --git a/tests/roadmap/type_invalid_cross_assignment.stl b/tests/roadmap/type_invalid_cross_assignment.stl
+new file mode 100644
+index 0000000..c0961db
+--- /dev/null
++++ b/tests/roadmap/type_invalid_cross_assignment.stl
+@@ -0,0 +1,4 @@
++a = int8 10
++b = int64 5000000
++a = b
++writeln a
+diff --git a/tests/roadmap/type_overflow.stl b/tests/roadmap/type_overflow.stl
+new file mode 100644
+index 0000000..35bde71
+--- /dev/null
++++ b/tests/roadmap/type_overflow.stl
+@@ -0,0 +1,3 @@
++a = int8 127
++a += int8 1
++writeln a
+diff --git a/tests/roadmap/type_valid.expected.txt b/tests/roadmap/type_valid.expected.txt
+new file mode 100644
+index 0000000..a062441
+--- /dev/null
++++ b/tests/roadmap/type_valid.expected.txt
+@@ -0,0 +1,2 @@
++5000000
++5000100
+diff --git a/tests/roadmap/type_valid.stl b/tests/roadmap/type_valid.stl
+new file mode 100644
+index 0000000..51afe7a
+--- /dev/null
++++ b/tests/roadmap/type_valid.stl
+@@ -0,0 +1,6 @@
++a = int8 10
++a = int64 5000000
++writeln a
++b = int32 5000000
++b += int8 100
++writeln b

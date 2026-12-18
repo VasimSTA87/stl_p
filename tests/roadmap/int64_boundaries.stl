@@ -1,0 +1,6 @@
+a = int64 9223372036854775807
+b = int64 9223372036854775806
+writeln a - b
+c = uint64 0
+d = uint64 1
+writeln c + d

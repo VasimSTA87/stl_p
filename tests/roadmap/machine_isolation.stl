@@ -1,0 +1,14 @@
+function registerLocal(n) {
+    :eax = n
+    :eax + 1
+    return :eax
+}
+:eax = 42
+writeln registerLocal(9)
+writeln :eax
+writeln asm64(6) { :rax * 7 }
+writeln :eax
+:rax = uint64 18446744073709551615
+:eax = 12
+writeln :rax
+writeln asm64(99) { :r12 = :rax :r12 spill 0 :r12 = 3 :r15 restore 0 :rax = :r15 :rax + :r12 }

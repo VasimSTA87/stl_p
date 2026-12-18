@@ -32,6 +32,62 @@ namespace STL.Compiler.Native
         private readonly Label heapAllocate = new Label();
         private readonly Label heapCollect = new Label();
         private readonly Label utf8Convert = new Label();
+        private readonly Label rawAllocate = new Label();
+        private readonly Label rawReallocate = new Label();
+        private readonly Label rawFree = new Label();
+        private readonly Label rawFind = new Label();
+        private int rawTracker = -1;
+
+        // Three independent static words: list head, live payload bytes, count.
+        // The actual 24-byte metadata nodes are separate CRT allocations.
+        private int RawTracker()
+        {
+            if (rawTracker < 0) rawTracker = ReserveData(new byte[24], 8);
+            return rawTracker;
+        }
+        // Owner-thread-only registry for dedicated native workers. Stable
+        // slots live in PE data, not a stack frame, GC object or manual heap.
+        // Header: owner DWORD (offset 0), next token (8), live count (16).
+        // Each 64-byte slot: four arguments (0..31), result (32), token (40),
+        // Win32 thread handle (48), reserved (56). Only the worker writes result.
+        private const int ThreadCapacity = 64, ThreadSlotSize = 64, ThreadHeaderSize = 32;
+        private readonly Label threadFind = new Label();
+        private readonly Label threadJoinSlot = new Label();
+        private readonly Label threadJoinAll = new Label();
+        private int threadRegistry = -1;
+        private bool nativeThreadFrame;
+        private ForeignSignature threadStdHandle, threadWriteFile, threadExitProcess;
+        private readonly Dictionary<string, int> threadRuntimeMessages = new Dictionary<string, int>(StringComparer.Ordinal);
+
+        public void ConfigureNativeThreadFailure(ForeignSignature stdHandle, ForeignSignature write, ForeignSignature exit)
+        {
+            threadStdHandle = stdHandle; threadWriteFile = write; threadExitProcess = exit;
+        }
+
+        private int ThreadRegistry()
+        {
+            if (threadRegistry < 0)
+                threadRegistry = ReserveData(new byte[ThreadHeaderSize + ThreadCapacity * ThreadSlotSize], 16);
+            return threadRegistry;
+        }
+
+        // Synchronization records are stable while any dedicated worker
+        // remains unjoined. The top token bits 10 separate them from threads/sockets.
+        // Header: low-62-bit sequence, live count. Slot: token, handle, kind,
+        // reserved (32 bytes), with kind 1=event, 2=semaphore, 3=mutex.
+        private const int SyncCapacity = 64, SyncSlotSize = 32, SyncHeaderSize = 16;
+        private int syncRegistry = -1;
+        private readonly Label syncFind = new Label();
+        private readonly Label syncCloseSlot = new Label();
+        private readonly Label syncCloseAll = new Label();
+
+        private int SyncRegistry()
+        {
+            if (syncRegistry < 0)
+                syncRegistry = ReserveData(new byte[SyncHeaderSize + SyncCapacity * SyncSlotSize], 16);
+            return syncRegistry;
+        }
+
         private const int SlotBase = 112; // 12 outgoing ABI slots + 16-byte root frame header
         private readonly List<Frame> frames = new List<Frame>();
         internal int ForeignIatStart { get; private set; }
@@ -166,7 +222,7 @@ namespace STL.Compiler.Native
 
         public X64Emitter() { BeginFrame(); }
 
-        public void BeginFrame(bool roots = true)
+        public void BeginFrame(bool roots = true, bool nativeThread = false)
         {
             if (frameStart >= 0) throw new InvalidOperationException("Previous frame is open.");
             frameStart = code.Count;
@@ -176,6 +232,7 @@ namespace STL.Compiler.Native
             packedLocals.Clear(); packedReferences.Clear();
             packedBytes = 0; flagByte = 0; nextFlagBit = 8;
             registerFrame = roots;
+            nativeThreadFrame = nativeThread;
             Emit(0x48, 0x81, 0xEC); // sub rsp, imm32
             Int32(0);
             if (roots)
@@ -366,25 +423,213 @@ namespace STL.Compiler.Native
         public void MachineAlloc()
         {
             ValueToRax();
-            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "memAlloc: zero size");
+            CheckRaxNonzero("memAlloc: zero size");
             CompareRaxConstant(64UL * 1024 * 1024);
             RuntimeCheck(0x86, "memAlloc: size exceeds 64 MiB");
-            Emit(0x48, 0x89, 0xC2); // mov rdx,rax
-            Emit(0xB9); Int32(1);   // mov ecx,1
-            CallImport(PeWriter.CallocIat);
-            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "memAlloc: allocation failed");
+            RawTracker();
+            Emit(0x48, 0x89, 0xC1); // rcx=size
+            CallRaw(rawAllocate);
             RaxToValue();
+        }
+
+        public void MachineRealloc(int addressSlot)
+        {
+            ValueToRax();
+            CheckRaxNonzero("memRealloc: zero size");
+            CompareRaxConstant(64UL * 1024 * 1024);
+            RuntimeCheck(0x86, "memRealloc: size exceeds 64 MiB");
+            RawTracker();
+            Emit(0x48, 0x89, 0xC2); // rdx=new size
+            LoadPointerRcx(addressSlot);
+            CallRaw(rawReallocate);
+            RaxToValue();
+        }
+
+        public void MachineClone(int addressSlot)
+        {
+            // Validate source and count before allocating.
+            ValueToRax();
+            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "memClone: zero size");
+            CompareRaxConstant(64UL * 1024 * 1024);
+            RuntimeCheck(0x86, "memClone: size exceeds 64 MiB");
+            int count = SaveRax();
+            CheckBinaryBuffer(addressSlot, count, "memClone");
+            LoadSlot(count); MachineAlloc();
+            int destination = NewSlot(); StoreSlot(destination);
+            LoadSlot(count); MachineCopy(destination, addressSlot);
+        }
+
+        public void MachinePointerIndex(int address, int index)
+        {
+            ValueToRax(); // stride
+            Emit(0x4C, 0x8B, 0x94, 0x24); Int32(index); // mov r10,[rsp+index]
+            Emit(0x49, 0xF7, 0xE2); // mul r10 -> rdx:rax
+            Emit(0x48, 0x85, 0xD2); RuntimeCheck(0x84, "ptrIndex: multiplication overflow");
+            Emit(0x48, 0x03, 0x84, 0x24); Int32(address); // add rax,[rsp+address]
+            RuntimeCheck(0x83, "ptrIndex: address overflow"); // jnc
+            RaxToValue();
+        }
+
+        public void RawStructureAlloc(int size)
+        {
+            ValueToRax();
+            CheckRaxNonzero("structAlloc: zero record count");
+            CompareRaxConstant((64UL * 1024 * 1024) / (ulong)size);
+            RuntimeCheck(0x86, "structAlloc: allocation exceeds 64 MiB");
+            Emit(0x48, 0x69, 0xC0); Int32(size); // mul bounded count by stride
+            RaxToValue();
+            MachineAlloc();
+        }
+
+        public void RequireRawStructureBase()
+        {
+            ValueToRax();
+            CheckRaxNonzero("raw structure: null address");
+        }
+
+        public void RawStructureAddress(int offset, int size)
+        {
+            ValueToRax();
+            CheckRaxNonzero("raw structure: null address");
+            if (offset != 0)
+            {
+                Emit(0x48, 0x05); Int32(offset); // add rax,offset
+                RuntimeCheck(0x83, "raw structure: field address overflow");
+            }
+            if (size > 1)
+            {
+                // Check the last byte without changing the returned pointer.
+                Emit(0x48, 0x89, 0xC2); // mov rdx,rax
+                Emit(0x48, 0x81, 0xC2); Int32(size - 1);
+                RuntimeCheck(0x83, "raw structure: address range overflow");
+            }
+            RaxToValue();
+        }
+
+        public void CheckRawElementIndex(int count)
+        {
+            ValueToRax();
+            CompareRaxConstant((ulong)count);
+            RuntimeCheck(0x82, "raw structure: element index out of bounds"); // jb, unsigned
+        }
+
+        public void RawStructureRead(int tag)
+        {
+            ValueToRax();
+            if (tag == 4)
+            {
+                Emit(0x0F, 0xB6, 0x00); // uint1 is a full byte in structs
+                CompareRaxConstant(1);
+                RuntimeCheck(0x86, "structRead: invalid uint1 byte");
+                RaxToValue();
+            }
+            else ReadPackedElement(tag);
+        }
+
+        public void RawStructureWrite(int field, int tag)
+        {
+            // Float encoders may change XMM0; return the original converted value.
+            if (tag == 4) { MachineStore(field, 8, false); return; }
+            int value = NewSlot(); StoreSlot(value);
+            Emit(0x48, 0x8B, 0x84, 0x24); Int32(field);
+            WritePackedElement(tag);
+            LoadSlot(value);
         }
 
         public void MachineFree()
         {
+            RawTracker();
             ValueToRax();
-            Emit(0x48, 0x89, 0xC1); // mov rcx,rax
-            CallImport(PeWriter.FreeIat);
+            Emit(0x48, 0x89, 0xC1);
+            CallRaw(rawFree);
             LoadNumber(0);
         }
 
-        public void MachineLoad(int width)
+        public void MachineMemoryStats(bool count)
+        {
+            Emit(0x48, 0x8B, 0x05); DataReference(RawTracker() + (count ? 16 : 8));
+            RaxToValue();
+        }
+
+        // Base/size/remaining return zero for untracked addresses. Interior
+        // addresses are accepted; one-past-end is not an owned byte.
+        public void MachineMemoryQuery(string name)
+        {
+            RawTracker(); ValueToRax();
+            Emit(0x48, 0x89, 0xC1); CallRaw(rawFind);
+            var done = new Label();
+            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, done);
+            if (name == "memBase") Emit(0x48, 0x8B, 0x40, 0x08);
+            else
+            {
+                Emit(0x48, 0x8B, 0x40, 0x10);
+                if (name == "memRemaining") Emit(0x48, 0x29, 0xD0);
+            }
+            Mark(done); RaxToValue();
+        }
+
+        public void MachineMemoryCheck(int address, bool predicate)
+        {
+            RawTracker();
+            int count = NewSlot(); StoreSlot(count);
+            LoadPointerRcx(address); CallRaw(rawFind);
+            var done = new Label();
+            if (predicate)
+            {
+                // On miss RAX is already zero.
+                Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, done);
+            }
+            else CheckRaxNonzero("memCheck: address not in a live STL allocation");
+            Emit(0x48, 0x8B, 0x40, 0x10); // size
+            Emit(0x48, 0x29, 0xD0); // remaining=size-offset
+            Emit(0x48, 0x3B, 0x84, 0x24); Int32(count);
+            if (predicate)
+            {
+                Emit(0x0F, 0x93, 0xC0, 0x0F, 0xB6, 0xC0); // setae; movzx
+                Mark(done); RaxToValue();
+            }
+            else
+            {
+                RuntimeCheck(0x83, "memCheck: range exceeds allocation");
+                LoadSlot(address);
+            }
+        }
+
+        // Check that offset + nonempty length fits the SAME allocation as
+        // the incoming address, not merely any allocation at the result.
+        public void MachineMemorySlice(int address, int offset, int count)
+        {
+            RawTracker();
+            LoadSlot(count); ValueToRax();
+            CheckRaxNonzero("memSlice: zero length");
+            LoadPointerRcx(address); CallRaw(rawFind);
+            CheckRaxNonzero("memSlice: address not in a live STL allocation");
+            Emit(0x48, 0x8B, 0x40, 0x10);
+            Emit(0x48, 0x29, 0xD0); // remaining
+            Emit(0x48, 0x3B, 0x84, 0x24); Int32(offset);
+            RuntimeCheck(0x83, "memSlice: offset outside allocation");
+            Emit(0x48, 0x2B, 0x84, 0x24); Int32(offset);
+            Emit(0x48, 0x3B, 0x84, 0x24); Int32(count);
+            RuntimeCheck(0x83, "memSlice: range exceeds allocation");
+            // The byte range is now known to be within one live allocation.
+            LoadSlot(address); ValueToRax();
+            Emit(0x48, 0x03, 0x84, 0x24); Int32(offset);
+            RuntimeCheck(0x83, "memSlice: address overflow");
+            RaxToValue();
+        }
+
+        public void MachineCheckedPointerIndex(int address, int index)
+        {
+            int stride = NewSlot(); StoreSlot(stride);
+            ValueToRax(); CheckRaxNonzero("ptrCheckedIndex: zero stride");
+            Emit(0x48, 0xF7, 0xA4, 0x24); Int32(index); // mul qword [rsp+index]
+            Emit(0x48, 0x85, 0xD2);
+            RuntimeCheck(0x84, "ptrCheckedIndex: multiplication overflow");
+            int offset = SaveRax();
+            MachineMemorySlice(address, offset, stride);
+        }
+
+        public void MachineLoad(int width, bool signed, bool bigEndian)
         {
             ValueToRax();
             Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "memLoad: null address");
@@ -396,14 +641,229 @@ namespace STL.Compiler.Native
                 case 64: Emit(0x48, 0x8B, 0x00); break;
                 default: throw new InvalidOperationException("Invalid machine width.");
             }
+            if (bigEndian) MachineByteSwap(width);
+            if (signed)
+            {
+                switch (width)
+                {
+                    case 8: Emit(0x48, 0x0F, 0xBE, 0xC0); break; // movsx rax,al
+                    case 16: Emit(0x48, 0x0F, 0xBF, 0xC0); break;
+                    case 32: Emit(0x48, 0x63, 0xC0); break; // movsxd rax,eax
+                }
+            }
             RaxToValue();
         }
 
-        public void MachineStore(int addressSlot, int width)
+        // Explicit bit slices within a checked unsigned scalar storage unit.
+        // All shifts are compile-time constants, with width=64 handled separately.
+        public void RawStructureBits(int field, int storage, int offset, int width, int value)
+        {
+            ulong mask = width == 64 ? ulong.MaxValue : (1UL << width) - 1;
+            if (value >= 0)
+            {
+                LoadSlot(value); ValueToRax();
+                CompareRaxConstant(mask);
+                RuntimeCheck(0x86, "structBitsWrite: value exceeds bit width");
+            }
+            LoadSlot(field); MachineLoad(storage, false, false); ValueToRax();
+            if (value < 0)
+            {
+                if (offset != 0) Emit(0x48, 0xC1, 0xE8, (byte)offset);
+                if (width < 64)
+                {
+                    Emit(0x49, 0xBA); Int64(unchecked((long)mask));
+                    Emit(0x4C, 0x21, 0xD0); // and rax,r10
+                }
+                RaxToValue();
+            }
+            else
+            {
+                Emit(0x49, 0xBA); Int64(unchecked((long)~(mask << offset)));
+                Emit(0x4C, 0x21, 0xD0);
+                LoadPointerRdx(value);
+                if (offset != 0) Emit(0x48, 0xC1, 0xE2, (byte)offset);
+                Emit(0x48, 0x09, 0xD0); // or rax,rdx
+                RaxToValue();
+                MachineStore(field, storage, false);
+                LoadSlot(value); // return the unshifted written value
+            }
+        }
+
+        // Width-specific integer instructions use DL/DX/EDX/RDX and AL/AX/
+        // EAX/RAX. Atomic instructions operate on normal, cacheable memory only.
+        private void FixedWordPrefix(int width, bool locked = false)
+        {
+            if (locked) Emit(0xF0);
+            if (width == 16) Emit(0x66);
+            else if (width == 64) Emit(0x48);
+        }
+
+        private void ZeroExtendWordRax(int width)
+        {
+            switch (width)
+            {
+                case 8: Emit(0x0F, 0xB6, 0xC0); break; // movzx eax,al
+                case 16: Emit(0x0F, 0xB7, 0xC0); break; // movzx eax,ax
+                case 32: Emit(0x89, 0xC0); break; // mov eax,eax
+                case 64: break;
+                default: throw new InvalidOperationException("Invalid word width.");
+            }
+        }
+
+        private void AtomicReadRax(int width)
+        {
+            switch (width)
+            {
+                case 8: Emit(0x0F, 0xB6, 0x01); break;
+                case 16: Emit(0x0F, 0xB7, 0x01); break;
+                case 32: Emit(0x8B, 0x01); break;
+                case 64: Emit(0x48, 0x8B, 0x01); break;
+                default: throw new InvalidOperationException("Invalid atomic width.");
+            }
+        }
+
+        private void AtomicCompareExchangeRdx(int width)
+        {
+            FixedWordPrefix(width, true);
+            Emit(0x0F, width == 8 ? (byte)0xB0 : (byte)0xB1, 0x11); // lock cmpxchg [rcx],rdx
+        }
+
+        public void MachineSynchronization(bool fence)
+        {
+            if (fence) Emit(0x0F, 0xAE, 0xF0); // mfence
+            else Emit(0xF3, 0x90); // pause (spin-loop hint)
+            LoadInteger(0);
+        }
+
+        public void MachineAtomic(string operation, int width, int address, int first, int second)
+        {
+            LoadPointerRcx(address);
+            Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, "atomic: null address");
+            if (width > 8)
+            {
+                Emit(0xF6, 0xC1, (byte)(width / 8 - 1)); // test cl, alignment mask
+                RuntimeCheck(0x84, "atomic: misaligned address");
+            }
+            // These operations intentionally do not consult the main-thread
+            // manual-heap registry. A live, naturally aligned word is required.
+            if (operation == "atomicLoad")
+            {
+                Emit(0x0F, 0xAE, 0xF0); // full fence before and after an aligned load
+                AtomicReadRax(width);
+                Emit(0x0F, 0xAE, 0xF0);
+            }
+            else if (operation == "atomicCompareExchange")
+            {
+                LoadSlot(first); ValueToRax(); // expected
+                LoadPointerRdx(second); // replacement
+                AtomicCompareExchangeRdx(width);
+            }
+            else if (operation == "atomicStore" || operation == "atomicExchange")
+            {
+                LoadPointerRdx(first);
+                FixedWordPrefix(width);
+                Emit(width == 8 ? (byte)0x86 : (byte)0x87, 0x11); // memory XCHG is implicitly locked
+                if (operation == "atomicStore") { LoadSlot(first); return; }
+                Emit(0x48, 0x89, 0xD0); // old word into RAX
+            }
+            else if (operation == "atomicFetchAdd" || operation == "atomicFetchSub")
+            {
+                LoadPointerRdx(first);
+                if (operation == "atomicFetchSub") Emit(0x48, 0xF7, 0xDA); // neg rdx, low width wraps
+                FixedWordPrefix(width, true);
+                Emit(0x0F, width == 8 ? (byte)0xC0 : (byte)0xC1, 0x11); // lock xadd [rcx],rdx
+                Emit(0x48, 0x89, 0xD0);
+            }
+            else
+            {
+                // Bitwise RMW must return the actual prior word, not a stale
+                // separate load. On contention CMPXCHG reloads the observed
+                // value in the accumulator, so retry without losing updates.
+                LoadR8(first); AtomicReadRax(width);
+                var retry = new Label(); Mark(retry);
+                Emit(0x48, 0x89, 0xC2); // mov rdx,rax
+                switch (operation)
+                {
+                    case "atomicFetchAnd": Emit(0x4C, 0x21, 0xC2); break;
+                    case "atomicFetchOr": Emit(0x4C, 0x09, 0xC2); break;
+                    case "atomicFetchXor": Emit(0x4C, 0x31, 0xC2); break;
+                    default: throw new InvalidOperationException("Invalid atomic operation.");
+                }
+                AtomicCompareExchangeRdx(width);
+                JumpCondition(0x85, retry); // jne
+            }
+            ZeroExtendWordRax(width);
+            RaxToValue();
+        }
+
+        // Baseline x64 instructions only: no dependency on optional POPCNT,
+        // LZCNT, TZCNT or BMI extensions. Width is the logical unsigned width.
+        public void MachineWordBits(string operation, int width, int count)
+        {
+            ValueToRax();
+            if (operation == "bitPopCount")
+            {
+                Emit(0x31, 0xC9); // xor ecx,ecx
+                var loop = new Label(); var done = new Label();
+                Mark(loop);
+                Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, done);
+                Emit(0x48, 0x8D, 0x50, 0xFF); // lea rdx,[rax-1]
+                Emit(0x48, 0x21, 0xD0); // and rax,rdx (clear lowest set bit)
+                Emit(0xFF, 0xC1); Jump(loop);
+                Mark(done); Emit(0x89, 0xC8); // mov eax,ecx
+            }
+            else if (operation == "bitClz" || operation == "bitCtz")
+            {
+                var empty = new Label(); var done = new Label();
+                Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, empty);
+                Emit(0x48, 0x0F, operation == "bitClz" ? (byte)0xBD : (byte)0xBC, 0xC0);
+                if (operation == "bitClz")
+                {
+                    Emit(0xBA); Int32(width - 1); // mov edx,width-1
+                    Emit(0x48, 0x29, 0xC2, 0x48, 0x89, 0xD0);
+                }
+                Jump(done);
+                Mark(empty); Emit(0xB8); Int32(width); // defined result for zero
+                Mark(done);
+            }
+            else if (operation == "bitRotl" || operation == "bitRotr")
+            {
+                LoadPointerRcx(count); // only CL is used; rotate count modulo width
+                FixedWordPrefix(width);
+                Emit(width == 8 ? (byte)0xD2 : (byte)0xD3,
+                    operation == "bitRotl" ? (byte)0xC0 : (byte)0xC8);
+                ZeroExtendWordRax(width);
+            }
+            else if (operation == "bitByteSwap")
+            {
+                if (width != 8) MachineByteSwap(width); // 8-bit identity
+                ZeroExtendWordRax(width);
+            }
+            else throw new InvalidOperationException("Invalid bit operation.");
+            RaxToValue();
+        }
+
+        private void MachineByteSwap(int width)
+        {
+            switch (width)
+            {
+                case 16: Emit(0x66, 0xC1, 0xC8, 0x08); break; // ror ax,8
+                case 32: Emit(0x0F, 0xC8); break; // bswap eax
+                case 64: Emit(0x48, 0x0F, 0xC8); break; // bswap rax
+                default: throw new InvalidOperationException("Invalid endian width.");
+            }
+        }
+
+        public void MachineStore(int addressSlot, int width, bool bigEndian)
         {
             ValueToRax();
             LoadPointerRcx(addressSlot);
             Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, "memStore: null address");
+            if (bigEndian)
+            {
+                Emit(0x48, 0x89, 0xC2); // preserve original (including sign extension)
+                MachineByteSwap(width);
+            }
             switch (width)
             {
                 case 8: Emit(0x88, 0x01); break; // mov [rcx],al
@@ -412,6 +872,7 @@ namespace STL.Compiler.Native
                 case 64: Emit(0x48, 0x89, 0x01); break;
                 default: throw new InvalidOperationException("Invalid machine width.");
             }
+            if (bigEndian) Emit(0x48, 0x89, 0xD0); // restore original return value
             RaxToValue();
         }
 
@@ -426,6 +887,113 @@ namespace STL.Compiler.Native
             LoadPointerRdx(sourceSlot);
             Emit(0x48, 0x85, 0xD2); RuntimeCheck(0x85, "memCopy: null source");
             CallImport(PeWriter.MemmoveIat);
+            RaxToValue();
+        }
+
+        public void MachineFill(int destinationSlot, int valueSlot)
+        {
+            ValueToRax();
+            CompareRaxConstant(64UL * 1024 * 1024);
+            RuntimeCheck(0x86, "memFill: size exceeds 64 MiB");
+            Emit(0x49, 0x89, 0xC0); // mov r8,rax (count)
+            LoadPointerRcx(destinationSlot);
+            Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, "memFill: null destination");
+            LoadPointerRdx(valueSlot);
+            Emit(0x48, 0x89, 0xC8); // mov rax,rcx (return original address)
+            Emit(0x4D, 0x85, 0xC0); // test r8,r8
+            Emit(0x74, 0x0A);       // jz end
+            Emit(0x88, 0x11);       // mov [rcx],dl
+            Emit(0x48, 0xFF, 0xC1); // inc rcx
+            Emit(0x49, 0xFF, 0xC8); // dec r8
+            Emit(0x75, 0xF6);       // jnz loop
+            RaxToValue();
+        }
+
+        public void MachineCompare(int firstSlot, int secondSlot, bool equalOnly)
+        {
+            ValueToRax();
+            CompareRaxConstant(64UL * 1024 * 1024);
+            RuntimeCheck(0x86, "memCompare: size exceeds 64 MiB");
+            Emit(0x49, 0x89, 0xC0);
+            LoadPointerRcx(firstSlot);
+            Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, "memCompare: null first address");
+            LoadPointerRdx(secondSlot);
+            Emit(0x48, 0x85, 0xD2); RuntimeCheck(0x85, "memCompare: null second address");
+            // Unsigned byte comparison; signed result -1, 0 or 1.
+            Emit(0x31, 0xC0, 0x4D, 0x85, 0xC0, 0x74, 0x25, 0x44, 0x8A, 0x09, 0x44, 0x3A, 0x0A, 0x72, 0x0F, 0x77, 0x16, 0x48, 0xFF, 0xC1, 0x48, 0xFF, 0xC2, 0x49, 0xFF, 0xC8, 0x75, 0xEB, 0xEB, 0x0E, 0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF, 0xEB, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00);
+            if (equalOnly) Emit(0x48, 0x85, 0xC0, 0x0F, 0x94, 0xC0, 0x0F, 0xB6, 0xC0);
+            RaxToValue();
+        }
+
+        public void MachineScan(int addressSlot, int valueSlot, string operation)
+        {
+            ValueToRax();
+            CompareRaxConstant(64UL * 1024 * 1024);
+            RuntimeCheck(0x86, operation + ": size exceeds 64 MiB");
+            Emit(0x49, 0x89, 0xC0); // mov r8,rax (length)
+            LoadPointerRcx(addressSlot);
+            Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, operation + ": null address");
+            LoadPointerRdx(valueSlot);
+            var loop = new Label(); var end = new Label(); var miss = new Label();
+            bool last = operation == "memFindLast";
+            bool count = operation == "memCount";
+            Emit(0x31, 0xC0); // xor eax,eax (offset/count)
+            if (last) Emit(0x4C, 0x89, 0xC0); // mov rax,r8 (one past last)
+            Emit(0x4D, 0x85, 0xC0); JumpCondition(0x84, count ? end : miss);
+            Emit(0x4E, 0x8D, 0x5C, 0x01, 0xFF); // lea r11,[rcx+r8-1]
+            Emit(0x49, 0x39, 0xCB); RuntimeCheck(0x83, operation + ": address range overflow");
+            if (count) Emit(0x45, 0x31, 0xC9); // xor r9d,r9d (matches)
+            Mark(loop);
+            if (last) Emit(0x48, 0xFF, 0xC8); // dec rax
+            Emit(0x38, 0x14, 0x01); // cmp byte [rcx+rax],dl
+            if (count)
+            {
+                Emit(0x41, 0x0F, 0x94, 0xC2); // sete r10b
+                Emit(0x45, 0x0F, 0xB6, 0xD2); // movzx r10d,r10b
+                Emit(0x4D, 0x01, 0xD1); // add r9,r10
+            }
+            else JumpCondition(0x84, end);
+            if (last)
+            {
+                Emit(0x48, 0x85, 0xC0); JumpCondition(0x85, loop);
+            }
+            else
+            {
+                Emit(0x48, 0xFF, 0xC0); // inc rax
+                Emit(0x4C, 0x39, 0xC0); JumpCondition(0x82, loop);
+            }
+            if (count) Emit(0x4C, 0x89, 0xC8); // mov rax,r9
+            else
+            {
+                Mark(miss);
+                Emit(0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF);
+            }
+            Mark(end);
+            RaxToValue();
+        }
+
+        public void MachineReverse(int addressSlot)
+        {
+            ValueToRax();
+            CompareRaxConstant(64UL * 1024 * 1024);
+            RuntimeCheck(0x86, "memReverse: size exceeds 64 MiB");
+            Emit(0x49, 0x89, 0xC0); // mov r8,rax
+            LoadPointerRcx(addressSlot);
+            Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, "memReverse: null address");
+            Emit(0x48, 0x89, 0xC8); // original address is the result
+            var loop = new Label(); var end = new Label();
+            Emit(0x49, 0x83, 0xF8, 0x01); JumpCondition(0x86, end); // count <= 1
+            Emit(0x4A, 0x8D, 0x54, 0x01, 0xFF); // lea rdx,[rcx+r8-1]
+            Emit(0x48, 0x39, 0xCA); RuntimeCheck(0x83, "memReverse: address range overflow");
+            Mark(loop);
+            Emit(0x44, 0x8A, 0x09); // mov r9b,[rcx]
+            Emit(0x44, 0x8A, 0x12); // mov r10b,[rdx]
+            Emit(0x44, 0x88, 0x11); // mov [rcx],r10b
+            Emit(0x44, 0x88, 0x0A); // mov [rdx],r9b
+            Emit(0x48, 0xFF, 0xC1); // inc rcx
+            Emit(0x48, 0xFF, 0xCA); // dec rdx
+            Emit(0x48, 0x39, 0xD1); JumpCondition(0x82, loop);
+            Mark(end);
             RaxToValue();
         }
 
@@ -1170,6 +1738,64 @@ namespace STL.Compiler.Native
             RaxToValue();
         }
 
+        // XMM0 contains the right raw integer (or an unsigned shift count).
+        // The result is normalized to its declared width, not checked for arithmetic overflow.
+        public void SizedBitwise(string operation, int leftSlot, bool unsigned, int bits)
+        {
+            LoadSizedOperands(leftSlot);
+            switch (operation)
+            {
+                case "&": Emit(0x4C, 0x21, 0xD0); break; // and rax,r10
+                case "|": Emit(0x4C, 0x09, 0xD0); break; // or rax,r10
+                case "^": Emit(0x4C, 0x31, 0xD0); break; // xor rax,r10
+                case "<<": case ">>":
+                    Emit(0x49, 0x83, 0xFA, (byte)bits); // cmp r10,width
+                    RuntimeCheck(0x82, "shift count outside operand width"); // jb
+                    Emit(0x4C, 0x89, 0xD1); // mov rcx,r10
+                    Emit(0x48, 0xD3, operation == "<<" ? (byte)0xE0 :
+                        unsigned ? (byte)0xE8 : (byte)0xF8);
+                    break;
+                default: throw new ArgumentException("Unknown sized bitwise operation.");
+            }
+            NormalizeBitwise(bits, unsigned);
+        }
+
+        public void PointerAlign(int addressSlot, bool up)
+        {
+            LoadSizedOperands(addressSlot);
+            Emit(0x4D, 0x85, 0xD2); // test r10,r10
+            RuntimeCheck(0x85, "alignment must be a nonzero power of two");
+            Emit(0x4D, 0x8D, 0x5A, 0xFF); // lea r11,[r10-1]
+            Emit(0x4D, 0x85, 0xDA); // test r10,r11
+            RuntimeCheck(0x84, "alignment must be a nonzero power of two");
+            if (up)
+            {
+                Emit(0x4C, 0x01, 0xD8); // add rax,r11
+                RuntimeCheck(0x83, "pointer alignment overflow");
+            }
+            Emit(0x49, 0xF7, 0xD3); // not r11
+            Emit(0x4C, 0x21, 0xD8); // and rax,r11
+            RaxToValue();
+        }
+
+        public void SizedBitwiseNot(bool unsigned, int bits)
+        {
+            ValueToRax();
+            Emit(0x48, 0xF7, 0xD0); // not rax
+            NormalizeBitwise(bits, unsigned);
+        }
+
+        private void NormalizeBitwise(int bits, bool unsigned)
+        {
+            if (bits < 64)
+            {
+                byte shift = (byte)(64 - bits);
+                Emit(0x48, 0xC1, 0xE0, shift); // shl rax,shift
+                Emit(0x48, 0xC1, unsigned ? (byte)0xE8 : (byte)0xF8, shift); // shr/sar
+            }
+            RaxToValue();
+        }
+
         public void SizedCompare(ConditionalExpression.Operator operation, int leftSlot, bool unsigned)
         {
             LoadSizedOperands(leftSlot); Emit(0x4C, 0x39, 0xD0);
@@ -1278,6 +1904,48 @@ namespace STL.Compiler.Native
 
         // Convert arguments before loading any volatile ABI registers. Subsequent
         // conversions can call the tracked allocator/CRT, so all words are rooted.
+        // The source must be a live tracked STL range. The small ABI values
+        // are loaded exactly once. Larger ones get private 16-byte aligned
+        // CRT copies (Win64 calloc alignment), not aliases of user memory.
+        public int PrepareForeignAggregate(int source, int size)
+        {
+            LoadInteger((ulong)size);
+            MachineMemoryCheck(source, false);
+            if (ForeignSignature.IsRegisterAggregate(size))
+            {
+                MachineLoad(size * 8, false, false);
+                int word = NewSlot(); StoreSlot(word); return word;
+            }
+            Emit(0xB9); Int32(1);
+            Emit(0xBA); Int32(size);
+            CallImport(PeWriter.CallocIat);
+            CheckRaxNonzero("extern: aggregate temporary allocation failed");
+            Emit(0xA8, 0x0F); RuntimeCheck(0x84, "extern: aggregate temporary alignment");
+            int copy = SaveRax();
+            LoadPointerRcx(copy); LoadPointerRdx(source);
+            Emit(0x41, 0xB8); Int32(size);
+            CallImport(PeWriter.MemmoveIat);
+            return copy;
+        }
+
+        public void ReleaseForeignAggregate(int copy)
+        {
+            LoadPointerRcx(copy); CallImport(PeWriter.FreeIat);
+        }
+
+        public int PrepareForeignAggregateResult(int size)
+        {
+            LoadInteger((ulong)size);
+            MachineAlloc();
+            if (!ForeignSignature.IsRegisterAggregate(size))
+            {
+                ValueToRax(); Emit(0xA8, 0x0F);
+                RuntimeCheck(0x84, "extern: aggregate result alignment");
+                RaxToValue();
+            }
+            int result = NewSlot(); StoreSlot(result); return result;
+        }
+
         public int PrepareForeignArgument(ForeignKind kind, bool gdiHandle = false)
         {
             if (kind == ForeignKind.Utf16)
@@ -1487,6 +2155,1400 @@ namespace STL.Compiler.Native
             Emit(0x49, 0xFF, 0xC8); // dec r8
             Jump(loop);
             Mark(done);
+        }
+
+        // Dedicated Win32 threads. The private worker ABI
+        // receives an RCX pointer to the slot's first four uint64 arguments.
+        // The exposed token is monotonic, never a handle or dereferenceable pointer.
+        public void InitializeNativeThreads(ForeignSignature id)
+        {
+            CallImport(id.IatOffset);
+            Emit(0x89, 0x05); DataReference(ThreadRegistry()); // store owner DWORD
+        }
+
+        private void CheckThreadOwner(ForeignSignature id)
+        {
+            CallImport(id.IatOffset);
+            Emit(0x3B, 0x05); DataReference(ThreadRegistry());
+            RuntimeCheck(0x84, "thread: lifecycle operation requires the owner thread");
+        }
+
+        public void MachineThreadId(ForeignSignature id)
+        {
+            CallImport(id.IatOffset);
+            Emit(0x89, 0xC0); // zero-extend DWORD result
+            RaxToValue();
+        }
+
+        public void MachineThreadSleep(ForeignSignature sleep)
+        {
+            ValueToRax();
+            CompareRaxConstant(60000UL);
+            RuntimeCheck(0x86, "threadSleep: milliseconds must be 0..60000");
+            Emit(0x89, 0xC1); // mov ecx,eax
+            CallImport(sleep.IatOffset);
+            LoadInteger(0);
+        }
+
+        public void MachineThreadStart(Label thunk, int[] args, ForeignSignature id, ForeignSignature create)
+        {
+            if (args.Length > 4) throw new InvalidOperationException("Native thread argument limit.");
+            CheckThreadOwner(id);
+            int registry = ThreadRegistry();
+            // Find a free slot without exposing its address as the token.
+            Emit(0x48, 0x8D, 0x05); DataReference(registry + ThreadHeaderSize);
+            Emit(0xBA); Int32(ThreadCapacity);
+            var loop = new Label(); var found = new Label();
+            Mark(loop);
+            Emit(0x48, 0x83, 0x78, 0x28, 0x00); // cmp qword [rax+40],0
+            JumpCondition(0x84, found);
+            Emit(0x48, 0x83, 0xC0, ThreadSlotSize);
+            Emit(0xFF, 0xCA); JumpCondition(0x85, loop);
+            RuntimeFailure("thread: limit of 64 unjoined workers exceeded");
+            Mark(found);
+            int context = SaveRax();
+            LoadPointerRcx(context);
+            for (int i = 0; i < 4; i++)
+            {
+                byte offset = (byte)(i * 8);
+                if (i < args.Length)
+                {
+                    LoadSlot(args[i]); ValueToRax();
+                    Emit(0x48, 0x89, 0x41, offset);
+                }
+                else { Emit(0x48, 0xC7, 0x41, offset); Int32(0); }
+            }
+            Emit(0x48, 0xC7, 0x41, 0x20); Int32(0); // clear result
+            // Never recycle a token (even if the same static slot is reused).
+            Emit(0x48, 0x8B, 0x05); DataReference(registry + 8);
+            Emit(0x48, 0xFF, 0xC0);
+            Emit(0x48, 0x85, 0xC0);
+            RuntimeCheck(0x8F, "thread: token space exhausted"); // positive, high bit reserved by sync/TCP
+            Emit(0x48, 0x89, 0x05); DataReference(registry + 8);
+            Emit(0x48, 0x89, 0x41, 0x28); // publish nonzero slot token
+            // HANDLE CreateThread(NULL,0,entry,context,0,NULL).
+            // Complete argument initialization before the worker can start.
+            Emit(0x31, 0xC9, 0x31, 0xD2);
+            Emit(0x4C, 0x8D, 0x05); BranchReference(thunk); // r8 = entry
+            LoadR9(context);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0); // initflag
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0); // thread id pointer
+            CallImport(create.IatOffset);
+            CheckRaxNonzero("thread: CreateThread failed");
+            LoadPointerRcx(context);
+            Emit(0x48, 0x89, 0x41, 0x30); // handle; worker never accesses it
+            Emit(0x48, 0xFF, 0x05); DataReference(registry + 16); // ++live count
+            Emit(0x48, 0x8B, 0x41, 0x28); RaxToValue();
+        }
+
+        public void MachineThreadWait(int token, int timeout, ForeignSignature id, ForeignSignature wait)
+        {
+            CheckThreadOwner(id);
+            LoadPointerRcx(token); CallRaw(threadFind);
+            Emit(0x48, 0x8B, 0x48, 0x30); // rcx = validated thread handle
+            if (timeout < 0) Emit(0x31, 0xD2); // threadReady: poll
+            else LoadPointerRdx(timeout);
+            CallImport(wait.IatOffset);
+            var ready = new Label(); var done = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x84, ready); // WAIT_OBJECT_0
+            Emit(0x3D); Int32(258); // WAIT_TIMEOUT
+            RuntimeCheck(0x84, "thread: WaitForSingleObject failed");
+            LoadInteger(0); Jump(done);
+            Mark(ready); LoadInteger(1);
+            Mark(done);
+        }
+
+        public void MachineThreadJoin(int token, ForeignSignature id)
+        {
+            CheckThreadOwner(id);
+            LoadPointerRcx(token); CallRaw(threadFind);
+            Emit(0x48, 0x89, 0xC1); CallRaw(threadJoinSlot);
+        }
+
+        public void MachineThreadJoinAll(ForeignSignature id)
+        {
+            CheckThreadOwner(id);
+            CallRaw(threadJoinAll);
+        }
+
+        public void MachineThreadCount(ForeignSignature id)
+        {
+            CheckThreadOwner(id);
+            Emit(0x48, 0x8B, 0x05); DataReference(ThreadRegistry() + 16);
+            RaxToValue();
+        }
+
+        // DWORD WINAPI entry(void *context), Win64. The worker has no CRT
+        // dependencies. Its uint64 result is recorded separately; the OS
+        // thread exit status is zero when it returns normally.
+        public void EmitNativeThreadEntry(Label thunk, Label target)
+        {
+            Mark(thunk); BeginFrame(false);
+            int context = NewSlot();
+            Emit(0x48, 0x89, 0x8C, 0x24); Int32(context);
+            CallRaw(target);
+            LoadPointerRcx(context);
+            Emit(0xF2, 0x0F, 0x11, 0x41, 0x20); // movsd [rcx+32],xmm0
+            Emit(0x31, 0xC0);
+            EndFrame(false);
+        }
+
+        public void EmitNativeThreadRuntime(ForeignSignature wait, ForeignSignature close)
+        {
+            int registry = ThreadRegistry();
+
+            // RCX=token, RAX=slot. Owner has already been checked. Lookup
+            // by identity before any OS handle use; stale tokens are fatal.
+            Mark(threadFind); BeginFrame(false);
+            Emit(0x48, 0x85, 0xC9);
+            RuntimeCheck(0x85, "thread: invalid or consumed token");
+            Emit(0x48, 0x8D, 0x05); DataReference(registry + ThreadHeaderSize);
+            Emit(0xBA); Int32(ThreadCapacity);
+            var scan = new Label(); var found = new Label();
+            Mark(scan);
+            Emit(0x48, 0x39, 0x48, 0x28);
+            JumpCondition(0x84, found);
+            Emit(0x48, 0x83, 0xC0, ThreadSlotSize);
+            Emit(0xFF, 0xCA); JumpCondition(0x85, scan);
+            RuntimeFailure("thread: invalid or consumed token");
+            Mark(found); EndFrame(false);
+
+            // RCX=live slot. Join first, then close exactly once. The result
+            // is read only after the Windows thread object is signaled.
+            Mark(threadJoinSlot); BeginFrame(false);
+            int context = NewSlot();
+            Emit(0x48, 0x89, 0x8C, 0x24); Int32(context);
+            Emit(0x48, 0x8B, 0x49, 0x30);
+            Emit(0xBA); Int32(-1); // INFINITE
+            CallImport(wait.IatOffset);
+            Emit(0x85, 0xC0); RuntimeCheck(0x84, "thread: join failed");
+            LoadPointerRcx(context);
+            Emit(0x48, 0x8B, 0x49, 0x30);
+            CallImport(close.IatOffset);
+            Emit(0x85, 0xC0); RuntimeCheck(0x85, "thread: CloseHandle failed");
+            LoadPointerRcx(context);
+            Emit(0xF2, 0x0F, 0x10, 0x41, 0x20); // uint64 payload in XMM0
+            Emit(0x48, 0xC7, 0x41, 0x28); Int32(0);
+            Emit(0x48, 0xC7, 0x41, 0x30); Int32(0);
+            Emit(0x48, 0xFF, 0x0D); DataReference(registry + 16); // --live count
+            EndFrame(false);
+
+            // Owner-only join-all; no worker can create new slots. The
+            // cursor, remaining count and joined count survive arbitrary waits.
+            Mark(threadJoinAll); BeginFrame(false);
+            Emit(0x48, 0x8D, 0x05); DataReference(registry + ThreadHeaderSize);
+            int cursor = SaveRax();
+            LoadInteger(ThreadCapacity);
+            int remaining = NewSlot(); StoreSlot(remaining);
+            LoadInteger(0);
+            int joined = NewSlot(); StoreSlot(joined);
+            var next = new Label(); var skip = new Label();
+            Mark(next);
+            LoadPointerRcx(cursor);
+            Emit(0x48, 0x83, 0x79, 0x28, 0x00);
+            JumpCondition(0x84, skip);
+            CallRaw(threadJoinSlot);
+            Emit(0x48, 0xFF, 0x84, 0x24); Int32(joined);
+            Mark(skip);
+            Emit(0x48, 0x83, 0x84, 0x24); Int32(cursor); Emit(ThreadSlotSize);
+            Emit(0x48, 0xFF, 0x8C, 0x24); Int32(remaining);
+            JumpCondition(0x85, next);
+            LoadSlot(joined); EndFrame(false);
+        }
+
+        // Mutations belong to the thread owner and are only allowed when
+        // every dedicated worker has been joined (including finished ones).
+        // Thus no other supported caller can race a table mutation or close.
+        private void CheckSyncMutation(ForeignSignature id)
+        {
+            CheckThreadOwner(id);
+            Emit(0x48, 0x8B, 0x05); DataReference(ThreadRegistry() + 16);
+            Emit(0x48, 0x85, 0xC0);
+            RuntimeCheck(0x84, "sync: create/close requires all threads joined");
+        }
+
+        public void MachineSyncCreate(int kind, int first, int second, ForeignSignature id, ForeignSignature create)
+        {
+            CheckSyncMutation(id);
+            if (kind == 2)
+            {
+                LoadSlot(second); ValueToRax();
+                CheckRaxNonzero("semaphoreCreate: maximum must be positive");
+                CompareRaxConstant(2147483647UL);
+                RuntimeCheck(0x86, "semaphoreCreate: maximum exceeds LONG");
+                LoadSlot(first); ValueToRax();
+                Emit(0x48, 0x3B, 0x84, 0x24); Int32(second);
+                RuntimeCheck(0x86, "semaphoreCreate: initial exceeds maximum");
+            }
+            int registry = SyncRegistry();
+            Emit(0x48, 0x8D, 0x05); DataReference(registry + SyncHeaderSize);
+            Emit(0xBA); Int32(SyncCapacity);
+            var scan = new Label(); var found = new Label();
+            Mark(scan);
+            Emit(0x48, 0x83, 0x38, 0x00); // cmp qword [rax],0
+            JumpCondition(0x84, found);
+            Emit(0x48, 0x83, 0xC0, SyncSlotSize);
+            Emit(0xFF, 0xCA); JumpCondition(0x85, scan);
+            RuntimeFailure("sync: limit of 64 live objects exceeded");
+            Mark(found);
+            int context = SaveRax();
+            LoadPointerRcx(context);
+            Emit(0x48, 0xC7, 0x41, 0x10); Int32(kind);
+
+            // Allocate an opaque high-bit-tagged token, without wrap/reuse.
+            Emit(0x48, 0x8B, 0x05); DataReference(registry);
+            Emit(0x48, 0xFF, 0xC0);
+            CompareRaxConstant(0x3FFFFFFFFFFFFFFFUL);
+            RuntimeCheck(0x86, "sync: token space exhausted");
+            Emit(0x48, 0x89, 0x05); DataReference(registry);
+            Emit(0x48, 0x0F, 0xBA, 0xE8, 0x3F); // bts rax,63
+            Emit(0x48, 0x89, 0x01); // slot token
+
+            // Unnamed, noninheritable, process-local Win32 objects.
+            // CreateEventW(NULL, manualReset, initialState, NULL)
+            // CreateSemaphoreW(NULL, initial, max, NULL)
+            // CreateMutexW(NULL, FALSE, NULL)
+            Emit(0x31, 0xC9);
+            if (kind == 3) Emit(0x31, 0xD2, 0x45, 0x31, 0xC0);
+            else { LoadPointerRdx(first); LoadR8(second); }
+            Emit(0x45, 0x31, 0xC9);
+            CallImport(create.IatOffset);
+            CheckRaxNonzero("sync: Win32 object creation failed");
+            LoadPointerRcx(context);
+            Emit(0x48, 0x89, 0x41, 0x08); // slot handle
+            Emit(0x48, 0xFF, 0x05); DataReference(registry + 8);
+            Emit(0x48, 0x8B, 0x01); RaxToValue();
+        }
+
+        // The shared lookup routine never fails through the CRT. By
+        // returning zero on a miss, the caller emits a guard appropriate
+        // to its frame (Win32-only diagnostic inside dedicated workers).
+        private void LoadSyncObject(int token, int expectedKind)
+        {
+            LoadPointerRcx(token); CallRaw(syncFind);
+            CheckRaxNonzero("sync: invalid or closed token");
+            if (expectedKind != 0)
+            {
+                Emit(0x48, 0x83, 0x78, 0x10, (byte)expectedKind);
+                RuntimeCheck(0x84, "sync: incompatible object kind");
+            }
+        }
+
+        public void MachineSyncWait(int token, int timeout, ForeignSignature wait)
+        {
+            LoadSyncObject(token, 0);
+            Emit(0x48, 0x8B, 0x48, 0x08); // rcx = OS handle
+            if (timeout < 0) Emit(0x31, 0xD2);
+            else LoadPointerRdx(timeout);
+            CallImport(wait.IatOffset);
+            var signaled = new Label(); var timedOut = new Label(); var done = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x84, signaled); // WAIT_OBJECT_0
+            Emit(0x3D); Int32(258); JumpCondition(0x84, timedOut); // WAIT_TIMEOUT
+            Emit(0x3D); Int32(128); // WAIT_ABANDONED (mutex acquired)
+            RuntimeCheck(0x84, "sync: WaitForSingleObject failed");
+            LoadInteger(2); Jump(done);
+            Mark(signaled); LoadInteger(1); Jump(done);
+            Mark(timedOut); LoadInteger(0);
+            Mark(done);
+        }
+
+        public void MachineSyncSignal(int token, int kind, ForeignSignature signal)
+        {
+            LoadSyncObject(token, kind);
+            Emit(0x48, 0x8B, 0x48, 0x08);
+            CallImport(signal.IatOffset);
+            CheckEaxNonzero(kind == 3 ? "mutexRelease: caller does not own mutex or Win32 failure" :
+                "event: SetEvent/ResetEvent failed");
+            LoadInteger(1);
+        }
+
+        public void MachineSemaphoreRelease(int token, int amount, ForeignSignature release)
+        {
+            LoadSlot(amount); ValueToRax();
+            CheckRaxNonzero("semaphoreRelease: count must be positive");
+            CompareRaxConstant(2147483647UL);
+            RuntimeCheck(0x86, "semaphoreRelease: count exceeds LONG");
+            LoadSyncObject(token, 2);
+            Emit(0x48, 0x8B, 0x48, 0x08);
+            LoadPointerRdx(amount);
+            int previous = NewSlot();
+            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(previous); // r8 = LONG*
+            CallImport(release.IatOffset);
+            CheckEaxNonzero("semaphoreRelease: maximum exceeded or Win32 failure");
+            Emit(0x8B, 0x84, 0x24); Int32(previous); // zero-extend LONG result
+            RaxToValue();
+        }
+
+        public void MachineSyncClose(int token, ForeignSignature id)
+        {
+            CheckSyncMutation(id);
+            LoadSyncObject(token, 0);
+            Emit(0x48, 0x89, 0xC1); CallRaw(syncCloseSlot);
+            LoadInteger(1);
+        }
+
+        public void MachineSyncCloseAll(ForeignSignature id)
+        {
+            CheckSyncMutation(id);
+            CallRaw(syncCloseAll);
+        }
+
+        public void MachineSyncCount(ForeignSignature id)
+        {
+            CheckThreadOwner(id);
+            Emit(0x48, 0x8B, 0x05); DataReference(SyncRegistry() + 8);
+            RaxToValue();
+        }
+
+        public void MachinePerformanceClock(ForeignSignature query, bool frequency)
+        {
+            int word = NewSlot();
+            Emit(0x48, 0x8D, 0x8C, 0x24); Int32(word); // LARGE_INTEGER*
+            CallImport(query.IatOffset);
+            CheckEaxNonzero("clock: QueryPerformanceCounter/Frequency failed");
+            LoadSlot(word); ValueToRax();
+            Emit(0x48, 0x85, 0xC0);
+            RuntimeCheck(frequency ? (byte)0x8F : (byte)0x89, "clock: counter/frequency out of range");
+            RaxToValue();
+        }
+
+        public void EmitSyncRuntime(ForeignSignature close)
+        {
+            int registry = SyncRegistry();
+
+            // Immutable during dedicated workers' lifetime: RCX=token,
+            // RAX=slot or zero. No allocation, no imports, no failure calls.
+            Mark(syncFind); BeginFrame(false);
+            var scan = new Label(); var found = new Label(); var miss = new Label();
+            Emit(0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE8, 0x3E, 0x83, 0xF8, 0x02);
+            JumpCondition(0x85, miss); // require top token bits 10
+            Emit(0x48, 0x8D, 0x05); DataReference(registry + SyncHeaderSize);
+            Emit(0xBA); Int32(SyncCapacity);
+            Mark(scan);
+            Emit(0x48, 0x39, 0x08); // cmp [rax],rcx
+            JumpCondition(0x84, found);
+            Emit(0x48, 0x83, 0xC0, SyncSlotSize);
+            Emit(0xFF, 0xCA); JumpCondition(0x85, scan);
+            Mark(miss); Emit(0x31, 0xC0);
+            Mark(found); EndFrame(false);
+
+            // Owner-only, after all workers joined. Each handle closes once.
+            Mark(syncCloseSlot); BeginFrame(false);
+            int context = NewSlot();
+            Emit(0x48, 0x89, 0x8C, 0x24); Int32(context);
+            Emit(0x48, 0x8B, 0x49, 0x08);
+            CallImport(close.IatOffset);
+            CheckEaxNonzero("sync: CloseHandle failed");
+            LoadPointerRcx(context);
+            Emit(0x48, 0xC7, 0x01); Int32(0);
+            Emit(0x48, 0xC7, 0x41, 0x08); Int32(0);
+            Emit(0x48, 0xC7, 0x41, 0x10); Int32(0);
+            Emit(0x48, 0xFF, 0x0D); DataReference(registry + 8);
+            EndFrame(false);
+
+            Mark(syncCloseAll); BeginFrame(false);
+            Emit(0x48, 0x8D, 0x05); DataReference(registry + SyncHeaderSize);
+            int cursor = SaveRax();
+            LoadInteger(SyncCapacity);
+            int remaining = NewSlot(); StoreSlot(remaining);
+            LoadInteger(0);
+            int closed = NewSlot(); StoreSlot(closed);
+            var next = new Label(); var skip = new Label();
+            Mark(next);
+            LoadPointerRcx(cursor);
+            Emit(0x48, 0x83, 0x39, 0x00);
+            JumpCondition(0x84, skip);
+            CallRaw(syncCloseSlot);
+            Emit(0x48, 0xFF, 0x84, 0x24); Int32(closed);
+            Mark(skip);
+            Emit(0x48, 0x83, 0x84, 0x24); Int32(cursor); Emit(SyncSlotSize);
+            Emit(0x48, 0xFF, 0x8C, 0x24); Int32(remaining);
+            JumpCondition(0x85, next);
+            LoadSlot(closed); EndFrame(false);
+        }
+
+        // Owner-only Winsock IPv4/IPv6 TCP/UDP registry (64 sockets total).
+        // Header: sequence (0), TCP live count (8), shared DWORD last error
+        // (16), padding, UDP live count (24). Each 64-byte slot:
+        // token (0), SOCKET (8), kind DWORD (16: 1 TCP, 2 UDP), sender-valid
+        // DWORD (20), last UDP IPv4 address DWORD (24), port DWORD (28),
+        // family DWORD (32: AF_INET=2, AF_INET6=23), padding, and
+        // last UDP IPv6 endpoint record (40..63).
+        private const int TcpCapacity = 64, TcpSlotSize = 64, TcpHeaderSize = 32;
+        private const int Ipv6EndpointSize = 24, Ipv6SockaddrSize = 28;
+        private int tcpRegistry = -1;
+        private readonly Label tcpFind = new Label();
+        private readonly Label tcpCloseSlot = new Label();
+        private readonly Label tcpCloseAll = new Label();
+
+        private int TcpRegistry()
+        {
+            if (tcpRegistry < 0)
+                tcpRegistry = ReserveData(new byte[TcpHeaderSize + TcpCapacity * TcpSlotSize], 16);
+            return tcpRegistry;
+        }
+
+        public void InitializeTcp(ForeignSignature startup)
+        {
+            // WSADATA is 408 bytes on Win64. Reserve an aligned 512-byte
+            // writable region to avoid depending on the caller's locals.
+            int data = ReserveData(new byte[512], 16);
+            Emit(0xB9); Int32(0x0202);
+            Emit(0x48, 0x8D, 0x15); DataReference(data);
+            CallImport(startup.IatOffset);
+            CheckEaxZero("tcp: WSAStartup failed");
+            Emit(0x0F, 0xB7, 0x05); DataReference(data);
+            Emit(0x3D); Int32(0x0202);
+            RuntimeCheck(0x84, "tcp: Winsock 2.2 required");
+        }
+
+        public void FinishTcp(ForeignSignature cleanup)
+        {
+            CallImport(cleanup.IatOffset);
+            CheckEaxZero("tcp: WSACleanup failed");
+        }
+
+        public void MachineIpv4(int[] octets)
+        {
+            // Host-order 0xAABBCCDD, exact uint32, independent of Winsock.
+            Emit(0x8B, 0x84, 0x24); Int32(octets[0]);
+            for (int i = 1; i < 4; i++)
+            {
+                Emit(0xC1, 0xE0, 0x08); // shl eax,8
+                Emit(0x0B, 0x84, 0x24); Int32(octets[i]);
+            }
+            RaxToValue();
+        }
+
+        private void TcpClearError()
+        {
+            // Preserve RAX (socket/byte count from the previous call).
+            Emit(0x31, 0xD2, 0x89, 0x15); DataReference(TcpRegistry() + 16);
+        }
+
+        private void TcpSaveError(ForeignSignature error)
+        {
+            // Must be the next imported call after the failed Winsock call.
+            CallImport(error.IatOffset);
+            Emit(0x89, 0x05); DataReference(TcpRegistry() + 16);
+        }
+
+        private void TcpBoolResult(ForeignSignature error)
+        {
+            var failed = new Label(); var done = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x85, failed);
+            TcpClearError(); LoadInteger(1); Jump(done);
+            Mark(failed); TcpSaveError(error); LoadInteger(0);
+            Mark(done);
+        }
+
+        private int TcpFreeSlot()
+        {
+            Emit(0x48, 0x8D, 0x05); DataReference(TcpRegistry() + TcpHeaderSize);
+            Emit(0xBA); Int32(TcpCapacity);
+            var scan = new Label(); var found = new Label();
+            Mark(scan);
+            Emit(0x48, 0x83, 0x38, 0x00);
+            JumpCondition(0x84, found);
+            Emit(0x48, 0x83, 0xC0, TcpSlotSize);
+            Emit(0xFF, 0xCA); JumpCondition(0x85, scan);
+            RuntimeFailure("tcp: limit of 64 live sockets exceeded");
+            Mark(found);
+            return SaveRax();
+        }
+
+        private void TcpPublish(int context, ForeignSignature error, int kind = 1, int family = 2, int familySlot = -1)
+        {
+            var failed = new Label(); var done = new Label();
+            Emit(0x48, 0x83, 0xF8, 0xFF); // INVALID_SOCKET == UINT64_MAX, not zero
+            JumpCondition(0x84, failed);
+            LoadPointerRcx(context);
+            Emit(0x48, 0x89, 0x41, 0x08);
+            Emit(0x48, 0xC7, 0x41, 0x10); Int32(kind);
+            Emit(0x48, 0xC7, 0x41, 0x18); Int32(0);
+            if (familySlot < 0) { Emit(0xBA); Int32(family); }
+            else { Emit(0x8B, 0x94, 0x24); Int32(familySlot); }
+            Emit(0x48, 0x89, 0x51, 0x20); // family DWORD + zero padding
+            for (int offset = 40; offset < TcpSlotSize; offset += 8)
+            { Emit(0x48, 0xC7, 0x41, (byte)offset); Int32(0); }
+            int registry = TcpRegistry();
+            Emit(0x48, 0x8B, 0x05); DataReference(registry);
+            Emit(0x48, 0xFF, 0xC0);
+            CompareRaxConstant(0x3FFFFFFFFFFFFFFFUL);
+            RuntimeCheck(0x86, "tcp: token space exhausted");
+            Emit(0x48, 0x89, 0x05); DataReference(registry);
+            Emit(0x48, 0x0F, 0xBA, 0xE8, 0x3E, 0x48, 0x0F, 0xBA, 0xE8, 0x3F);
+            Emit(0x48, 0x89, 0x01);
+            Emit(0x48, 0xFF, 0x05); DataReference(registry + (kind == 2 ? 24 : 8));
+            TcpClearError(); RaxToValue(); Jump(done);
+            Mark(failed); TcpSaveError(error); LoadInteger(0);
+            Mark(done);
+        }
+
+        // Resolve the full SOCKET, which may be zero. Only the token
+        // lookup result (record pointer) is tested for nonzero.
+        private void LoadTcpSocket(int token, ForeignSignature owner, int kind = 1, int family = 0)
+        {
+            CheckThreadOwner(owner);
+            LoadPointerRcx(token); CallRaw(tcpFind);
+            CheckRaxNonzero("tcp: invalid or closed token");
+            if (kind != 0)
+            {
+                Emit(0x83, 0x78, 0x10, (byte)kind);
+                RuntimeCheck(0x84, "network: incompatible socket kind");
+            }
+            if (family != 0)
+            {
+                Emit(0x83, 0x78, 0x20, (byte)family);
+                RuntimeCheck(0x84, "network: incompatible address family");
+            }
+            Emit(0x48, 0x8B, 0x48, 0x08);
+        }
+
+        public void MachineTcpOpen(ForeignSignature owner, ForeignSignature open, ForeignSignature error, int kind = 1, int family = 2)
+        {
+            CheckThreadOwner(owner);
+            int context = TcpFreeSlot();
+            // WSASocketW(AF_INET/AF_INET6, SOCK_STREAM/DGRAM, IPPROTO_TCP/UDP, NULL, 0,
+            // WSA_FLAG_NO_HANDLE_INHERIT). Blocking, non-overlapped socket.
+            Emit(0xB9); Int32(family);
+            Emit(0xBA); Int32(kind == 2 ? 2 : 1);
+            Emit(0x41, 0xB8); Int32(kind == 2 ? 17 : 6);
+            Emit(0x45, 0x31, 0xC9);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0x80);
+            CallImport(open.IatOffset);
+            TcpPublish(context, error, kind, family);
+        }
+
+        public void MachineTcpAccept(int token, ForeignSignature owner, ForeignSignature accept, ForeignSignature error)
+        {
+            CheckThreadOwner(owner);
+            int context = TcpFreeSlot();
+            LoadTcpSocket(token, owner);
+            // accept inherits the listener's family, including dual-stack sockets.
+            int family = NewSlot();
+            Emit(0x8B, 0x50, 0x20);
+            Emit(0x48, 0x89, 0x94, 0x24); Int32(family);
+            Emit(0x31, 0xD2, 0x45, 0x31, 0xC0); // no peer sockaddr requested
+            CallImport(accept.IatOffset);
+            TcpPublish(context, error, 1, 2, family);
+        }
+
+        private int TcpSockaddr(int bytes = 16)
+        {
+            int address = NewSlot(); ClearNamedRoot(address);
+            for (int i = 8; i < bytes; i += 8)
+            {
+                int word = NewSlot(); ClearNamedRoot(word);
+            }
+            return address;
+        }
+
+        private int TcpMakeAddress(int ip, int port)
+        {
+            int address = TcpSockaddr();
+            // sockaddr_in layout: little-endian family, network-order
+            // uint16 port and uint32 address, then eight zero bytes.
+            Emit(0x66, 0xC7, 0x84, 0x24); Int32(address); Emit(0x02, 0x00);
+            Emit(0x8B, 0x84, 0x24); Int32(port);
+            Emit(0x66, 0xC1, 0xC0, 0x08); // rol ax,8
+            Emit(0x66, 0x89, 0x84, 0x24); Int32(address + 2);
+            Emit(0x8B, 0x84, 0x24); Int32(ip);
+            Emit(0x0F, 0xC8); // bswap eax
+            Emit(0x89, 0x84, 0x24); Int32(address + 4);
+            return address;
+        }
+
+        // Public IPv6 endpoint record: 16 address bytes in network order,
+        // host uint16 port, zero uint16 reserved, host uint32 scope ID.
+        // This is not a cast of sockaddr_in6, whose layout is 28 bytes.
+        private void CheckIpv6EndpointBuffer(int endpoint)
+        {
+            LoadInteger(Ipv6EndpointSize);
+            MachineMemoryCheck(endpoint, false);
+        }
+
+        private void CopyIpv6Endpoint()
+        {
+            // RCX=source, RDX=destination (nonoverlapping private output).
+            for (int offset = 0; offset < Ipv6EndpointSize; offset += 8)
+                Emit(0x48, 0x8B, 0x41, (byte)offset, 0x48, 0x89, 0x42, (byte)offset);
+        }
+
+        private void WriteIpv6Endpoint()
+        {
+            // RCX=sockaddr_in6, RDX=24-byte endpoint. Keep RCX and RDX.
+            Emit(0x4C, 0x8B, 0x41, 0x08, 0x4C, 0x89, 0x02);
+            Emit(0x4C, 0x8B, 0x41, 0x10, 0x4C, 0x89, 0x42, 0x08);
+            Emit(0x44, 0x0F, 0xB7, 0x41, 0x02); // movzx r8d,word [rcx+2]
+            Emit(0x66, 0x41, 0xC1, 0xC0, 0x08, 0x44, 0x89, 0x42, 0x10);
+            Emit(0x44, 0x8B, 0x41, 0x18, 0x44, 0x89, 0x42, 0x14);
+        }
+
+        private void CheckSocketAddress(int address, int length, bool ipv6)
+        {
+            Emit(0x83, 0xBC, 0x24); Int32(length); Emit(ipv6 ? (byte)Ipv6SockaddrSize : (byte)16);
+            RuntimeCheck(0x84, "network: unexpected endpoint length");
+            Emit(0x66, 0x83, 0xBC, 0x24); Int32(address); Emit(ipv6 ? (byte)23 : (byte)2);
+            RuntimeCheck(0x84, "network: unexpected endpoint family");
+        }
+
+        private int MakeIpv6Sockaddr(int endpoint)
+        {
+            CheckIpv6EndpointBuffer(endpoint);
+            int address = TcpSockaddr(32);
+            LoadPointerRdx(endpoint);
+            Emit(0x66, 0x83, 0x7A, 0x12, 0x00); // reserved word must be zero
+            RuntimeCheck(0x84, "ipv6: endpoint reserved word must be zero");
+            Emit(0x66, 0xC7, 0x84, 0x24); Int32(address); Emit(0x17, 0);
+            Emit(0x0F, 0xB7, 0x42, 0x10, 0x66, 0xC1, 0xC0, 0x08);
+            Emit(0x66, 0x89, 0x84, 0x24); Int32(address + 2);
+            // sin6_flowinfo at offset 4 remains zero.
+            Emit(0x48, 0x8B, 0x02, 0x48, 0x89, 0x84, 0x24); Int32(address + 8);
+            Emit(0x48, 0x8B, 0x42, 0x08, 0x48, 0x89, 0x84, 0x24); Int32(address + 16);
+            Emit(0x8B, 0x42, 0x14, 0x89, 0x84, 0x24); Int32(address + 24);
+            return address;
+        }
+
+        public void MachineIpv6Parse(int text, int port, int scope, int endpoint,
+            ForeignSignature owner, ForeignSignature parse, ForeignSignature error)
+        {
+            CheckThreadOwner(owner);
+            CheckIpv6EndpointBuffer(endpoint);
+            int scratch = TcpSockaddr(Ipv6EndpointSize);
+            Emit(0xB9); Int32(23);
+            LoadPointerRdx(text);
+            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(scratch);
+            CallImport(parse.IatOffset);
+            var invalid = new Label(); var failed = new Label(); var done = new Label();
+            Emit(0x83, 0xF8, 0x01); JumpCondition(0x85, failed);
+            Emit(0x8B, 0x84, 0x24); Int32(port);
+            Emit(0x89, 0x84, 0x24); Int32(scratch + 16);
+            Emit(0x8B, 0x84, 0x24); Int32(scope);
+            Emit(0x89, 0x84, 0x24); Int32(scratch + 20);
+            Emit(0x48, 0x8D, 0x8C, 0x24); Int32(scratch);
+            LoadPointerRdx(endpoint);
+            CopyIpv6Endpoint();
+            TcpClearError(); LoadInteger(1); Jump(done);
+            Mark(failed);
+            // InetPtonW returns 0 for invalid syntax, -1 for an API error.
+            Emit(0x85, 0xC0); JumpCondition(0x84, invalid);
+            TcpSaveError(error); LoadInteger(0); Jump(done);
+            Mark(invalid);
+            Emit(0xB8); Int32(10022); // WSAEINVAL, stable for invalid address text
+            Emit(0x89, 0x05); DataReference(TcpRegistry() + 16);
+            LoadInteger(0);
+            Mark(done);
+        }
+
+        public void MachineIpv6Text(int endpoint, ForeignSignature owner, ForeignSignature format, ForeignSignature error)
+        {
+            CheckThreadOwner(owner);
+            CheckIpv6EndpointBuffer(endpoint);
+            // INET6_ADDRSTRLEN = 46 UTF-16 code units including NUL.
+            int wide = TcpSockaddr(96);
+            Emit(0xB9); Int32(23);
+            LoadPointerRdx(endpoint);
+            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(wide);
+            Emit(0x41, 0xB9); Int32(46);
+            CallImport(format.IatOffset);
+            var failed = new Label(); var done = new Label();
+            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, failed);
+            // The formatted address is ASCII and therefore <=46 UTF-8 bytes
+            // including its NUL. Allocate a normal GC-owned STL string.
+            Emit(0xB9); Int32(46); AllocateString();
+            int result = SaveRax();
+            Emit(0x48, 0x89, 0x44, 0x24, 0x20);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(46);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x30); Int32(0);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x38); Int32(0);
+            Emit(0xB9); Int32(65001);
+            Emit(0x31, 0xD2);
+            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(wide);
+            Emit(0x41, 0xB9); Int32(-1);
+            CallImport(PeWriter.WideCharToMultiByteIat);
+            CheckEaxNonzero("ipv6: address text conversion failed");
+            TcpClearError(); LoadSlot(result); Jump(done);
+            Mark(failed); TcpSaveError(error); LoadString("");
+            Mark(done);
+        }
+
+        public void MachineSocketFamily(int token, ForeignSignature owner)
+        {
+            LoadTcpSocket(token, owner, 0);
+            Emit(0x83, 0x78, 0x20, 0x17); // compare family with AF_INET6
+            Emit(0xB8); Int32(4);
+            Emit(0xBA); Int32(6);
+            Emit(0x0F, 0x44, 0xC2); // cmove eax,edx
+            RaxToValue();
+        }
+
+        public void MachineIpv6AddressOperation(int token, int endpoint,
+            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind)
+        {
+            CheckThreadOwner(owner);
+            int address = MakeIpv6Sockaddr(endpoint);
+            LoadTcpSocket(token, owner, kind, 23);
+            Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
+            Emit(0x41, 0xB8); Int32(Ipv6SockaddrSize);
+            CallImport(operation.IatOffset);
+            TcpBoolResult(error);
+        }
+
+        public void MachineIpv6Endpoint(int token, int endpoint,
+            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind)
+        {
+            CheckThreadOwner(owner);
+            CheckIpv6EndpointBuffer(endpoint);
+            int address = TcpSockaddr(32), length = NewSlot();
+            Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(Ipv6SockaddrSize);
+            LoadTcpSocket(token, owner, kind, 23);
+            Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
+            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(length);
+            CallImport(operation.IatOffset);
+            var failed = new Label(); var done = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x85, failed);
+            CheckSocketAddress(address, length, true);
+            Emit(0x48, 0x8D, 0x8C, 0x24); Int32(address);
+            LoadPointerRdx(endpoint);
+            WriteIpv6Endpoint();
+            TcpClearError(); LoadInteger(1); Jump(done);
+            Mark(failed); TcpSaveError(error); LoadInteger(0);
+            Mark(done);
+        }
+
+        public void MachineUdpSender6(int token, int endpoint, ForeignSignature owner)
+        {
+            CheckThreadOwner(owner);
+            CheckIpv6EndpointBuffer(endpoint);
+            LoadTcpSocket(token, owner, 2, 23);
+            var absent = new Label(); var done = new Label();
+            Emit(0x83, 0x78, 0x14, 0); JumpCondition(0x84, absent);
+            Emit(0x48, 0x8D, 0x48, 0x28); // RCX=private 24-byte sender record
+            LoadPointerRdx(endpoint); CopyIpv6Endpoint();
+            LoadInteger(1); Jump(done);
+            Mark(absent); LoadInteger(0);
+            Mark(done);
+        }
+
+        public void MachineTcpAddressOperation(int token, int ip, int port,
+            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind = 1)
+        {
+            int address = TcpMakeAddress(ip, port);
+            LoadTcpSocket(token, owner, kind, 2);
+            Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
+            Emit(0x41, 0xB8); Int32(16);
+            CallImport(operation.IatOffset);
+            TcpBoolResult(error);
+        }
+
+        public void MachineTcpControl(int token, int argument, bool listen,
+            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
+        {
+            LoadSlot(argument); ValueToRax();
+            if (listen) CheckRaxNonzero("tcpListen: backlog must be positive");
+            CompareRaxConstant(listen ? 2147483647UL : 2UL);
+            RuntimeCheck(0x86, listen ? "tcpListen: backlog exceeds INT_MAX" : "tcpShutdown: invalid direction");
+            LoadTcpSocket(token, owner);
+            LoadPointerRdx(argument);
+            CallImport(operation.IatOffset);
+            TcpBoolResult(error);
+        }
+
+        private void CheckSocketTransfer(int buffer, int count, int kind, bool send)
+        {
+            LoadSlot(count); ValueToRax();
+            // A zero-byte UDP send is a valid empty datagram. Require an
+            // actual live pointer even for zero length; receives need space.
+            if (kind == 1 || !send)
+                CheckRaxNonzero(kind == 2 ? "udp: receive length must be positive" : "tcp: transfer length must be positive");
+            CompareRaxConstant(kind == 2 ? 65507UL : 2147483647UL);
+            RuntimeCheck(0x86, kind == 2 ? "udp: length exceeds 65507" : "tcp: transfer length exceeds INT_MAX");
+            LoadSlot(count); MachineMemoryCheck(buffer, false);
+        }
+
+        public void MachineTcpTransfer(int token, int buffer, int count,
+            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind = 1, bool send = false)
+        {
+            CheckThreadOwner(owner);
+            CheckSocketTransfer(buffer, count, kind, send);
+            LoadTcpSocket(token, owner, kind);
+            if (kind == 2 && !send)
+            {
+                // Only recvfrom establishes fresh sender metadata.
+                Emit(0xC7, 0x40, 0x14); Int32(0);
+            }
+            LoadPointerRdx(buffer); LoadR8(count);
+            Emit(0x45, 0x31, 0xC9); // flags=0
+            CallImport(operation.IatOffset);
+            var failed = new Label(); var done = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x88, failed);
+            TcpClearError();
+            Emit(0x89, 0xC0); // exact, zero-extended nonnegative byte count
+            RaxToValue(); Jump(done);
+            Mark(failed); TcpSaveError(error); LoadInteger(ulong.MaxValue);
+            Mark(done);
+        }
+
+        public void MachineUdpSendTo(int token, int buffer, int count, int ip, int port,
+            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, bool ipv6 = false)
+        {
+            CheckThreadOwner(owner);
+            CheckSocketTransfer(buffer, count, 2, true);
+            int address = ipv6 ? MakeIpv6Sockaddr(ip) : TcpMakeAddress(ip, port);
+            LoadTcpSocket(token, owner, 2, ipv6 ? 23 : 2);
+            LoadPointerRdx(buffer); LoadR8(count);
+            Emit(0x45, 0x31, 0xC9); // flags=0
+            Emit(0x48, 0x8D, 0x84, 0x24); Int32(address);
+            Emit(0x48, 0x89, 0x44, 0x24, 0x20); // fifth arg sockaddr*
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(ipv6 ? Ipv6SockaddrSize : 16); // sixth arg int
+            CallImport(operation.IatOffset);
+            var failed = new Label(); var done = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x88, failed);
+            TcpClearError(); Emit(0x89, 0xC0); RaxToValue(); Jump(done);
+            Mark(failed); TcpSaveError(error); LoadInteger(ulong.MaxValue);
+            Mark(done);
+        }
+
+        public void MachineUdpReceiveFrom(int token, int buffer, int count,
+            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, bool ipv6 = false)
+        {
+            CheckThreadOwner(owner);
+            CheckSocketTransfer(buffer, count, 2, false);
+            int address = TcpSockaddr(ipv6 ? 32 : 16);
+            int length = NewSlot();
+            Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(ipv6 ? Ipv6SockaddrSize : 16);
+            LoadTcpSocket(token, owner, 2, ipv6 ? 23 : 2);
+            // Invalidate earlier sender data before this receive attempt.
+            // RAX is the slot, RCX the complete native SOCKET.
+            Emit(0xC7, 0x40, 0x14); Int32(0);
+            int context = SaveRax();
+            LoadPointerRdx(buffer); LoadR8(count);
+            Emit(0x45, 0x31, 0xC9);
+            Emit(0x48, 0x8D, 0x84, 0x24); Int32(address);
+            Emit(0x48, 0x89, 0x44, 0x24, 0x20); // sockaddr*
+            Emit(0x48, 0x8D, 0x84, 0x24); Int32(length);
+            Emit(0x48, 0x89, 0x44, 0x24, 0x28); // int*
+            CallImport(operation.IatOffset);
+            var failed = new Label(); var done = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x88, failed);
+            // Even a zero-length datagram has a valid source endpoint.
+            Emit(0x89, 0xC0);
+            int received = SaveRax();
+            Emit(0x83, 0xBC, 0x24); Int32(length); Emit(ipv6 ? (byte)Ipv6SockaddrSize : (byte)16);
+            RuntimeCheck(0x84, "udp: unexpected sender address length");
+            Emit(0x66, 0x83, 0xBC, 0x24); Int32(address); Emit(ipv6 ? (byte)23 : (byte)2);
+            RuntimeCheck(0x84, "udp: unexpected sender family");
+            LoadPointerRcx(context);
+            if (ipv6)
+            {
+                Emit(0x48, 0x8D, 0x51, 0x28); // RDX = registry endpoint
+                Emit(0x48, 0x8D, 0x8C, 0x24); Int32(address);
+                WriteIpv6Endpoint();
+                LoadPointerRcx(context);
+            }
+            else
+            {
+                Emit(0x8B, 0x84, 0x24); Int32(address + 4);
+                Emit(0x0F, 0xC8, 0x89, 0x41, 0x18); // bswap eax; address
+            }
+            Emit(0x0F, 0xB7, 0x84, 0x24); Int32(address + 2);
+            Emit(0x66, 0xC1, 0xC0, 0x08, 0x89, 0x41, 0x1C);
+            Emit(0xC7, 0x41, 0x14); Int32(1);
+            TcpClearError(); LoadSlot(received); Jump(done);
+            // WSAEMSGSIZE discards the remainder for UDP; report -1 and
+            // leave sender metadata invalid even if partial bytes arrived.
+            Mark(failed); TcpSaveError(error); LoadInteger(ulong.MaxValue);
+            Mark(done);
+        }
+
+        public void MachineUdpSender(int token, bool port, ForeignSignature owner)
+        {
+            LoadTcpSocket(token, owner, 2, port ? 0 : 2);
+            var absent = new Label(); var done = new Label();
+            Emit(0x83, 0x78, 0x14, 0x00); JumpCondition(0x84, absent);
+            Emit(0x8B, 0x40, (byte)(port ? 28 : 24));
+            RaxToValue(); Jump(done);
+            Mark(absent); LoadInteger(ulong.MaxValue);
+            Mark(done);
+        }
+
+        public void MachineTcpTimeout(int token, int duration, bool receive,
+            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind = 1)
+        {
+            MachineTcpSetOption(token, duration, 0xFFFF, receive ? 0x1006 : 0x1005, owner, operation, error, kind);
+        }
+
+        public void MachineTcpSetOption(int token, int value, int level, int option,
+            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind = 1, int family = 0)
+        {
+            LoadTcpSocket(token, owner, kind, family);
+            Emit(0xBA); Int32(level);
+            Emit(0x41, 0xB8); Int32(option);
+            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(value); // DWORD*
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(4);
+            CallImport(operation.IatOffset);
+            TcpBoolResult(error);
+        }
+
+        private readonly Label tcpPollRuntime = new Label();
+        private readonly Label tcpResolveRuntime = new Label();
+        private readonly Label ipv6ResolveRuntime = new Label();
+
+        public void MachineTcpBlocking(int token, int enabled, ForeignSignature owner,
+            ForeignSignature ioctl, ForeignSignature error, int kind = 1)
+        {
+            // FIONBIO expects 1 to enable *nonblocking*, opposite to API flag.
+            LoadSlot(enabled); ValueToRax();
+            Emit(0x83, 0xF0, 0x01);
+            int mode = SaveRax();
+            LoadTcpSocket(token, owner, kind);
+            Emit(0xBA); Int32(unchecked((int)0x8004667E));
+            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(mode);
+            CallImport(ioctl.IatOffset);
+            TcpBoolResult(error);
+        }
+
+        public void MachineTcpPending(int token, ForeignSignature owner,
+            ForeignSignature ioctl, ForeignSignature error, int kind = 1)
+        {
+            int value = NewSlot(); ClearNamedRoot(value);
+            LoadTcpSocket(token, owner, kind);
+            Emit(0xBA); Int32(0x4004667F); // FIONREAD
+            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(value);
+            CallImport(ioctl.IatOffset);
+            var failed = new Label(); var done = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x85, failed);
+            Emit(0x8B, 0x84, 0x24); Int32(value); // unsigned 32 -> signed 64
+            TcpClearError(); RaxToValue(); Jump(done);
+            Mark(failed); TcpSaveError(error); LoadInteger(ulong.MaxValue);
+            Mark(done);
+        }
+
+        public void MachineTcpSocketError(int token, ForeignSignature owner,
+            ForeignSignature getOption, ForeignSignature error, int kind = 1)
+        {
+            int value = NewSlot(), length = NewSlot();
+            ClearNamedRoot(value);
+            Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(4);
+            LoadTcpSocket(token, owner, kind);
+            Emit(0xBA); Int32(0xFFFF); // SOL_SOCKET
+            Emit(0x41, 0xB8); Int32(0x1007); // SO_ERROR
+            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(value);
+            Emit(0x48, 0x8D, 0x84, 0x24); Int32(length);
+            Emit(0x48, 0x89, 0x44, 0x24, 0x20); // int* optlen (5th arg)
+            CallImport(getOption.IatOffset);
+            var failed = new Label(); var done = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x85, failed);
+            Emit(0x83, 0xBC, 0x24); Int32(length); Emit(4);
+            RuntimeCheck(0x84, "tcp: unexpected SO_ERROR length");
+            Emit(0x48, 0x63, 0x84, 0x24); Int32(value);
+            TcpClearError(); RaxToValue(); Jump(done);
+            Mark(failed); TcpSaveError(error); LoadInteger(ulong.MaxValue);
+            Mark(done);
+        }
+
+        // Count is a checked uint32. The whole byte range must be a live
+        // tracked allocation before any record is read or written.
+        private void TcpCheckRecords(int buffer, int count, int shift, string context, bool triple = false)
+        {
+            LoadSlot(count); ValueToRax();
+            CheckRaxNonzero(context + ": count must be 1..64");
+            CompareRaxConstant(64);
+            RuntimeCheck(0x86, context + ": count must be 1..64");
+            Emit(0x48, 0xC1, 0xE0, (byte)shift);
+            if (triple) Emit(0x48, 0x6B, 0xC0, 0x03); // count * 8 * 3
+            RaxToValue(); MachineMemoryCheck(buffer, false);
+        }
+
+        // poll record: uint64 token, uint32 requested mask, uint32 result.
+        // Single-socket API uses the same helper with a private stack record.
+        public void MachineTcpPoll(int token, int mask, int timeout, ForeignSignature owner, int kind = 1)
+        {
+            CheckThreadOwner(owner);
+            int record = NewSlot(), interests = NewSlot();
+            LoadSlot(token); StoreSlot(record);
+            LoadSlot(mask); StoreSlot(interests); // clears result DWORD as well
+            Emit(0x48, 0x8D, 0x8C, 0x24); Int32(record);
+            Emit(0xBA); Int32(1);
+            LoadR8(timeout);
+            Emit(0x41, 0xB9); Int32(kind); // 0 mixed, 1 TCP, 2 UDP
+            CallRaw(tcpPollRuntime);
+            ValueToRax();
+            var done = new Label();
+            Emit(0x48, 0x83, 0xF8, 0xFF); JumpCondition(0x84, done);
+            Emit(0x8B, 0x84, 0x24); Int32(record + 12);
+            RaxToValue();
+            Mark(done);
+        }
+
+        public void MachineTcpPollMany(int buffer, int count, int timeout, ForeignSignature owner, int kind = 1)
+        {
+            CheckThreadOwner(owner);
+            TcpCheckRecords(buffer, count, 4, "tcpPollMany");
+            LoadPointerRcx(buffer); LoadPointerRdx(count); LoadR8(timeout);
+            Emit(0x41, 0xB9); Int32(kind); // 0 mixed, 1 TCP, 2 UDP
+            CallRaw(tcpPollRuntime);
+        }
+
+        // Private helper accepts RCX=records, RDX=count, R8D=milliseconds, R9D=kind.
+        // It uses full Win64 fd_set objects (DWORD count, 4-byte padding,
+        // 64 SOCKET words) in its own rootless stack frame; no caller
+        // frame growth, allocation or shared scratch memory is required.
+        public void EmitTcpPollRuntime(ForeignSignature select, ForeignSignature isSet, ForeignSignature error)
+        {
+            Mark(tcpPollRuntime); BeginFrame(false);
+            int original = NewSlot(), count = NewSlot(), timeout = NewSlot(), kind = NewSlot();
+            Emit(0x48, 0x89, 0x8C, 0x24); Int32(original);
+            Emit(0x48, 0x89, 0x94, 0x24); Int32(count);
+            Emit(0x4C, 0x89, 0x84, 0x24); Int32(timeout);
+            Emit(0x4C, 0x89, 0x8C, 0x24); Int32(kind);
+            int cursor = NewSlot(), remaining = NewSlot(), handle = NewSlot(), mask = NewSlot();
+            int seen = NewSlot(), ready = NewSlot(), time = NewSlot();
+            ClearNamedRoot(seen); ClearNamedRoot(ready);
+            var sets = new int[3];
+            for (int i = 0; i < sets.Length; i++)
+            {
+                sets[i] = NewSlot();
+                for (int j = 0; j < TcpCapacity; j++) NewSlot();
+                ClearNamedRoot(sets[i]); // fd_count + padding; only live entries are read
+            }
+            LoadSlot(original); StoreSlot(cursor);
+            LoadSlot(count); StoreSlot(remaining);
+            var build = new Label();
+            Mark(build);
+            LoadPointerRcx(cursor);
+            Emit(0x48, 0x8B, 0x09);
+            CallRaw(tcpFind);
+            CheckRaxNonzero("tcpPoll: invalid or closed token");
+            var anyKind = new Label();
+            Emit(0x8B, 0x94, 0x24); Int32(kind);
+            Emit(0x85, 0xD2); JumpCondition(0x84, anyKind);
+            Emit(0x39, 0x50, 0x10); // record kind vs requested kind
+            RuntimeCheck(0x84, "network: incompatible socket kind");
+            Mark(anyKind);
+            Emit(0x48, 0x8B, 0x50, 0x08);
+            Emit(0x48, 0x89, 0x94, 0x24); Int32(handle);
+            // One bit per registry slot. Reject duplicate tokens instead of
+            // creating duplicate descriptor entries inside a set.
+            Emit(0x4C, 0x8D, 0x15); DataReference(TcpRegistry() + TcpHeaderSize);
+            Emit(0x4C, 0x29, 0xD0, 0x48, 0xC1, 0xE8, 0x06);
+            Emit(0x48, 0x0F, 0xAB, 0x84, 0x24); Int32(seen);
+            RuntimeCheck(0x83, "tcpPoll: duplicate token");
+            LoadPointerRcx(cursor);
+            Emit(0x8B, 0x41, 0x08);
+            CheckRaxNonzero("tcpPoll: mask must be 1..7");
+            CompareRaxConstant(7);
+            RuntimeCheck(0x86, "tcpPoll: mask must be 1..7");
+            Emit(0x89, 0x84, 0x24); Int32(mask);
+            for (int i = 0; i < sets.Length; i++)
+            {
+                var skip = new Label();
+                Emit(0xF7, 0x84, 0x24); Int32(mask); Int32(1 << i);
+                JumpCondition(0x84, skip);
+                Emit(0x8B, 0x84, 0x24); Int32(sets[i]);
+                Emit(0x4C, 0x8D, 0x94, 0x24); Int32(sets[i] + 8);
+                LoadPointerRdx(handle);
+                Emit(0x49, 0x89, 0x14, 0xC2); // mov [r10+rax*8],rdx
+                Emit(0xFF, 0x84, 0x24); Int32(sets[i]);
+                Mark(skip);
+            }
+            Emit(0x48, 0x83, 0x84, 0x24); Int32(cursor); Emit(16);
+            Emit(0x48, 0xFF, 0x8C, 0x24); Int32(remaining);
+            JumpCondition(0x85, build);
+
+            // TIMEVAL uses two signed 32-bit longs on Win64. UINT32_MAX
+            // selects NULL/infinite wait, other values divide into s/us.
+            LoadSlot(timeout); ValueToRax();
+            var infinite = new Label(); var timeDone = new Label();
+            Emit(0x83, 0xF8, 0xFF); JumpCondition(0x84, infinite);
+            Emit(0x31, 0xD2, 0xB9); Int32(1000);
+            Emit(0xF7, 0xF1); // div ecx -> eax seconds, edx remainder
+            Emit(0x89, 0x84, 0x24); Int32(time);
+            Emit(0x69, 0xD2); Int32(1000);
+            Emit(0x89, 0x94, 0x24); Int32(time + 4);
+            Emit(0x48, 0x8D, 0x84, 0x24); Int32(time); Jump(timeDone);
+            Mark(infinite); Emit(0x31, 0xC0);
+            Mark(timeDone); Emit(0x48, 0x89, 0x44, 0x24, 0x20);
+            Emit(0x31, 0xC9, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9);
+            for (int i = 0; i < sets.Length; i++)
+            {
+                var empty = new Label();
+                Emit(0x83, 0xBC, 0x24); Int32(sets[i]); Emit(0);
+                JumpCondition(0x84, empty);
+                if (i == 0) Emit(0x48, 0x8D, 0x94, 0x24);
+                else if (i == 1) Emit(0x4C, 0x8D, 0x84, 0x24);
+                else Emit(0x4C, 0x8D, 0x8C, 0x24);
+                Int32(sets[i]);
+                Mark(empty);
+            }
+            CallImport(select.IatOffset);
+            var failed = new Label(); var done = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x88, failed);
+            // Do not use select's return count: a descriptor can be present
+            // in multiple result sets. Count distinct nonzero result records.
+            // No output record has been modified on an OS failure.
+            LoadSlot(original); StoreSlot(cursor);
+            LoadSlot(count); StoreSlot(remaining);
+            var output = new Label();
+            Mark(output);
+            LoadPointerRcx(cursor);
+            Emit(0x48, 0x8B, 0x09); CallRaw(tcpFind);
+            CheckRaxNonzero("tcpPoll: invalid or closed token");
+            Emit(0x48, 0x8B, 0x50, 0x08);
+            Emit(0x48, 0x89, 0x94, 0x24); Int32(handle);
+            ClearNamedRoot(mask);
+            for (int i = 0; i < sets.Length; i++)
+            {
+                var skip = new Label();
+                Emit(0x83, 0xBC, 0x24); Int32(sets[i]); Emit(0);
+                JumpCondition(0x84, skip);
+                LoadPointerRcx(handle);
+                Emit(0x48, 0x8D, 0x94, 0x24); Int32(sets[i]);
+                CallImport(isSet.IatOffset);
+                Emit(0x85, 0xC0); JumpCondition(0x84, skip);
+                Emit(0x83, 0x8C, 0x24); Int32(mask); Emit((byte)(1 << i));
+                Mark(skip);
+            }
+            Emit(0x8B, 0x84, 0x24); Int32(mask);
+            LoadPointerRcx(cursor);
+            Emit(0x89, 0x41, 0x0C);
+            var noReady = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x84, noReady);
+            Emit(0x48, 0xFF, 0x84, 0x24); Int32(ready);
+            Mark(noReady);
+            Emit(0x48, 0x83, 0x84, 0x24); Int32(cursor); Emit(16);
+            Emit(0x48, 0xFF, 0x8C, 0x24); Int32(remaining);
+            JumpCondition(0x85, output);
+            TcpClearError();
+            LoadSlot(ready); Jump(done);
+            Mark(failed); TcpSaveError(error); LoadInteger(ulong.MaxValue);
+            Mark(done); EndFrame(false);
+        }
+
+        public void MachineTcpResolveOne(int host, ForeignSignature owner)
+        {
+            CheckThreadOwner(owner);
+            int address = NewSlot(); ClearNamedRoot(address);
+            LoadPointerRcx(host);
+            Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
+            Emit(0x41, 0xB8); Int32(1);
+            CallRaw(tcpResolveRuntime);
+            ValueToRax();
+            var done = new Label();
+            Emit(0x48, 0x83, 0xF8, 0xFF); JumpCondition(0x84, done);
+            Emit(0x8B, 0x84, 0x24); Int32(address);
+            RaxToValue();
+            Mark(done);
+        }
+
+        public void MachineTcpResolveAll(int host, int buffer, int capacity, ForeignSignature owner, bool ipv6 = false)
+        {
+            CheckThreadOwner(owner);
+            TcpCheckRecords(buffer, capacity, ipv6 ? 3 : 2, ipv6 ? "netResolve6" : "tcpResolveAll4", ipv6);
+            LoadPointerRcx(host); LoadPointerRdx(buffer); LoadR8(capacity);
+            CallRaw(ipv6 ? ipv6ResolveRuntime : tcpResolveRuntime);
+        }
+
+        // Private RCX=UTF-16 host, RDX=IPv4 words or IPv6 endpoint records, R8=capacity.
+        // GetAddrInfoW returns an error code directly, unlike most Winsock
+        // calls. Free the entire system-allocated list exactly once.
+        public void EmitTcpResolveRuntime(ForeignSignature resolve, ForeignSignature free, bool ipv6 = false)
+        {
+            Mark(ipv6 ? ipv6ResolveRuntime : tcpResolveRuntime); BeginFrame(false);
+            int output = NewSlot(), capacity = NewSlot(), written = NewSlot();
+            Emit(0x48, 0x89, 0x94, 0x24); Int32(output);
+            Emit(0x4C, 0x89, 0x84, 0x24); Int32(capacity);
+            ClearNamedRoot(written);
+            int hints = NewSlot(); ClearNamedRoot(hints);
+            for (int i = 1; i < 6; i++) { int word = NewSlot(); ClearNamedRoot(word); }
+            int head = NewSlot(), cursor = NewSlot(); ClearNamedRoot(head);
+            // ADDRINFOW Win64 layout: four INTs, size_t ai_addrlen,
+            // ai_canonname, ai_addr, ai_next (48 bytes).
+            Emit(0xC7, 0x84, 0x24); Int32(hints + 4); Int32(ipv6 ? 23 : 2); // address family
+            Emit(0xC7, 0x84, 0x24); Int32(hints + 8); Int32(1); // SOCK_STREAM
+            Emit(0xC7, 0x84, 0x24); Int32(hints + 12); Int32(6); // IPPROTO_TCP
+            Emit(0x31, 0xD2);
+            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(hints);
+            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(head);
+            CallImport(resolve.IatOffset);
+            var failed = new Label(); var scan = new Label(); var next = new Label();
+            var release = new Label(); var noData = new Label(); var done = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x85, failed);
+            LoadSlot(head); StoreSlot(cursor);
+            Mark(scan);
+            LoadSlot(cursor); ValueToRax();
+            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, release);
+            Emit(0x83, 0x78, 0x04, ipv6 ? (byte)23 : (byte)2); JumpCondition(0x85, next);
+            Emit(0x48, 0x83, 0x78, 0x10, ipv6 ? (byte)Ipv6SockaddrSize : (byte)16); JumpCondition(0x82, next);
+            Emit(0x48, 0x8B, 0x48, 0x20);
+            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, next);
+            Emit(0x66, 0x83, 0x39, ipv6 ? (byte)23 : (byte)2); JumpCondition(0x85, next);
+            if (ipv6)
+            {
+                LoadPointerRdx(output);
+                WriteIpv6Endpoint();
+            }
+            else
+            {
+                Emit(0x8B, 0x51, 0x04, 0x0F, 0xCA); // ipv4 -> host order
+                LoadPointerRcx(output);
+                Emit(0x89, 0x11);
+            }
+            Emit(0x48, 0x83, 0x84, 0x24); Int32(output); Emit(ipv6 ? (byte)Ipv6EndpointSize : (byte)4);
+            Emit(0x48, 0xFF, 0x84, 0x24); Int32(written);
+            LoadSlot(written); ValueToRax();
+            Emit(0x48, 0x3B, 0x84, 0x24); Int32(capacity);
+            JumpCondition(0x83, release);
+            Mark(next);
+            LoadSlot(cursor); ValueToRax();
+            Emit(0x48, 0x8B, 0x40, 0x28); RaxToValue(); StoreSlot(cursor);
+            Jump(scan);
+            Mark(release);
+            LoadPointerRcx(head);
+            var freed = new Label();
+            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, freed);
+            CallImport(free.IatOffset);
+            Mark(freed);
+            LoadSlot(written); ValueToRax();
+            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, noData);
+            TcpClearError(); RaxToValue(); Jump(done);
+            Mark(noData);
+            Emit(0xB8); Int32(11004); // WSANO_DATA, no usable address
+            Mark(failed);
+            Emit(0x89, 0x05); DataReference(TcpRegistry() + 16);
+            LoadInteger(ulong.MaxValue);
+            Mark(done); EndFrame(false);
+        }
+
+        public void MachineTcpEndpoint(int token, bool port, ForeignSignature owner,
+            ForeignSignature operation, ForeignSignature error, int kind = 1)
+        {
+            int address = TcpSockaddr(port ? 32 : 16);
+            int length = NewSlot();
+            Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(port ? Ipv6SockaddrSize : 16);
+            LoadTcpSocket(token, owner, kind, port ? 0 : 2);
+            Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
+            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(length);
+            CallImport(operation.IatOffset);
+            var failed = new Label(); var done = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x85, failed);
+            if (port)
+            {
+                var v4 = new Label(); var familyDone = new Label();
+                Emit(0x66, 0x83, 0xBC, 0x24); Int32(address); Emit(23);
+                JumpCondition(0x85, v4);
+                CheckSocketAddress(address, length, true);
+                Jump(familyDone);
+                Mark(v4); CheckSocketAddress(address, length, false);
+                Mark(familyDone);
+            }
+            else CheckSocketAddress(address, length, false);
+            if (port)
+            {
+                Emit(0x0F, 0xB7, 0x84, 0x24); Int32(address + 2);
+                Emit(0x66, 0xC1, 0xC0, 0x08);
+            }
+            else
+            {
+                Emit(0x8B, 0x84, 0x24); Int32(address + 4);
+                Emit(0x0F, 0xC8);
+            }
+            TcpClearError(); RaxToValue(); Jump(done);
+            Mark(failed); TcpSaveError(error); LoadInteger(ulong.MaxValue);
+            Mark(done);
+        }
+
+        public void MachineTcpClose(int token, ForeignSignature owner, int kind = 1)
+        {
+            LoadTcpSocket(token, owner, kind);
+            Emit(0x48, 0x89, 0xC1); CallRaw(tcpCloseSlot);
+        }
+
+        public void MachineTcpStats(ForeignSignature owner, bool error, int kind = 1)
+        {
+            CheckThreadOwner(owner);
+            if (error) { Emit(0x48, 0x63, 0x05); DataReference(TcpRegistry() + 16); }
+            else { Emit(0x48, 0x8B, 0x05); DataReference(TcpRegistry() + (kind == 2 ? 24 : 8)); }
+            RaxToValue();
+        }
+
+        public void MachineTcpCloseAll(ForeignSignature owner, int kind = 1)
+        {
+            CheckThreadOwner(owner);
+            Emit(0xB9); Int32(kind); // 0 all, otherwise one protocol
+            CallRaw(tcpCloseAll);
+        }
+
+        public void EmitTcpRuntime(ForeignSignature close, ForeignSignature error)
+        {
+            int registry = TcpRegistry();
+            // RCX=token; RAX=record or zero. Top two bits must be 11.
+            Mark(tcpFind); BeginFrame(false);
+            var scan = new Label(); var found = new Label(); var miss = new Label();
+            Emit(0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE8, 0x3E, 0x83, 0xF8, 0x03);
+            JumpCondition(0x85, miss);
+            Emit(0x48, 0x8D, 0x05); DataReference(registry + TcpHeaderSize);
+            Emit(0xBA); Int32(TcpCapacity);
+            Mark(scan);
+            Emit(0x48, 0x39, 0x08); JumpCondition(0x84, found);
+            Emit(0x48, 0x83, 0xC0, TcpSlotSize);
+            Emit(0xFF, 0xCA); JumpCondition(0x85, scan);
+            Mark(miss); Emit(0x31, 0xC0);
+            Mark(found); EndFrame(false);
+
+            // RCX=record. Failed closes keep the record live, so caller may
+            // inspect the cached error and retry. Success reclaims the slot.
+            Mark(tcpCloseSlot); BeginFrame(false);
+            int context = NewSlot();
+            Emit(0x48, 0x89, 0x8C, 0x24); Int32(context);
+            Emit(0x48, 0x8B, 0x49, 0x08);
+            CallImport(close.IatOffset);
+            var failed = new Label(); var done = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x85, failed);
+            LoadPointerRcx(context);
+            var isUdp = new Label(); var counted = new Label();
+            Emit(0x83, 0x79, 0x10, 0x02); JumpCondition(0x84, isUdp);
+            Emit(0x48, 0xFF, 0x0D); DataReference(registry + 8); Jump(counted);
+            Mark(isUdp);
+            Emit(0x48, 0xFF, 0x0D); DataReference(registry + 24);
+            Mark(counted);
+            Emit(0x48, 0xC7, 0x01); Int32(0);
+            Emit(0x48, 0xC7, 0x41, 0x08); Int32(0);
+            Emit(0x48, 0xC7, 0x41, 0x10); Int32(0);
+            for (int offset = 24; offset < TcpSlotSize; offset += 8)
+            { Emit(0x48, 0xC7, 0x41, (byte)offset); Int32(0); }
+            TcpClearError(); LoadInteger(1); Jump(done);
+            Mark(failed); TcpSaveError(error); LoadInteger(0);
+            Mark(done); EndFrame(false);
+
+            Mark(tcpCloseAll); BeginFrame(false);
+            int kind = NewSlot();
+            Emit(0x48, 0x89, 0x8C, 0x24); Int32(kind);
+            Emit(0x48, 0x8D, 0x05); DataReference(registry + TcpHeaderSize);
+            int cursor = SaveRax();
+            LoadInteger(TcpCapacity);
+            int remaining = NewSlot(); StoreSlot(remaining);
+            LoadInteger(0);
+            int closed = NewSlot(); StoreSlot(closed);
+            var next = new Label(); var skip = new Label();
+            Mark(next);
+            LoadPointerRcx(cursor);
+            Emit(0x48, 0x83, 0x39, 0x00); JumpCondition(0x84, skip);
+            var closeThis = new Label();
+            Emit(0x8B, 0x84, 0x24); Int32(kind);
+            Emit(0x85, 0xC0); JumpCondition(0x84, closeThis);
+            Emit(0x39, 0x41, 0x10); JumpCondition(0x85, skip);
+            Mark(closeThis);
+            CallRaw(tcpCloseSlot);
+            ValueToRax(); CheckRaxNonzero("tcp: close-all failed");
+            Emit(0x48, 0xFF, 0x84, 0x24); Int32(closed);
+            Mark(skip);
+            Emit(0x48, 0x83, 0x84, 0x24); Int32(cursor); Emit(TcpSlotSize);
+            Emit(0x48, 0xFF, 0x8C, 0x24); Int32(remaining);
+            JumpCondition(0x85, next);
+            LoadSlot(closed); EndFrame(false);
         }
 
         // Use the process's default Windows thread pool. The work object is
@@ -1818,36 +3880,54 @@ namespace STL.Compiler.Native
             Mark(done); EndFrame(false);
         }
 
-        public void ForeignCall(ForeignSignature signature, int[] slots, bool discardResult = false)
+        public void ForeignCall(ForeignSignature signature, int[] slots, bool discardResult = false, int aggregateResult = -1)
         {
-            // Win64 uses positional registers for the first four arguments.
-            // Stack arguments 5..12 use the reserved outgoing area [rsp+32..88].
-            // Copy them before loading any volatile argument registers.
-            for (int i = 4; i < slots.Length; i++)
+            // A large returned record adds a hidden first ABI argument.
+            // All subsequent positions (including XMM choices and stack slots)
+            // shift by one. The existing 12-slot outgoing area remains bounded.
+            int shift = signature.HasHiddenAggregateResult ? 1 : 0;
+            int total = slots.Length + shift;
+            if (total > 12 || (signature.Result == ForeignKind.Aggregate && aggregateResult < 0))
+                throw new InvalidOperationException("Invalid aggregate ABI call.");
+            for (int i = 4; i < total; i++)
             {
-                Emit(0x48, 0x8B, 0x84, 0x24); Int32(slots[i]); // mov rax,[rsp+slot]
-                Emit(0x48, 0x89, 0x84, 0x24); Int32(i * 8); // mov [rsp+8*i],rax
+                Emit(0x48, 0x8B, 0x84, 0x24); Int32(slots[i - shift]);
+                Emit(0x48, 0x89, 0x84, 0x24); Int32(i * 8);
             }
-            for (int i = 0; i < Math.Min(4, slots.Length); i++)
+            for (int i = 0; i < Math.Min(4, total); i++)
             {
-                if (signature.Parameters[i] == ForeignKind.F64 || signature.Parameters[i] == ForeignKind.F32 ||
-                    signature.Parameters[i] == ForeignKind.TypedFloat64 || signature.Parameters[i] == ForeignKind.TypedFloat32)
+                if (i < shift) { LoadPointerRcx(aggregateResult); continue; }
+                int slot = slots[i - shift];
+                ForeignKind kind = signature.Parameters[i - shift];
+                if (kind == ForeignKind.F64 || kind == ForeignKind.F32 ||
+                    kind == ForeignKind.TypedFloat64 || kind == ForeignKind.TypedFloat32)
                 {
-                    Emit(signature.Parameters[i] == ForeignKind.F32 || signature.Parameters[i] == ForeignKind.TypedFloat32 ? (byte)0xF3 : (byte)0xF2,
-                        0x0F, 0x10, (byte)(0x84 + i * 8), 0x24); Int32(slots[i]);
+                    Emit(kind == ForeignKind.F32 || kind == ForeignKind.TypedFloat32 ? (byte)0xF3 : (byte)0xF2,
+                        0x0F, 0x10, (byte)(0x84 + i * 8), 0x24); Int32(slot);
                 }
                 else
                 {
                     switch (i)
                     {
-                        case 0: LoadPointerRcx(slots[i]); break;
-                        case 1: LoadPointerRdx(slots[i]); break;
-                        case 2: LoadR8(slots[i]); break;
-                        case 3: LoadR9(slots[i]); break;
+                        case 0: LoadPointerRcx(slot); break;
+                        case 1: LoadPointerRdx(slot); break;
+                        case 2: LoadR8(slot); break;
+                        case 3: LoadR9(slot); break;
                     }
                 }
             }
             CallImport(signature.IatOffset);
+            if (signature.Result == ForeignKind.Aggregate)
+            {
+                if (shift == 0)
+                {
+                    RaxToValue();
+                    MachineStore(aggregateResult, signature.ResultAggregateSize * 8, false);
+                }
+                else CheckRaxEqualsSlot(aggregateResult, "extern: aggregate return pointer mismatch");
+                LoadSlot(aggregateResult);
+                return;
+            }
             if (discardResult)
             {
                 // The external call already happened; the caller can still copy back buffers.
@@ -1991,6 +4071,32 @@ namespace STL.Compiler.Native
 
         public void RuntimeFailure(string message)
         {
+            if (nativeThreadFrame)
+            {
+                // CreateThread workers deliberately never enter the CRT or
+                // managed collector. Report a fatal guard via Win32 stdout
+                // (best effort if the process has no console/output handle).
+                byte[] bytes = Encoding.UTF8.GetBytes("STL runtime error: " + message + "\r\n");
+                int threadOffset;
+                if (!threadRuntimeMessages.TryGetValue(message, out threadOffset))
+                {
+                    threadOffset = ReserveData(bytes, 1);
+                    threadRuntimeMessages.Add(message, threadOffset);
+                }
+                Emit(0xB9); Int32(-11); // STD_OUTPUT_HANDLE
+                CallImport(threadStdHandle.IatOffset);
+                Emit(0x48, 0x89, 0xC1); // handle
+                Emit(0x48, 0x8D, 0x15); DataReference(threadOffset); // buffer
+                Emit(0x41, 0xB8); Int32(bytes.Length);
+                // Rootless frames have an unused 16-byte root header.
+                Emit(0x4C, 0x8D, 0x4C, 0x24, 0x60); // &bytesWritten (DWORD)
+                Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0); // lpOverlapped
+                CallImport(threadWriteFile.IatOffset);
+                Emit(0xB9); Int32(2);
+                CallImport(threadExitProcess.IatOffset);
+                Emit(0x0F, 0x0B);
+                return;
+            }
             int offset;
             if (!runtimeMessages.TryGetValue(message, out offset))
             {
@@ -2065,6 +4171,101 @@ namespace STL.Compiler.Native
             Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax, xmm0
             Emit(0x48, 0x89, 0x02); // mov [rdx], rax
             Emit(0x66, 0x48, 0x0F, 0x6E, 0xC2); // movq xmm0, rdx
+        }
+
+        // Packed transfers expose only the payload, never GC headers or
+        // managed interior pointers. Importing is restricted to integer tags.
+        private void PackedIntegerBytes(int tag)
+        {
+            if (tag < 4 || tag > 12) throw new ArgumentOutOfRangeException(nameof(tag));
+            CompareRaxConstant(10000000);
+            RuntimeCheck(0x86, "binary array: element count exceeds 10000000");
+            int width = PackedWidth(tag);
+            if (width == 0)
+            {
+                Emit(0x48, 0x83, 0xC0, 0x07);
+                Emit(0x48, 0xC1, 0xE8, 0x03); // ceil(count/8)
+            }
+            else if (width != 1)
+                Emit(0x48, 0xC1, 0xE0, (byte)(width == 2 ? 1 : width == 4 ? 2 : 3));
+            CompareRaxConstant(64UL * 1024 * 1024);
+            RuntimeCheck(0x86, "binary array: payload exceeds 64 MiB");
+        }
+
+        public void PackedArrayByteSize(int array, int tag)
+        {
+            LoadPointerRcx(array);
+            CheckRcxNonzero("binary array: null array");
+            Emit(0x83, 0x79, 0xFC, 0x04); RuntimeCheck(0x84, "binary array: packed storage required");
+            Emit(0x48, 0x83, 0x79, 0x08, (byte)tag);
+            RuntimeCheck(0x84, "binary array: element type mismatch");
+            Emit(0x48, 0x8B, 0x01); // mov rax,[rcx] (element count)
+            PackedIntegerBytes(tag);
+            RaxToValue();
+        }
+
+        private void CheckPackedCapacity(int bytes, int capacity)
+        {
+            LoadSlot(bytes); ValueToRax();
+            Emit(0x48, 0x3B, 0x84, 0x24); Int32(capacity);
+            RuntimeCheck(0x86, "binary array: buffer capacity too small");
+        }
+
+        private void CopyPackedToMemory(int array, int address, int bytes)
+        {
+            CheckBinaryBuffer(address, bytes, "binary array");
+            LoadPointerRcx(address); LoadPointerRdx(array);
+            Emit(0x48, 0x83, 0xC2, 0x10); // payload begins at array+16
+            LoadR8(bytes); CallImport(PeWriter.MemmoveIat);
+        }
+
+        public void ArrayToMemory(int array, int tag)
+        {
+            PackedArrayByteSize(array, tag);
+            int bytes = NewSlot(); StoreSlot(bytes);
+            MachineAlloc(); // no managed GC; zero length rejected
+            int address = NewSlot(); StoreSlot(address);
+            CopyPackedToMemory(array, address, bytes);
+            LoadSlot(address);
+        }
+
+        public void ArrayWriteMemory(int array, int address, int capacity, int tag)
+        {
+            PackedArrayByteSize(array, tag);
+            int bytes = NewSlot(); StoreSlot(bytes);
+            CheckPackedCapacity(bytes, capacity);
+            CopyPackedToMemory(array, address, bytes);
+            LoadSlot(bytes);
+        }
+
+        public void MemoryToArray(int address, int capacity, int tag)
+        {
+            ValueToRax();
+            CheckRaxNonzero("binary array: zero element count");
+            int count = SaveRax();
+            PackedIntegerBytes(tag);
+            int bytes = SaveRax();
+            CheckPackedCapacity(bytes, capacity);
+            CheckBinaryBuffer(address, bytes, "binary array");
+
+            LoadSlot(count); ValueToRax(); RaxToNumber(); // bounded count is exact
+            NewArray(tag);
+            int array = NewSlot(); StoreSlot(array); // managed root
+            LoadPointerRcx(array); Emit(0x48, 0x83, 0xC1, 0x10);
+            LoadPointerRdx(address); LoadR8(bytes); CallImport(PeWriter.MemmoveIat);
+            if (tag == 4)
+            {
+                // Canonical uint1 serialization: clear unused high bits.
+                LoadPointerRcx(count);
+                Emit(0x83, 0xE1, 0x07); // remainder = count & 7
+                var aligned = new Label(); JumpCondition(0x84, aligned);
+                Emit(0xB8); Int32(1);
+                Emit(0xD3, 0xE0, 0xFF, 0xC8); // (1 << cl) - 1
+                LoadPointerRdx(array); LoadR8(bytes);
+                Emit(0x42, 0x20, 0x44, 0x02, 0x0F); // and byte [rdx+r8+15],al
+                Mark(aligned);
+            }
+            LoadSlot(array);
         }
 
         public void ArrayLength()
@@ -2288,6 +4489,96 @@ namespace STL.Compiler.Native
             EmitAllocator();
             EmitCollector();
             EmitUtf8Converter();
+            if (rawTracker >= 0) EmitRawTracker();
+        }
+
+        // Manual-heap metadata is not in the GC list and never precedes the
+        // user payload. Pass the original CRT pointer to DLLs. The helpers
+        // run on the STL thread, just like the existing heap runtime.
+        private void EmitRawTracker()
+        {
+            int head = RawTracker(), bytes = head + 8, count = head + 16;
+            // RCX=input pointer; RAX=node or zero; RDX=offset; R8=link to node.
+            Mark(rawFind); BeginFrame(false);
+            var loop = new Label(); var advance = new Label();
+            var miss = new Label(); var found = new Label();
+            Emit(0x4C, 0x8D, 0x05); DataReference(head);
+            Mark(loop);
+            Emit(0x49, 0x8B, 0x00); // rax=[r8]
+            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, miss);
+            Emit(0x48, 0x89, 0xCA); // rdx=rcx
+            Emit(0x48, 0x2B, 0x50, 0x08); JumpCondition(0x82, advance);
+            Emit(0x48, 0x3B, 0x50, 0x10); JumpCondition(0x82, found);
+            Mark(advance);
+            Emit(0x49, 0x89, 0xC0); Jump(loop); // next link is at node offset 0
+            Mark(miss); Emit(0x31, 0xD2);
+            Mark(found); EndFrame(false);
+
+            // RCX=requested size, returns the original zeroed CRT pointer.
+            Mark(rawAllocate); BeginFrame(false);
+            int size = NewSlot();
+            Emit(0x48, 0x89, 0x8C, 0x24); Int32(size);
+            LoadPointerRdx(size); Emit(0xB9); Int32(1);
+            CallImport(PeWriter.CallocIat);
+            CheckRaxNonzero("memAlloc: allocation failed");
+            int payload = SaveRax();
+            Emit(0xB9); Int32(1); Emit(0xBA); Int32(24);
+            CallImport(PeWriter.CallocIat);
+            CheckRaxNonzero("memAlloc: allocation metadata failed");
+            // Node fields: next, payload, size. Publish only initialized nodes.
+            Emit(0x48, 0x8B, 0x15); DataReference(head);
+            Emit(0x48, 0x89, 0x10);
+            LoadPointerRdx(payload); Emit(0x48, 0x89, 0x50, 0x08);
+            LoadPointerRdx(size); Emit(0x48, 0x89, 0x50, 0x10);
+            Emit(0x48, 0x89, 0x05); DataReference(head);
+            Emit(0x48, 0x01, 0x15); DataReference(bytes);
+            Emit(0x48, 0xFF, 0x05); DataReference(count);
+            LoadSlot(payload); ValueToRax(); EndFrame(false);
+
+            // RCX=base or zero. Only exact live bases can be freed.
+            Mark(rawFree); BeginFrame(false);
+            var freeDone = new Label();
+            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, freeDone);
+            CallRaw(rawFind);
+            CheckRaxNonzero("memFree: address is not a live STL allocation");
+            Emit(0x48, 0x85, 0xD2);
+            RuntimeCheck(0x84, "memFree: allocation base required");
+            int node = SaveRax();
+            Emit(0x48, 0x8B, 0x10); Emit(0x49, 0x89, 0x10); // *link=node->next
+            Emit(0x48, 0x8B, 0x50, 0x10);
+            Emit(0x48, 0x29, 0x15); DataReference(bytes);
+            Emit(0x48, 0xFF, 0x0D); DataReference(count);
+            Emit(0x48, 0x8B, 0x48, 0x08); CallImport(PeWriter.FreeIat);
+            LoadPointerRcx(node); CallImport(PeWriter.FreeIat);
+            Mark(freeDone); EndFrame(false);
+
+            // RCX=base or zero, RDX=new size. Retain the same list node, so
+            // moved allocations never leave stale entries in the registry.
+            Mark(rawReallocate); BeginFrame(false);
+            var newAllocation = new Label(); var reallocDone = new Label();
+            int requested = NewSlot();
+            Emit(0x48, 0x89, 0x94, 0x24); Int32(requested);
+            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, newAllocation);
+            CallRaw(rawFind);
+            CheckRaxNonzero("memRealloc: address is not a live STL allocation");
+            Emit(0x48, 0x85, 0xD2);
+            RuntimeCheck(0x84, "memRealloc: allocation base required");
+            int originalNode = SaveRax();
+            Emit(0x48, 0x8B, 0x48, 0x08);
+            LoadPointerRdx(requested); CallImport(PeWriter.ReallocIat);
+            CheckRaxNonzero("memRealloc: allocation failed");
+            // No calls until registry is consistent again.
+            LoadPointerRcx(originalNode);
+            Emit(0x48, 0x8B, 0x51, 0x10);
+            Emit(0x48, 0x29, 0x15); DataReference(bytes);
+            Emit(0x48, 0x89, 0x41, 0x08);
+            LoadPointerRdx(requested);
+            Emit(0x48, 0x89, 0x51, 0x10);
+            Emit(0x48, 0x01, 0x15); DataReference(bytes);
+            Jump(reallocDone);
+            Mark(newAllocation);
+            LoadPointerRcx(requested); CallRaw(rawAllocate);
+            Mark(reallocDone); EndFrame(false);
         }
 
         private void EmitAllocator()
@@ -2473,43 +4764,144 @@ namespace STL.Compiler.Native
             return wide;
         }
 
-        private void LoadWideMode(string mode)
-        {
-            if ((strings.Count & 1) != 0) strings.Add(0);
-            int offset = checked(PeWriter.DataSize + strings.Count);
-            strings.AddRange(Encoding.Unicode.GetBytes(mode + "\0"));
-            Emit(0x48, 0x8D, 0x15); DataReference(offset); // lea rdx, mode
-        }
-
         private int OpenFile(int widePath, string mode)
         {
-            LoadPointerRcx(widePath); LoadWideMode(mode);
-            CallImport(PeWriter.WfopenIat); CheckRaxNonzero("cannot open file");
-            return SaveRax();
+            bool append = mode.StartsWith("a", StringComparison.Ordinal);
+            bool update = mode.Contains("+");
+            uint access = mode.StartsWith("r", StringComparison.Ordinal) ? 0x80000000u : 0x40000000u;
+            if (update) access = 0xC0000000u;
+            // Append-only access makes every write append, even after binSeek.
+            if (append) access = update ? 0x80000004u : 4u;
+            int disposition = append ? 4 : mode.StartsWith("w", StringComparison.Ordinal) ? 2 : 3;
+            LoadPointerRcx(widePath); Emit(0xBA); Int32(unchecked((int)access));
+            Emit(0x41, 0xB8); Int32(1); // FILE_SHARE_READ
+            Emit(0x45, 0x31, 0xC9); // security attributes = NULL
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(disposition);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(128);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x30); Int32(0);
+            CallImport(PeWriter.CreateFileWIat);
+            Emit(0x48, 0x83, 0xF8, 0xFF); RuntimeCheck(0x85, "cannot open file");
+            int file = SaveRax();
+            if (append)
+            {
+                LoadPointerRcx(file); Emit(0x31, 0xD2, 0x45, 0x31, 0xC0, 0x41, 0xB9); Int32(2);
+                CallImport(PeWriter.SetFilePointerExIat); CheckEaxNonzero("file seek failed");
+            }
+            return file;
         }
 
         private void CloseFile(int file)
         {
-            LoadPointerRcx(file); CallImport(PeWriter.FcloseIat);
-            CheckEaxZero("file close failed");
+            LoadPointerRcx(file); CallImport(PeWriter.CloseHandleIat);
+            CheckEaxNonzero("file close failed");
+        }
+
+        private int FileSize(int file)
+        {
+            int size = NewSlot();
+            LoadPointerRcx(file); Emit(0x48, 0x8D, 0x94, 0x24); Int32(size);
+            CallImport(PeWriter.GetFileSizeExIat); CheckEaxNonzero("file size unavailable");
+            return size;
+        }
+
+        private int TransferFile(int file, int buffer, int count, bool write)
+        {
+            int actual = NewSlot();
+            Emit(0x48, 0xC7, 0x84, 0x24); Int32(actual); Int32(0);
+            LoadPointerRcx(file); LoadPointerRdx(buffer); LoadR8(count);
+            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(actual);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0);
+            CallImport(write ? PeWriter.WriteFileIat : PeWriter.ReadFileIat);
+            CheckEaxNonzero(write ? "file write failed" : "file read failed");
+            LoadSlot(actual); ValueToRax();
+            if (write) CheckRaxEqualsSlot(count, "file short write");
+            return actual;
+        }
+
+        private void CheckBinaryBuffer(int buffer, int count, string operation)
+        {
+            LoadPointerRcx(buffer);
+            CheckRcxNonzero(operation + ": null buffer");
+            LoadPointerRdx(count);
+            var empty = new Label();
+            Emit(0x48, 0x85, 0xD2); JumpCondition(0x84, empty);
+            Emit(0x48, 0x8D, 0x44, 0x11, 0xFF); // lea rax,[rcx+rdx-1]
+            Emit(0x48, 0x39, 0xC8); RuntimeCheck(0x83, operation + ": address range overflow");
+            Mark(empty);
+        }
+
+        private void CheckRcxNonzero(string message)
+        {
+            Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, message);
+        }
+
+        private void LoadBinaryHandle(int file, string operation)
+        {
+            LoadPointerRcx(file);
+            CheckRcxNonzero(operation + ": null file handle");
+        }
+
+        public void BinaryOpen(int path, string mode)
+        {
+            int file = OpenFile(WidePath(path), mode);
+            LoadSlot(file);
+        }
+
+        public void BinaryFinish(int file, bool close)
+        {
+            LoadBinaryHandle(file, close ? "binClose" : "binFlush");
+            CallImport(close ? PeWriter.CloseHandleIat : PeWriter.FlushFileBuffersIat);
+            CheckEaxNonzero(close ? "binClose: file close failed" : "binFlush: file flush failed");
+            LoadInteger(1);
+        }
+
+        public void BinaryTell(int file)
+        {
+            int position = NewSlot();
+            LoadBinaryHandle(file, "binTell");
+            Emit(0x31, 0xD2, 0x4C, 0x8D, 0x84, 0x24); Int32(position);
+            Emit(0x41, 0xB9); Int32(1); // FILE_CURRENT
+            CallImport(PeWriter.SetFilePointerExIat); CheckEaxNonzero("binTell: file position unavailable");
+            LoadSlot(position);
+        }
+
+        public void BinarySeek(int file, int offset)
+        {
+            ValueToRax(); CompareRaxConstant(2);
+            RuntimeCheck(0x86, "binSeek: origin must be 0, 1 or 2");
+            Emit(0x49, 0x89, 0xC1); // r9 = origin
+            int position = NewSlot();
+            LoadBinaryHandle(file, "binSeek"); LoadPointerRdx(offset);
+            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(position);
+            CallImport(PeWriter.SetFilePointerExIat); CheckEaxNonzero("binSeek: file seek failed");
+            LoadSlot(position);
+        }
+
+        public void BinarySize(int path)
+        {
+            int file = OpenFile(WidePath(path), "rb");
+            int size = FileSize(file); CloseFile(file); LoadSlot(size);
+        }
+
+        public void BinaryTransfer(int file, int buffer, bool write)
+        {
+            string operation = write ? "binWrite" : "binRead";
+            ValueToRax(); CompareRaxConstant(64UL * 1024 * 1024);
+            RuntimeCheck(0x86, operation + ": size exceeds 64 MiB");
+            int count = SaveRax(); CheckBinaryBuffer(buffer, count, operation);
+            LoadSlot(TransferFile(file, buffer, count, write));
         }
 
         public void FileRead(int path)
         {
             int file = OpenFile(WidePath(path), "rb");
-            LoadPointerRcx(file); Emit(0x31, 0xD2, 0x41, 0xB8); Int32(2);
-            CallImport(PeWriter.FseekIat); CheckEaxZero("file seek failed");
-            LoadPointerRcx(file); CallImport(PeWriter.FtellIat);
-            Emit(0x85, 0xC0); RuntimeCheck(0x89, "file size unavailable");
-            Emit(0x3D); Int32(67108864); RuntimeCheck(0x86, "file exceeds 64 MiB");
-            // ftell returns a 32-bit signed long in Windows; zero-extend.
-            Emit(0x89, 0xC0); int size = SaveRax();
-            LoadPointerRcx(file); Emit(0x31, 0xD2, 0x45, 0x31, 0xC0);
-            CallImport(PeWriter.FseekIat); CheckEaxZero("file seek failed");
+            int size = FileSize(file);
+            LoadSlot(size); ValueToRax(); CompareRaxConstant(67108864);
+            RuntimeCheck(0x86, "file exceeds 64 MiB");
             LoadPointerRcx(size); Emit(0x48, 0xFF, 0xC1);
             AllocateString(); int buffer = SaveRax();
-            LoadPointerRcx(buffer); Emit(0xBA); Int32(1);
-            LoadR8(size); LoadR9(file); CallImport(PeWriter.FreadIat);
+            int actual = TransferFile(file, buffer, size, false);
+            LoadSlot(actual); ValueToRax();
             CheckRaxEqualsSlot(size, "file read failed or file size changed");
             CloseFile(file);
             // Reject embedded NUL: native strings are NUL-terminated.
@@ -2538,9 +4930,9 @@ namespace STL.Compiler.Native
             {
                 LoadPointerRcx(text); CallImport(PeWriter.StrlenIat);
                 int count = SaveRax();
-                LoadPointerRcx(text); Emit(0xBA); Int32(1);
-                LoadR8(count); LoadR9(file); CallImport(PeWriter.FwriteIat);
-                CheckRaxEqualsSlot(count, "file write failed");
+                LoadSlot(count); ValueToRax(); CompareRaxConstant(uint.MaxValue);
+                RuntimeCheck(0x86, "file write exceeds DWORD limit");
+                TransferFile(file, text, count, true);
             }
             CloseFile(file); LoadNumber(0);
         }

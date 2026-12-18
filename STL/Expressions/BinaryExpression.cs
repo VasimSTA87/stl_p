@@ -52,24 +52,10 @@ namespace STL.Expressions
                 }
             }
 
+            if (SizedTypes.IsBitwise(operration)) return SizedTypes.Bitwise(operration, v1, v2);
+
             Value typedResult;
             if (SizedTypes.TryArithmetic(operration, v1, v2, out typedResult)) return typedResult;
-
-            if (operration == "&" || operration == "|" || operration == "^" ||
-                operration == "<<" || operration == ">>")
-            {
-                int aInt = v1.ToInt();
-                int bInt = v2.ToInt();
-
-                switch (operration)
-                {
-                    case "&": return new DoubleValue(aInt & bInt);
-                    case "|": return new DoubleValue(aInt | bInt);
-                    case "^": return new DoubleValue(aInt ^ bInt);
-                    case "<<": return new DoubleValue(aInt << bInt);
-                    case ">>": return new DoubleValue(aInt >> bInt);
-                }
-            }
 
             double a = v1.ToDouble();
             double b = v2.ToDouble();

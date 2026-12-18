@@ -1,0 +1,1 @@
+STL patch 08: native memFill(address byte count), returns destination. Raw memory: caller must ensure valid writable range. Maximum 64 MiB per call. Apply with git apply --check stl_08_memory_fill.patch then git apply stl_08_memory_fill.patch. Rebuild STL and compile tests/NativeMemoryFill.stl; compare output with expected file. Native only. Windows execution not tested.

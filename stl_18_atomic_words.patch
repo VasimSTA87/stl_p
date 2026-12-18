@@ -1,0 +1,1143 @@
+diff --git a/ROADMAP.md b/ROADMAP.md
+index 33283b7..562d354 100644
+--- a/ROADMAP.md
++++ b/ROADMAP.md
+@@ -30,3 +30,14 @@
+ - [ ] Почати перехід до самодостатнього дистрибутива; наразі STL/STL.csproj використовує .NET Framework 4.7.2, WinForms і Costura/Fody.
+ 
+ Правило релізу: не позначати можливість завершеною без перевірки; не ламати чинний синтаксис без документованого рішення. Патчі не замінюють повний стан вихідних файлів у Git.
++
++
++## Розширення системного програмування (0.2, патчі 16–18)
++- Додано реєстр ручної пам'яті й перевірені вказівники (16), передавання
++  C-сумісних структур за Win64 ABI та явні бітові зрізи (17).
++- Додано атомарні операції пам'яті, бар'єр та бітові функції для 8/16/32/64-бітних
++  слів (18). Реєстр ручної пам'яті й GC залишаються однопотоковими; API
++  довільних потоків не реалізовано.
++- Розширено загальний запуск регресій. Потрібна перевірка на Windows x64
++  після звичайного збирання; ізольовані тести машинних послідовностей не є
++  підтвердженням повної інтеграції. Етап 0.2 не вважається завершеним.
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 4332cd8..2b9585d 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -1935,12 +1935,51 @@ namespace STL.Compiler.Native
+             return result;
+         }
+ 
++        // Fixed-width native words: explicit suffixes avoid implicit promotion
++        // and make the accessed memory width independent of argument kinds.
++        private static bool TryFixedWordIntrinsic(string name, out string operation, out int width, out int arity)
++        {
++            operation = null; width = 0; arity = 0;
++            if (!name.StartsWith("atomic", StringComparison.Ordinal) &&
++                !name.StartsWith("bit", StringComparison.Ordinal)) return false;
++            string suffix = name.EndsWith("16", StringComparison.Ordinal) ? "16" :
++                name.EndsWith("32", StringComparison.Ordinal) ? "32" :
++                name.EndsWith("64", StringComparison.Ordinal) ? "64" :
++                name.EndsWith("8", StringComparison.Ordinal) ? "8" : null;
++            if (suffix == null) return false;
++            operation = name.Substring(0, name.Length - suffix.Length);
++            switch (operation)
++            {
++                case "atomicLoad":
++                case "bitPopCount": case "bitClz": case "bitCtz": case "bitByteSwap":
++                    arity = 1; break;
++                case "atomicStore": case "atomicExchange":
++                case "atomicFetchAdd": case "atomicFetchSub":
++                case "atomicFetchAnd": case "atomicFetchOr": case "atomicFetchXor":
++                case "bitRotl": case "bitRotr":
++                    arity = 2; break;
++                case "atomicCompareExchange":
++                    arity = 3; break;
++                default: return false;
++            }
++            width = int.Parse(suffix, System.Globalization.CultureInfo.InvariantCulture);
++            return true;
++        }
++
++        private static ValueKind FixedWordResult(string operation, int width)
++        {
++            return operation == "bitPopCount" || operation == "bitClz" || operation == "bitCtz" ?
++                ValueKind.uint8 : IntegerKind("uint" + width);
++        }
++
+         internal static bool IsMachineIntrinsic(string name)
+         {
+             if (name.StartsWith(":", StringComparison.Ordinal) || IsArrayMemoryIntrinsic(name) ||
+                 IsRawStructureIntrinsic(name)) return true;
+             bool store, bigEndian; ValueKind kind;
+             if (TryMemoryAccess(name, out store, out kind, out bigEndian)) return true;
++            string operation; int width, arity;
++            if (TryFixedWordIntrinsic(name, out operation, out width, out arity)) return true;
+             switch (name)
+             {
+                 case "memAlloc": case "memFree": case "memCopy": case "memFill": case "memCompare": case "memFind": case "memEqual":
+@@ -1951,7 +1990,7 @@ namespace STL.Compiler.Native
+                 case "ptrCheckedIndex": case "memLiveBytes": case "memLiveCount":
+                 case "binOpen": case "binClose": case "binRead": case "binWrite":
+                 case "binSeek": case "binTell": case "binSize": case "binFlush":
+-                case "asm64": case "nativeRdtsc": return true;
++                case "asm64": case "nativeRdtsc": case "atomicFence": case "cpuPause": return true;
+                 default: return false;
+             }
+         }
+@@ -1968,6 +2007,12 @@ namespace STL.Compiler.Native
+                 if (count != arity) throw BuiltinArity(name, arity);
+                 return IntegerKind("uint" + bits);
+             }
++            string operation; int width, wordArity;
++            if (TryFixedWordIntrinsic(name, out operation, out width, out wordArity))
++            {
++                if (count != wordArity) throw BuiltinArity(name, wordArity);
++                return FixedWordResult(operation, width);
++            }
+             bool store, bigEndian; ValueKind accessKind;
+             if (TryMemoryAccess(name, out store, out accessKind, out bigEndian))
+             {
+@@ -1975,7 +2020,8 @@ namespace STL.Compiler.Native
+                 if (count != arity) throw BuiltinArity(name, arity);
+                 return accessKind;
+             }
+-            int expected = name == "nativeRdtsc" || name == "memLiveBytes" || name == "memLiveCount" ? 0 :
++            int expected = name == "nativeRdtsc" || name == "atomicFence" || name == "cpuPause" ||
++                name == "memLiveBytes" || name == "memLiveCount" ? 0 :
+                 (name == "memReverse" || name == "memRealloc" || name == "memClone" || name == "binOpen" || name == "memCheck" || name == "memContains") ? 2 :
+                 (name == "binRead" || name == "binWrite" || name == "binSeek" || name == "ptrIndex" || name == "ptrCheckedIndex" || name == "memSlice" ||
+                  name == "memCopy" || name == "memFill" || name == "memCompare" || name == "memFind" ||
+@@ -2031,6 +2077,46 @@ namespace STL.Compiler.Native
+                 return result;
+             }
+             if (name == "nativeRdtsc") { emitter.MachineTimestamp(); return result; }
++            if (name == "atomicFence" || name == "cpuPause")
++            {
++                emitter.MachineSynchronization(name == "atomicFence"); return result;
++            }
++            string operation; int width, wordArity;
++            if (TryFixedWordIntrinsic(name, out operation, out width, out wordArity))
++            {
++                ValueKind word = IntegerKind("uint" + width);
++                if (operation.StartsWith("atomic", StringComparison.Ordinal))
++                {
++                    MachineArgument(args[0], ValueKind.uint64, name);
++                    int address = emitter.NewSlot(); emitter.StoreSlot(address);
++                    int first = -1, second = -1;
++                    if (wordArity >= 2)
++                    {
++                        MachineArgument(args[1], word, name);
++                        first = emitter.NewSlot(); emitter.StoreSlot(first);
++                    }
++                    if (wordArity == 3)
++                    {
++                        MachineArgument(args[2], word, name);
++                        second = emitter.NewSlot(); emitter.StoreSlot(second);
++                    }
++                    emitter.MachineAtomic(operation, width, address, first, second);
++                }
++                else
++                {
++                    MachineArgument(args[0], word, name);
++                    int countSlot = -1;
++                    if (wordArity == 2)
++                    {
++                        int value = emitter.NewSlot(); emitter.StoreSlot(value);
++                        MachineArgument(args[1], ValueKind.uint64, name);
++                        countSlot = emitter.NewSlot(); emitter.StoreSlot(countSlot);
++                        emitter.LoadSlot(value);
++                    }
++                    emitter.MachineWordBits(operation, width, countSlot);
++                }
++                return result;
++            }
+             if (name == "memLiveBytes" || name == "memLiveCount")
+             { emitter.MachineMemoryStats(name == "memLiveCount"); return result; }
+             if (name == "asm64")
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 7cef17e..8792c9a 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -645,6 +645,160 @@ namespace STL.Compiler.Native
+             }
+         }
+ 
++        // Width-specific integer instructions use DL/DX/EDX/RDX and AL/AX/
++        // EAX/RAX. Atomic instructions operate on normal, cacheable memory only.
++        private void FixedWordPrefix(int width, bool locked = false)
++        {
++            if (locked) Emit(0xF0);
++            if (width == 16) Emit(0x66);
++            else if (width == 64) Emit(0x48);
++        }
++
++        private void ZeroExtendWordRax(int width)
++        {
++            switch (width)
++            {
++                case 8: Emit(0x0F, 0xB6, 0xC0); break; // movzx eax,al
++                case 16: Emit(0x0F, 0xB7, 0xC0); break; // movzx eax,ax
++                case 32: Emit(0x89, 0xC0); break; // mov eax,eax
++                case 64: break;
++                default: throw new InvalidOperationException("Invalid word width.");
++            }
++        }
++
++        private void AtomicReadRax(int width)
++        {
++            switch (width)
++            {
++                case 8: Emit(0x0F, 0xB6, 0x01); break;
++                case 16: Emit(0x0F, 0xB7, 0x01); break;
++                case 32: Emit(0x8B, 0x01); break;
++                case 64: Emit(0x48, 0x8B, 0x01); break;
++                default: throw new InvalidOperationException("Invalid atomic width.");
++            }
++        }
++
++        private void AtomicCompareExchangeRdx(int width)
++        {
++            FixedWordPrefix(width, true);
++            Emit(0x0F, width == 8 ? (byte)0xB0 : (byte)0xB1, 0x11); // lock cmpxchg [rcx],rdx
++        }
++
++        public void MachineSynchronization(bool fence)
++        {
++            if (fence) Emit(0x0F, 0xAE, 0xF0); // mfence
++            else Emit(0xF3, 0x90); // pause (spin-loop hint)
++            LoadInteger(0);
++        }
++
++        public void MachineAtomic(string operation, int width, int address, int first, int second)
++        {
++            LoadPointerRcx(address);
++            Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, "atomic: null address");
++            if (width > 8)
++            {
++                Emit(0xF6, 0xC1, (byte)(width / 8 - 1)); // test cl, alignment mask
++                RuntimeCheck(0x84, "atomic: misaligned address");
++            }
++            // These operations intentionally do not consult the main-thread
++            // manual-heap registry. A live, naturally aligned word is required.
++            if (operation == "atomicLoad")
++            {
++                Emit(0x0F, 0xAE, 0xF0); // full fence before and after an aligned load
++                AtomicReadRax(width);
++                Emit(0x0F, 0xAE, 0xF0);
++            }
++            else if (operation == "atomicCompareExchange")
++            {
++                LoadSlot(first); ValueToRax(); // expected
++                LoadPointerRdx(second); // replacement
++                AtomicCompareExchangeRdx(width);
++            }
++            else if (operation == "atomicStore" || operation == "atomicExchange")
++            {
++                LoadPointerRdx(first);
++                FixedWordPrefix(width);
++                Emit(width == 8 ? (byte)0x86 : (byte)0x87, 0x11); // memory XCHG is implicitly locked
++                if (operation == "atomicStore") { LoadSlot(first); return; }
++                Emit(0x48, 0x89, 0xD0); // old word into RAX
++            }
++            else if (operation == "atomicFetchAdd" || operation == "atomicFetchSub")
++            {
++                LoadPointerRdx(first);
++                if (operation == "atomicFetchSub") Emit(0x48, 0xF7, 0xDA); // neg rdx, low width wraps
++                FixedWordPrefix(width, true);
++                Emit(0x0F, width == 8 ? (byte)0xC0 : (byte)0xC1, 0x11); // lock xadd [rcx],rdx
++                Emit(0x48, 0x89, 0xD0);
++            }
++            else
++            {
++                // Bitwise RMW must return the actual prior word, not a stale
++                // separate load. On contention CMPXCHG reloads the observed
++                // value in the accumulator, so retry without losing updates.
++                LoadR8(first); AtomicReadRax(width);
++                var retry = new Label(); Mark(retry);
++                Emit(0x48, 0x89, 0xC2); // mov rdx,rax
++                switch (operation)
++                {
++                    case "atomicFetchAnd": Emit(0x4C, 0x21, 0xC2); break;
++                    case "atomicFetchOr": Emit(0x4C, 0x09, 0xC2); break;
++                    case "atomicFetchXor": Emit(0x4C, 0x31, 0xC2); break;
++                    default: throw new InvalidOperationException("Invalid atomic operation.");
++                }
++                AtomicCompareExchangeRdx(width);
++                JumpCondition(0x85, retry); // jne
++            }
++            ZeroExtendWordRax(width);
++            RaxToValue();
++        }
++
++        // Baseline x64 instructions only: no dependency on optional POPCNT,
++        // LZCNT, TZCNT or BMI extensions. Width is the logical unsigned width.
++        public void MachineWordBits(string operation, int width, int count)
++        {
++            ValueToRax();
++            if (operation == "bitPopCount")
++            {
++                Emit(0x31, 0xC9); // xor ecx,ecx
++                var loop = new Label(); var done = new Label();
++                Mark(loop);
++                Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, done);
++                Emit(0x48, 0x8D, 0x50, 0xFF); // lea rdx,[rax-1]
++                Emit(0x48, 0x21, 0xD0); // and rax,rdx (clear lowest set bit)
++                Emit(0xFF, 0xC1); Jump(loop);
++                Mark(done); Emit(0x89, 0xC8); // mov eax,ecx
++            }
++            else if (operation == "bitClz" || operation == "bitCtz")
++            {
++                var empty = new Label(); var done = new Label();
++                Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, empty);
++                Emit(0x48, 0x0F, operation == "bitClz" ? (byte)0xBD : (byte)0xBC, 0xC0);
++                if (operation == "bitClz")
++                {
++                    Emit(0xBA); Int32(width - 1); // mov edx,width-1
++                    Emit(0x48, 0x29, 0xC2, 0x48, 0x89, 0xD0);
++                }
++                Jump(done);
++                Mark(empty); Emit(0xB8); Int32(width); // defined result for zero
++                Mark(done);
++            }
++            else if (operation == "bitRotl" || operation == "bitRotr")
++            {
++                LoadPointerRcx(count); // only CL is used; rotate count modulo width
++                FixedWordPrefix(width);
++                Emit(width == 8 ? (byte)0xD2 : (byte)0xD3,
++                    operation == "bitRotl" ? (byte)0xC0 : (byte)0xC8);
++                ZeroExtendWordRax(width);
++            }
++            else if (operation == "bitByteSwap")
++            {
++                if (width != 8) MachineByteSwap(width); // 8-bit identity
++                ZeroExtendWordRax(width);
++            }
++            else throw new InvalidOperationException("Invalid bit operation.");
++            RaxToValue();
++        }
++
+         private void MachineByteSwap(int width)
+         {
+             switch (width)
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index 3deeeca..1a3f456 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -66,7 +66,7 @@ namespace STL.Editor
+         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+diff --git a/docs/STL-ATOMIC-WORDS.md b/docs/STL-ATOMIC-WORDS.md
+new file mode 100644
+index 0000000..6a0f6d7
+--- /dev/null
++++ b/docs/STL-ATOMIC-WORDS.md
+@@ -0,0 +1,127 @@
++# STL Native — atomic memory and word operations (patch 18)
++
++Requires patch 17 and earlier prerequisites. All functions below are real
++Native x64 intrinsics, not interpreter simulations. They are reserved names
++and generate inline machine code; no additional DLL is needed.
++
++## Atomic memory
++
++Use the suffix 8, 16, 32 or 64 to select an unsigned word width in bits.
++For example, atomicFetchAdd32 operates on exactly four bytes and returns
++uint32. The address argument is an exact uint64; numeric operands must
++convert exactly to the unsigned width (no negative or out-of-range values).
++
++| Function (replace N with 8, 16, 32 or 64) | Result |
++| --- | --- |
++| atomicLoadN(address) | Current word |
++| atomicStoreN(address value) | Written value |
++| atomicExchangeN(address value) | Previous word |
++| atomicCompareExchangeN(address expected replacement) | Observed previous word; replacement is written only if previous == expected |
++| atomicFetchAddN(address value) | Previous word; memory += value |
++| atomicFetchSubN(address value) | Previous word; memory -= value |
++| atomicFetchAndN(address mask) | Previous word; memory AND mask |
++| atomicFetchOrN(address mask) | Previous word; memory OR mask |
++| atomicFetchXorN(address mask) | Previous word; memory XOR mask |
++
++Atomic addition/subtraction deliberately wraps modulo 2^N, as in hardware.
++This is independent of STL's checked ordinary typed arithmetic. The bitwise
++RMW operations use a compare/exchange retry loop so they return the actual
++previous word even under contention. Compare/exchange itself attempts exactly
++one RMW operation; compare the observed result with expected to detect success.
++
++Atomic operations provide sequentially consistent ordering for ordinary,
++coherent, cacheable x64 memory when all competing accesses use the same
++size and atomics. Loads use an aligned scalar load with full fences; stores
++use a memory XCHG; other RMW operations use locked instructions. Do not use
++these operations on MMIO/device memory, overlapping atomic words of different
++sizes, read-only locations for writes/RMW or concurrently freed memory.
++
++All addresses must be nonzero and naturally aligned (1, 2, 4, 8 bytes
++respectively). The caller owns access and lifetime validation. These
++intrinsics do not traverse the manual-heap registry (which is still NOT
++thread-safe). They work with valid externally owned process memory as
++well as STL-owned memory. For STL-owned memory, the main thread can use
++memCheck(address N/8) before use. Do not free or reallocate a shared
++allocation until all users have finished. Plain memLoad/memStore and
++structBitsWrite are not substitutes for atomic shared access.
++
++```stl
++p = memAlloc(8)
++atomicStore64(p uint64 10)
++writeln atomicFetchAdd64(p uint64 5)
++writeln atomicLoad64(p)
++old = atomicCompareExchange64(p uint64 15 uint64 99)
++writeln old
++writeln atomicLoad64(p)
++memFree(p)
++```
++
++Expected output: 10, 15, 15, 99. To change a word only if a CAS succeeds,
++compare the returned previous word to the expected word; do not interpret
++it as a boolean.
++
++`atomicFence()` emits MFENCE. `cpuPause()` emits PAUSE (a spin-loop hint,
++not a delay or OS sleep). Both return uint64 zero.
++
++This is a memory-operation foundation, not a new thread API. Existing
++parallelPair/parallelMap workers intentionally remain restricted to
++local numeric computation; they cannot call these intrinsics. The GC
++and manual allocation registry are not made concurrent by this patch.
++
++## Unsigned bit words
++
++The suffix fixes the logical width here too. Input must fit uintN.
++The result is uintN except the three counts, which return uint8 (0..64).
++
++| Function | Meaning |
++| --- | --- |
++| bitPopCountN(x) | Number of set bits |
++| bitClzN(x) | Leading zero count in N bits; zero returns N |
++| bitCtzN(x) | Trailing zero count; zero returns N |
++| bitRotlN(x count) | Rotate left by count modulo N |
++| bitRotrN(x count) | Rotate right by count modulo N |
++| bitByteSwapN(x) | Reverse the byte order; identity for 8 bits |
++
++The rotate count must convert exactly to uint64; it can exceed N.
++No optional POPCNT, BMI or LZCNT feature is assumed. Zero scans are handled
++before BSR/BSF to avoid their undefined zero-input result. Existing band,
++bor, bxor, bnot, bshl and bshr retain their prior, distinct semantics.
++
++```stl
++writeln bitPopCount8(uint8 #F0)
++writeln bitClz16(uint16 1)
++writeln bitCtz32(uint32 0)
++writeln bitRotl8(uint8 #80 1)
++writeln bitByteSwap16(uint16 #1234)
++```
++
++Expected output: 4, 15, 32, 1, 13330.
++
++## Tests
++
++After your ordinary Windows development build, in 64-bit Windows PowerShell 5.1:
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/NativeAtomicWordsSmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/RunNativeValidation.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++```
++
++The expanded validation runner also includes previous typed-bitwise, array
++memory, binary files, raw/composite layouts and tracked memory suites.
++Provide `-AggregateFixture <path-to-x64-dll>` to include the patch 17 ABI
++suite and `-Bootstrap` for the experimental self-hosting smoke test.
++Omission of these options explicitly skips those suites, not proof of passing.
++See STL-AGGREGATE-ABI.md for building the optional C fixture. The existing
++Managed and DesktopGui switches retain their behavior.
++
++On Linux x86-64:
++
++```bash
++python3 tests/verify_atomic_words.py
++```
++
++The isolated verifier checks the operation opcode sequences with fixed
++boundaries and random inputs, checks adjacent storage, and races real
++native atomic adds and compare/exchange-based XORs from four host threads.
++It does not run the actual STL compiler, the interpreter or generated
++Windows executables. The Windows smoke suite must still be run.
+diff --git a/docs/STL-TRACKED-MEMORY.md b/docs/STL-TRACKED-MEMORY.md
+index eea4e7b..d03bcb3 100644
+--- a/docs/STL-TRACKED-MEMORY.md
++++ b/docs/STL-TRACKED-MEMORY.md
+@@ -88,6 +88,11 @@ intended for the main STL thread and existing permitted synchronous callbacks;
+ do not access it from foreign-created threads. Do not rely on the registry
+ after external code has deallocated tracked memory.
+ 
++Patch 18 adds naturally aligned atomic word access without consulting this
++registry. See [atomic memory and words](STL-ATOMIC-WORDS.md) for the separate
++lifetime and concurrency rules. It does not make allocation, release or
++the existing registry operations thread-safe.
++
+ ## Regression
+ 
+ After an ordinary development build, from the repository root run:
+diff --git a/tests/NativeAtomicWords16.expected.txt b/tests/NativeAtomicWords16.expected.txt
+new file mode 100644
+index 0000000..0d2bed2
+--- /dev/null
++++ b/tests/NativeAtomicWords16.expected.txt
+@@ -0,0 +1,28 @@
++17
++65535
++65535
++0
++65535
++5
++5
++10
++2
++32770
++32769
++12302652060662202369
++1234605616436508552
++9833440827789222417
++16
++0
++16
++16
++15
++15
++1
++32768
++2
++2
++258
++0
++0
++0
+diff --git a/tests/NativeAtomicWords16.stl b/tests/NativeAtomicWords16.stl
+new file mode 100644
+index 0000000..f6b7aa4
+--- /dev/null
++++ b/tests/NativeAtomicWords16.stl
+@@ -0,0 +1,36 @@
++// Native x64 atomic and bit intrinsics (16-bit words)
++p = memAlloc(24)
++q = ptrCheckedIndex(p 1 8)
++end = ptrCheckedIndex(p 2 8)
++memStore64(p uint64 1234605616436508552)
++memStore64(q uint64 12302652060662169617)
++memStore64(end uint64 9833440827789222417)
++writeln atomicLoad16(q)
++writeln atomicStore16(q uint16 65535)
++writeln atomicFetchAdd16(q 1)
++writeln atomicFetchSub16(q 1)
++writeln atomicCompareExchange16(q uint16 65535 5)
++writeln atomicCompareExchange16(q 3 7)
++writeln atomicExchange16(q 10)
++writeln atomicFetchAnd16(q 6)
++writeln atomicFetchOr16(q uint16 32768)
++writeln atomicFetchXor16(q 3)
++writeln atomicLoad16(q)
++writeln memLoad64(q)
++writeln memLoad64(p)
++writeln memLoad64(end)
++writeln bitPopCount16(uint16 65535)
++writeln bitPopCount16(0)
++writeln bitClz16(0)
++writeln bitCtz16(0)
++writeln bitClz16(1)
++writeln bitCtz16(uint16 32768)
++writeln bitRotl16(uint16 32768 1)
++writeln bitRotr16(1 1)
++writeln bitRotl16(1 17)
++writeln bitRotr16(1 uint64 18446744073709551615)
++writeln bitByteSwap16(uint16 513)
++writeln atomicFence()
++writeln cpuPause()
++memFree(p)
++writeln memLiveCount()
+diff --git a/tests/NativeAtomicWords32.expected.txt b/tests/NativeAtomicWords32.expected.txt
+new file mode 100644
+index 0000000..51fff84
+--- /dev/null
++++ b/tests/NativeAtomicWords32.expected.txt
+@@ -0,0 +1,28 @@
++4009689105
++4294967295
++4294967295
++0
++4294967295
++5
++5
++10
++2
++2147483650
++2147483649
++12302652058799964161
++1234605616436508552
++9833440827789222417
++32
++0
++32
++32
++31
++31
++1
++2147483648
++2
++2
++16909060
++0
++0
++0
+diff --git a/tests/NativeAtomicWords32.stl b/tests/NativeAtomicWords32.stl
+new file mode 100644
+index 0000000..f3714cb
+--- /dev/null
++++ b/tests/NativeAtomicWords32.stl
+@@ -0,0 +1,36 @@
++// Native x64 atomic and bit intrinsics (32-bit words)
++p = memAlloc(24)
++q = ptrCheckedIndex(p 1 8)
++end = ptrCheckedIndex(p 2 8)
++memStore64(p uint64 1234605616436508552)
++memStore64(q uint64 12302652060662169617)
++memStore64(end uint64 9833440827789222417)
++writeln atomicLoad32(q)
++writeln atomicStore32(q uint32 4294967295)
++writeln atomicFetchAdd32(q 1)
++writeln atomicFetchSub32(q 1)
++writeln atomicCompareExchange32(q uint32 4294967295 5)
++writeln atomicCompareExchange32(q 3 7)
++writeln atomicExchange32(q 10)
++writeln atomicFetchAnd32(q 6)
++writeln atomicFetchOr32(q uint32 2147483648)
++writeln atomicFetchXor32(q 3)
++writeln atomicLoad32(q)
++writeln memLoad64(q)
++writeln memLoad64(p)
++writeln memLoad64(end)
++writeln bitPopCount32(uint32 4294967295)
++writeln bitPopCount32(0)
++writeln bitClz32(0)
++writeln bitCtz32(0)
++writeln bitClz32(1)
++writeln bitCtz32(uint32 2147483648)
++writeln bitRotl32(uint32 2147483648 1)
++writeln bitRotr32(1 1)
++writeln bitRotl32(1 33)
++writeln bitRotr32(1 uint64 18446744073709551615)
++writeln bitByteSwap32(uint32 67305985)
++writeln atomicFence()
++writeln cpuPause()
++memFree(p)
++writeln memLiveCount()
+diff --git a/tests/NativeAtomicWords64.expected.txt b/tests/NativeAtomicWords64.expected.txt
+new file mode 100644
+index 0000000..318e062
+--- /dev/null
++++ b/tests/NativeAtomicWords64.expected.txt
+@@ -0,0 +1,28 @@
++12302652060662169617
++18446744073709551615
++18446744073709551615
++0
++18446744073709551615
++5
++5
++10
++2
++9223372036854775810
++9223372036854775809
++9223372036854775809
++1234605616436508552
++9833440827789222417
++64
++0
++64
++64
++63
++63
++1
++9223372036854775808
++2
++2
++72623859790382856
++0
++0
++0
+diff --git a/tests/NativeAtomicWords64.stl b/tests/NativeAtomicWords64.stl
+new file mode 100644
+index 0000000..98f23cc
+--- /dev/null
++++ b/tests/NativeAtomicWords64.stl
+@@ -0,0 +1,36 @@
++// Native x64 atomic and bit intrinsics (64-bit words)
++p = memAlloc(24)
++q = ptrCheckedIndex(p 1 8)
++end = ptrCheckedIndex(p 2 8)
++memStore64(p uint64 1234605616436508552)
++memStore64(q uint64 12302652060662169617)
++memStore64(end uint64 9833440827789222417)
++writeln atomicLoad64(q)
++writeln atomicStore64(q uint64 18446744073709551615)
++writeln atomicFetchAdd64(q 1)
++writeln atomicFetchSub64(q 1)
++writeln atomicCompareExchange64(q uint64 18446744073709551615 5)
++writeln atomicCompareExchange64(q 3 7)
++writeln atomicExchange64(q 10)
++writeln atomicFetchAnd64(q 6)
++writeln atomicFetchOr64(q uint64 9223372036854775808)
++writeln atomicFetchXor64(q 3)
++writeln atomicLoad64(q)
++writeln memLoad64(q)
++writeln memLoad64(p)
++writeln memLoad64(end)
++writeln bitPopCount64(uint64 18446744073709551615)
++writeln bitPopCount64(0)
++writeln bitClz64(0)
++writeln bitCtz64(0)
++writeln bitClz64(1)
++writeln bitCtz64(uint64 9223372036854775808)
++writeln bitRotl64(uint64 9223372036854775808 1)
++writeln bitRotr64(1 1)
++writeln bitRotl64(1 65)
++writeln bitRotr64(1 uint64 18446744073709551615)
++writeln bitByteSwap64(uint64 578437695752307201)
++writeln atomicFence()
++writeln cpuPause()
++memFree(p)
++writeln memLiveCount()
+diff --git a/tests/NativeAtomicWords8.expected.txt b/tests/NativeAtomicWords8.expected.txt
+new file mode 100644
+index 0000000..5483410
+--- /dev/null
++++ b/tests/NativeAtomicWords8.expected.txt
+@@ -0,0 +1,28 @@
++17
++255
++255
++0
++255
++5
++5
++10
++2
++130
++129
++12302652060662169729
++1234605616436508552
++9833440827789222417
++8
++0
++8
++8
++7
++7
++1
++128
++2
++2
++1
++0
++0
++0
+diff --git a/tests/NativeAtomicWords8.stl b/tests/NativeAtomicWords8.stl
+new file mode 100644
+index 0000000..0d72a0d
+--- /dev/null
++++ b/tests/NativeAtomicWords8.stl
+@@ -0,0 +1,36 @@
++// Native x64 atomic and bit intrinsics (8-bit words)
++p = memAlloc(24)
++q = ptrCheckedIndex(p 1 8)
++end = ptrCheckedIndex(p 2 8)
++memStore64(p uint64 1234605616436508552)
++memStore64(q uint64 12302652060662169617)
++memStore64(end uint64 9833440827789222417)
++writeln atomicLoad8(q)
++writeln atomicStore8(q uint8 255)
++writeln atomicFetchAdd8(q 1)
++writeln atomicFetchSub8(q 1)
++writeln atomicCompareExchange8(q uint8 255 5)
++writeln atomicCompareExchange8(q 3 7)
++writeln atomicExchange8(q 10)
++writeln atomicFetchAnd8(q 6)
++writeln atomicFetchOr8(q uint8 128)
++writeln atomicFetchXor8(q 3)
++writeln atomicLoad8(q)
++writeln memLoad64(q)
++writeln memLoad64(p)
++writeln memLoad64(end)
++writeln bitPopCount8(uint8 255)
++writeln bitPopCount8(0)
++writeln bitClz8(0)
++writeln bitCtz8(0)
++writeln bitClz8(1)
++writeln bitCtz8(uint8 128)
++writeln bitRotl8(uint8 128 1)
++writeln bitRotr8(1 1)
++writeln bitRotl8(1 9)
++writeln bitRotr8(1 uint64 18446744073709551615)
++writeln bitByteSwap8(uint8 1)
++writeln atomicFence()
++writeln cpuPause()
++memFree(p)
++writeln memLiveCount()
+diff --git a/tests/NativeAtomicWordsSmoke.ps1 b/tests/NativeAtomicWordsSmoke.ps1
+new file mode 100644
+index 0000000..2c063b1
+--- /dev/null
++++ b/tests/NativeAtomicWordsSmoke.ps1
+@@ -0,0 +1,86 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-atomic-words-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(10000)) { throw 'Native atomic test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = $out.Result.Trim() -replace "`r`n","`n"
++        if ($p.ExitCode -ne $exitCode -or ($exitCode -eq 0 -and $actual -cne $expected) -or
++            ($exitCode -ne 0 -and !$actual.Contains($expected))) {
++            throw "Expected exit=$exitCode, output=$expected; got exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++function Test-Rejected([string]$bad) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $failed = $false
++    try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++    catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++        $failed = $true
++    }
++    if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
++}
++
++try {
++    foreach ($width in @(8,16,32,64)) {
++        $name = 'NativeAtomicWords' + $width
++        $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot ($name + '.stl'))
++        $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot ($name + '.expected.txt'))).Trim() -replace "`r`n","`n"
++        Test-Run $source $expected
++        Write-Host "PASS $name"
++    }
++    Test-Run 'writeln atomicLoad64(0)' 'atomic: null address' 2
++    Test-Run 'p=memAlloc(16) writeln atomicExchange16(ptrIndex(p 1 1) 2)' 'atomic: misaligned address' 2
++    Test-Run 'p=memAlloc(16) writeln atomicFetchAdd32(ptrIndex(p 1 1) 2)' 'atomic: misaligned address' 2
++    Test-Run 'p=memAlloc(16) writeln atomicCompareExchange64(ptrIndex(p 1 1) 0 1)' 'atomic: misaligned address' 2
++    Test-Run 'p=memAlloc(8) atomicStore8(p uint16 256)' 'integer overflow' 2
++    Test-Run 'p=memAlloc(8) atomicCompareExchange8(p 0 uint16 256)' 'integer overflow' 2
++    Test-Run 'p=memAlloc(8) atomicFetchAdd8(p int8 -1)' 'integer overflow' 2
++    Test-Run 'writeln bitPopCount8(uint16 256)' 'integer overflow' 2
++    Test-Run 'writeln bitRotr64(1 int32 -1)' 'integer overflow' 2
++    foreach ($bad in @(
++        'atomicFence(1)', 'cpuPause(1)', 'atomicLoad8()', 'atomicFetchAnd32(1)',
++        'atomicCompareExchange64(1 2)', 'atomicStore64(1 "x")',
++        'atomicExchange16(1 float32 2)', 'bitClz32()', 'bitRotr16(1)',
++        'bitRotl8(1 "x")', 'bitByteSwap64(float64 2)',
++        'function atomicLoad8(x) { return x }',
++        'extern("bitClz64" "kernel32.dll" "GetTickCount64" "uint64")',
++        'function worker(x) { return atomicLoad64(x) } writeln parallelPair("worker" 1 2)'
++    )) { Test-Rejected $bad }
++    foreach ($snippet in @('writeln atomicLoad8(1)', 'atomicFence()', 'writeln bitPopCount64(1)')) {
++        $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@($snippet,$root,'<main>',$false))
++        if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
++            throw "Interpreter accepted native-only intrinsic: $snippet"
++        }
++    }
++    Write-Host 'PASS atomic guards, narrowing, arity, worker and native-only rejection'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }
+diff --git a/tests/RunNativeValidation.ps1 b/tests/RunNativeValidation.ps1
+index 20f0c32..96bf24c 100644
+--- a/tests/RunNativeValidation.ps1
++++ b/tests/RunNativeValidation.ps1
+@@ -4,7 +4,9 @@ param(
+     [switch] $Managed,
+     [string] $BridgeDirectory = (Join-Path $PSScriptRoot '..\examples\managed'),
+     [string] $LogDirectory = (Join-Path $PSScriptRoot 'validation-logs'),
+-    [ValidateRange(30,3600)] [int] $TimeoutSeconds = 600
++    [ValidateRange(30,3600)] [int] $TimeoutSeconds = 600,
++    [string] $AggregateFixture,
++    [switch] $Bootstrap
+ )
+ $ErrorActionPreference = 'Stop'
+ if ($PSVersionTable.PSEdition -ne 'Desktop' -or -not [Environment]::Is64BitProcess) {
+@@ -57,6 +59,20 @@ try {
+     $results += Invoke-Suite 'machine' (Join-Path $PSScriptRoot 'NativeMachineSmoke.ps1') ''
+     $results += Invoke-Suite 'editor-worker' (Join-Path $PSScriptRoot 'EditorWorkerSmoke.ps1') '' 'Exe'
+     $results += Invoke-Suite 'no-emulated-lowlevel' (Join-Path $PSScriptRoot 'NoEmulatedLowLevelSmoke.ps1') '' 'Exe'
++    $results += Invoke-Suite 'typed-bitwise' (Join-Path $PSScriptRoot 'TypedBitwiseSmoke.ps1') ''
++    $results += Invoke-Suite 'array-memory' (Join-Path $PSScriptRoot 'NativeArrayMemorySmoke.ps1') ''
++    $results += Invoke-Suite 'binary-files' (Join-Path $PSScriptRoot 'NativeBinaryFilesSmoke.ps1') ''
++    $results += Invoke-Suite 'raw-structures' (Join-Path $PSScriptRoot 'NativeRawStructuresSmoke.ps1') ''
++    $results += Invoke-Suite 'composite-layouts' (Join-Path $PSScriptRoot 'NativeCompositeLayoutsSmoke.ps1') ''
++    $results += Invoke-Suite 'tracked-memory' (Join-Path $PSScriptRoot 'NativeTrackedMemorySmoke.ps1') ''
++    $results += Invoke-Suite 'atomic-words' (Join-Path $PSScriptRoot 'NativeAtomicWordsSmoke.ps1') ''
++    if ($AggregateFixture) {
++        $fixture = (Resolve-Path -LiteralPath $AggregateFixture).Path
++        $results += Invoke-Suite 'aggregate-abi' (Join-Path $PSScriptRoot 'NativeAggregateABISmoke.ps1') (' -FixtureDll "' + $fixture + '"')
++    } else { Write-Host 'SKIP aggregate ABI (use -AggregateFixture <x64 fixture DLL>)' }
++    if ($Bootstrap) {
++        $results += Invoke-Suite 'bootstrap' (Join-Path $PSScriptRoot 'BootstrapSmoke.ps1') ''
++    } else { Write-Host 'SKIP experimental bootstrap (use -Bootstrap)' }
+     if ($Managed) {
+         $bridge = (Resolve-Path -LiteralPath $BridgeDirectory).Path
+         foreach ($dll in @('stlmanaged.dll','ManagedDemo.dll')) {
+@@ -67,7 +83,7 @@ try {
+     if (-not $DesktopGui) { Write-Host 'SKIP interactive desktop checks (use -DesktopGui on an interactive desktop)' }
+ } finally {
+     foreach ($flag in $guiFlags) { [Environment]::SetEnvironmentVariable($flag, $oldFlags[$flag], 'Process') }
+-    $summary = [PSCustomObject]@{ Assembly=$assembly; DesktopGui=[bool]$DesktopGui; Managed=[bool]$Managed; Suites=$results }
++    $summary = [PSCustomObject]@{ Assembly=$assembly; DesktopGui=[bool]$DesktopGui; Managed=[bool]$Managed; AggregateFixture=$AggregateFixture; Bootstrap=[bool]$Bootstrap; Suites=$results }
+     $summary | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $run 'summary.json') -Encoding UTF8
+     Write-Host "Validation logs: $run"
+ }
+diff --git a/tests/verify_atomic_words.py b/tests/verify_atomic_words.py
+new file mode 100644
+index 0000000..c9c1d30
+--- /dev/null
++++ b/tests/verify_atomic_words.py
+@@ -0,0 +1,215 @@
++#!/usr/bin/env python3
++"""Isolated x86-64 opcode tests, not a C# / generated Windows PE test.
++
++The operation bytes mirror X64Emitter's native sequences. A small SysV
++adapter only moves test arguments into the emitter's scratch registers.
++Executable mappings here belong to this test process and are released.
++"""
++import collections
++import concurrent.futures
++import ctypes as C
++import mmap
++import platform
++import random
++import struct
++import threading
++
++if platform.machine().lower() not in ("x86_64", "amd64") or platform.system() != "Linux":
++    raise SystemExit("Requires Linux x86-64")
++
++class Code:
++    def __init__(self):
++        self.data = bytearray()
++        self.labels, self.fixups = {}, []
++
++    def emit(self, hex_bytes):
++        self.data.extend(bytes.fromhex(hex_bytes))
++
++    def u32(self, n):
++        self.data.extend(struct.pack("<I", n))
++
++    def label(self, name):
++        self.labels[name] = len(self.data)
++
++    def jump(self, opcode, name):
++        self.emit(opcode)
++        self.fixups.append((len(self.data), name))
++        self.u32(0)
++
++    def finish(self):
++        for pos, name in self.fixups:
++            struct.pack_into("<i", self.data, pos, self.labels[name] - pos - 4)
++        self.emit("c3")
++        return bytes(self.data)
++
++def prefix(width, locked=False):
++    return ("f0 " if locked else "") + {8:"", 16:"66 ", 32:"", 64:"48 "}[width]
++
++def normalize(code, width):
++    code.emit({8:"0f b6 c0", 16:"0f b7 c0", 32:"89 c0", 64:""}[width])
++
++def read(code, width):
++    code.emit({8:"0f b6 01", 16:"0f b7 01", 32:"8b 01", 64:"48 8b 01"}[width])
++
++def cmpxchg(code, width):
++    code.emit(prefix(width, True) + ("0f b0 11" if width == 8 else "0f b1 11"))
++
++def atomic_code(op, width):
++    c = Code()
++    c.emit("48 89 f9")  # SysV rdi -> rcx (address)
++    if op == "load":
++        c.emit("0f ae f0")
++        read(c, width)
++        c.emit("0f ae f0")
++    elif op == "cas":
++        c.emit("48 89 f0")  # rsi -> rax; rdx already replacement
++        cmpxchg(c, width)
++    elif op in ("store", "exchange"):
++        c.emit("48 89 f2")  # value
++        c.emit(prefix(width) + ("86 11" if width == 8 else "87 11"))
++        c.emit("48 89 f0" if op == "store" else "48 89 d0")
++    elif op in ("add", "sub"):
++        c.emit("48 89 f2")
++        if op == "sub":
++            c.emit("48 f7 da")
++        c.emit(prefix(width, True) + ("0f c0 11" if width == 8 else "0f c1 11"))
++        c.emit("48 89 d0")
++    else:
++        c.emit("49 89 f0")  # r8 = operand
++        read(c, width)
++        c.label("retry")
++        c.emit("48 89 c2")
++        c.emit({"and":"4c 21 c2", "or":"4c 09 c2", "xor":"4c 31 c2"}[op])
++        cmpxchg(c, width)
++        c.jump("0f 85", "retry")
++    normalize(c, width)
++    return c.finish()
++
++def bits_code(op, width):
++    c = Code()
++    c.emit("48 89 f8")  # SysV rdi -> rax
++    if op == "pop":
++        c.emit("31 c9")
++        c.label("loop")
++        c.emit("48 85 c0")
++        c.jump("0f 84", "done")
++        c.emit("48 8d 50 ff 48 21 d0 ff c1")
++        c.jump("e9", "loop")
++        c.label("done")
++        c.emit("89 c8")
++    elif op in ("clz", "ctz"):
++        c.emit("48 85 c0")
++        c.jump("0f 84", "empty")
++        c.emit("48 0f bd c0" if op == "clz" else "48 0f bc c0")
++        if op == "clz":
++            c.emit("ba")
++            c.u32(width - 1)
++            c.emit("48 29 c2 48 89 d0")
++        c.jump("e9", "done")
++        c.label("empty")
++        c.emit("b8")
++        c.u32(width)
++        c.label("done")
++    elif op in ("rotl", "rotr"):
++        c.emit("48 89 f1")  # SysV rsi -> rcx (count)
++        c.emit(prefix(width) + ("d2 " if width == 8 else "d3 ") +
++               ("c0" if op == "rotl" else "c8"))
++        normalize(c, width)
++    else:
++        c.emit({8:"", 16:"66 c1 c8 08", 32:"0f c8", 64:"48 0f c8"}[width])
++        normalize(c, width)
++    return c.finish()
++
++class Jit:
++    def __init__(self, code, argc):
++        self.mem = mmap.mmap(-1, mmap.PAGESIZE, prot=mmap.PROT_READ | mmap.PROT_WRITE)
++        self.mem.write(code)
++        pointer = C.addressof(C.c_char.from_buffer(self.mem))
++        libc = C.CDLL(None, use_errno=True)
++        libc.mprotect.argtypes = [C.c_void_p, C.c_size_t, C.c_int]
++        libc.mprotect.restype = C.c_int
++        if libc.mprotect(pointer, mmap.PAGESIZE, mmap.PROT_READ | mmap.PROT_EXEC):
++            self.mem.close()
++            raise OSError(C.get_errno(), "mprotect")
++        self.fn = C.CFUNCTYPE(C.c_uint64, *([C.c_uint64] * argc))(pointer)
++
++    def close(self):
++        self.fn = None
++        self.mem.close()
++
++rng = random.Random(18)
++checks = 0
++concurrent_checks = 0
++for w in (8, 16, 32, 64):
++    mask = (1 << w) - 1
++    word = C.c_uint64 * 3
++    data = word(0x1122334455667788, 0xAABBCCDDEEFF0011, 0x8877665544332211)
++    addr = C.addressof(data) + 8
++    sentinel = int(data[1]) & ~mask
++    atomic = {op: Jit(atomic_code(op, w), 3) for op in
++              ("load", "store", "exchange", "cas", "add", "sub", "and", "or", "xor")}
++    bits = {op: Jit(bits_code(op, w), 2) for op in
++            ("pop", "clz", "ctz", "rotl", "rotr", "swap")}
++    try:
++        for i in range(1000):
++            a = [0, 1, mask, mask-1, 1 << (w-1)][i] if i < 5 else rng.getrandbits(w)
++            b = [mask, 0, 1, 1 << (w-1), mask][i] if i < 5 else rng.getrandbits(w)
++            outcomes = {
++                "load": (a, a), "store": (b, b), "exchange": (a, b),
++                "cas": (a, b if i % 2 == 0 else a),
++                "add": (a, (a+b)&mask), "sub": (a, (a-b)&mask),
++                "and": (a, a&b), "or": (a, a|b), "xor": (a, a^b),
++            }
++            for op, (ret, new) in outcomes.items():
++                data[1] = sentinel | a
++                expected = a if i % 2 == 0 else a ^ 1
++                args = (addr, expected, b) if op == "cas" else (addr, b, 0)
++                got = atomic[op].fn(*args)
++                assert (got, data[1]) == (ret, sentinel | new), (w, op, a, b, got, data[1])
++                assert data[0] == 0x1122334455667788 and data[2] == 0x8877665544332211
++                checks += 1
++
++            count = [0, w, w+1, (1<<64)-1, w-1][i] if i < 5 else rng.getrandbits(64)
++            n = count % w
++            expected_bits = {
++                "pop": bin(a).count("1"), "clz": w-a.bit_length(),
++                "ctz": (a & -a).bit_length()-1 if a else w,
++                "rotl": ((a << n) | (a >> (w-n))) & mask,
++                "rotr": ((a >> n) | (a << (w-n))) & mask,
++                "swap": int.from_bytes(a.to_bytes(w//8, "little"), "big"),
++            }
++            for op, want in expected_bits.items():
++                got = bits[op].fn(a, count)
++                assert got == want, (w, op, a, count, got, want)
++                checks += 1
++
++        # ctypes releases the GIL during these native calls. Check actual
++        # concurrent add return history (including 8-bit wraparound).
++        workers, rounds = 4, 3000
++        data[1] = sentinel
++        start = threading.Barrier(workers)
++        def add_many(_):
++            start.wait()
++            return [atomic["add"].fn(addr, 1, 0) for _ in range(rounds)]
++        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
++            observed = [x for group in pool.map(add_many, range(workers)) for x in group]
++        assert collections.Counter(observed) == collections.Counter(i & mask for i in range(workers*rounds))
++        assert data[1] == sentinel | ((workers*rounds)&mask)
++        concurrent_checks += workers*rounds
++
++        # Every XOR returns the preceding state. An even count of toggles of
++        # the complete mask must alternate exactly between two old values.
++        data[1] = sentinel
++        start = threading.Barrier(workers)
++        def xor_many(_):
++            start.wait()
++            return [atomic["xor"].fn(addr, mask, 0) for _ in range(rounds)]
++        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
++            observed = [x for group in pool.map(xor_many, range(workers)) for x in group]
++        assert collections.Counter(observed) == {0:workers*rounds//2, mask:workers*rounds//2}
++        assert data[1] == sentinel
++        concurrent_checks += workers*rounds
++    finally:
++        for f in [*atomic.values(), *bits.values()]:
++            f.close()
++print(f"PASS {checks} isolated opcode checks and {concurrent_checks} concurrent RMW operations")

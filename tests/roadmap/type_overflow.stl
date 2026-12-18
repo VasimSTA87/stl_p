@@ -1,0 +1,3 @@
+a = int8 127
+a += int8 1
+writeln a

@@ -1,0 +1,124 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -1323,5 +1323,5 @@
+             switch (name)
+             {
+-                case "memAlloc": case "memFree": case "memCopy": case "memFill":
++                case "memAlloc": case "memFree": case "memCopy": case "memFill": case "memCompare": case "memFind": case "memEqual":
+                 case "memLoad8": case "memLoad16": case "memLoad32": case "memLoad64":
+                 case "memStore8": case "memStore16": case "memStore32": case "memStore64":
+@@ -1344,5 +1344,5 @@
+             }
+             int expected = name == "nativeRdtsc" ? 0 :
+-                (name == "memCopy" || name == "memFill") ? 3 : name.StartsWith("memStore", StringComparison.Ordinal) ? 2 : 1;
++                (name == "memCopy" || name == "memFill" || name == "memCompare" || name == "memFind" || name == "memEqual") ? 3 : name.StartsWith("memStore", StringComparison.Ordinal) ? 2 : 1;
+             if (name == "asm64")
+             {
+@@ -1353,3 +1353,5 @@
+             if (count != expected) throw BuiltinArity(name, expected);
+             if (name == "memFree") return ValueKind.Number;
++            if (name == "memCompare") return ValueKind.int64;
++            if (name == "memEqual") return ValueKind.uint1;
+             if (name.StartsWith("memLoad", StringComparison.Ordinal))
+@@ -1433,4 +1433,13 @@
+                 emitter.MachineFill(destination, value);
++            }
++            else if (name == "memCompare" || name == "memEqual" || name == "memFind")
++            {
++                int address = emitter.NewSlot(); emitter.StoreSlot(address);
++                MachineArgument(args[1], name == "memFind" ? ValueKind.uint8 : ValueKind.uint64, name);
++                int second = emitter.NewSlot(); emitter.StoreSlot(second);
++                MachineArgument(args[2], ValueKind.uint64, name);
++                if (name == "memFind") emitter.MachineFind(address, second);
++                else emitter.MachineCompare(address, second, name == "memEqual");
+             }
+             else if (name.StartsWith("memLoad", StringComparison.Ordinal))
+                 emitter.MachineLoad(IntegerBits(result));
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -448,3 +448,33 @@
++            RaxToValue();
++        }
++
++        public void MachineCompare(int firstSlot, int secondSlot, bool equalOnly)
++        {
++            ValueToRax();
++            CompareRaxConstant(64UL * 1024 * 1024);
++            RuntimeCheck(0x86, "memCompare: size exceeds 64 MiB");
++            Emit(0x49, 0x89, 0xC0);
++            LoadPointerRcx(firstSlot);
++            Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, "memCompare: null first address");
++            LoadPointerRdx(secondSlot);
++            Emit(0x48, 0x85, 0xD2); RuntimeCheck(0x85, "memCompare: null second address");
++            // Unsigned byte comparison; signed result -1, 0 or 1.
++            Emit(0x31, 0xC0, 0x4D, 0x85, 0xC0, 0x74, 0x25, 0x44, 0x8A, 0x09, 0x44, 0x3A, 0x0A, 0x72, 0x0F, 0x77, 0x16, 0x48, 0xFF, 0xC1, 0x48, 0xFF, 0xC2, 0x49, 0xFF, 0xC8, 0x75, 0xEB, 0xEB, 0x0E, 0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF, 0xEB, 0x05, 0xB8, 0x01, 0x00, 0x00, 0x00);
++            if (equalOnly) Emit(0x48, 0x85, 0xC0, 0x0F, 0x94, 0xC0, 0x0F, 0xB6, 0xC0);
++            RaxToValue();
++        }
++
++        public void MachineFind(int addressSlot, int valueSlot)
++        {
++            ValueToRax();
++            CompareRaxConstant(64UL * 1024 * 1024);
++            RuntimeCheck(0x86, "memFind: size exceeds 64 MiB");
++            Emit(0x49, 0x89, 0xC0);
++            LoadPointerRcx(addressSlot);
++            Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, "memFind: null address");
++            LoadPointerRdx(valueSlot);
++            // Return first matching offset or UINT64_MAX.
++            Emit(0x31, 0xC0, 0x4D, 0x85, 0xC0, 0x74, 0x0D, 0x38, 0x14, 0x01, 0x74, 0x0F, 0x48, 0xFF, 0xC0, 0x4C, 0x39, 0xC0, 0x72, 0xF3, 0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF);
+             RaxToValue();
+         }
+ 
+diff --git a/tests/NativeMemorySearch.stl b/tests/NativeMemorySearch.stl
+new file mode 100644
+--- /dev/null
++++ b/tests/NativeMemorySearch.stl
+@@ -0,0 +1,17 @@
++p = memAlloc(8)
++q = memAlloc(8)
++memFill(p uint8 170 uint64 8)
++memFill(q uint8 170 uint64 8)
++writeln memCompare(p q uint64 8)
++writeln memEqual(p q uint64 8)
++memStore8(q + uint64 3 uint8 255)
++writeln memCompare(p q uint64 8)
++writeln memCompare(q p uint64 8)
++writeln memEqual(p q uint64 8)
++writeln memFind(q uint8 255 uint64 8)
++writeln memFind(q uint8 170 uint64 8)
++writeln memFind(q uint8 0 uint64 8)
++writeln memFind(q uint8 170 uint64 0)
++writeln memCompare(p q uint64 0)
++memFree(q)
++memFree(p)
+diff --git a/tests/NativeMemorySearch.expected.txt b/tests/NativeMemorySearch.expected.txt
+new file mode 100644
+--- /dev/null
++++ b/tests/NativeMemorySearch.expected.txt
+@@ -0,0 +1,10 @@
++0
++1
++-1
++1
++0
++3
++0
++18446744073709551615
++18446744073709551615
++0
+diff --git a/docs/native-memory-search.md b/docs/native-memory-search.md
+new file mode 100644
+--- /dev/null
++++ b/docs/native-memory-search.md
+@@ -0,0 +1,8 @@
++# Native memory search (Windows x64)
++
++- `memCompare(a b count)` returns int64 -1, 0 or 1 (unsigned byte order).
++- `memEqual(a b count)` returns uint1 0 or 1.
++- `memFind(address byte count)` returns uint64 first matching offset, or 18446744073709551615 if absent.
++- Zero count compares equal and finds nothing. Null addresses are rejected even with zero count.
++- Maximum count is 64 MiB. These are raw pointer operations: callers must ensure valid allocated ranges and lifetime. No bounds tracking is provided.
++- Native only; no new DLL imports.

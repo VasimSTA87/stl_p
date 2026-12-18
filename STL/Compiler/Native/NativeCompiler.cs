@@ -82,6 +82,72 @@ namespace STL.Compiler.Native
                 throw new CompilerException("Native: mixing uint64 with signed integers requires an explicit conversion.", 0);
             return IntegerKind("int" + (signed > unsigned ? signed : unsigned < 8 ? 8 : unsigned * 2));
         }
+        private static bool IsBitwiseOperator(string op)
+        { return op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>"; }
+
+        private static bool IsShift(string op) { return op == "<<" || op == ">>"; }
+
+        private static ValueKind BitwiseKind(string operation, ValueKind left, ValueKind right)
+        {
+            if ((left != ValueKind.Number && !IsSizedInteger(left)) ||
+                (right != ValueKind.Number && !IsSizedInteger(right)))
+                throw new CompilerException("Native: bitwise operations require integers.", 0);
+            if (left == ValueKind.Number && right == ValueKind.Number) return ValueKind.Number;
+            return IsShift(operation) ? IntegerOperand(left) : PromoteSized(left, right);
+        }
+
+        private static ValueKind BitwiseNotKind(ValueKind operand)
+        {
+            if (operand != ValueKind.Number && !IsSizedInteger(operand))
+                throw new CompilerException("Native: bitwise not requires an integer.", 0);
+            return operand;
+        }
+
+        // Share the operator implementation and inference with the six original built-ins.
+        private Expression BitwiseBuiltinExpression(FunctionalExpression call)
+        {
+            if (call == null || functions.ContainsKey(call.NativeName) || foreignFunctions.ContainsKey(call.NativeName))
+                return null;
+            string op;
+            switch (call.NativeName)
+            {
+                case "band": op = "&"; break;
+                case "bor": op = "|"; break;
+                case "bxor": op = "^"; break;
+                case "bshl": op = "<<"; break;
+                case "bshr": op = ">>"; break;
+                case "bnot":
+                    if (call.NativeArguments.Count != 1) throw BuiltinArity(call.NativeName, 1);
+                    return new UnaryExpression('~', call.NativeArguments[0]);
+                default: return null;
+            }
+            if (call.NativeArguments.Count != 2) throw BuiltinArity(call.NativeName, 2);
+            return new BinaryExpression(op, call.NativeArguments[0], call.NativeArguments[1]);
+        }
+
+        private ValueKind EmitBitwise(string operation, ValueKind left, ValueKind right, int leftSlot)
+        {
+            ValueKind result = BitwiseKind(operation, left, right);
+            if (result == ValueKind.Number) { emitter.Bitwise(operation, leftSlot); return result; }
+
+            ConvertInteger(right, IsShift(operation) ? ValueKind.uint64 : result, false, "right bitwise operand");
+            int rightSlot = emitter.NewSlot(); emitter.StoreSlot(rightSlot);
+            emitter.LoadSlot(leftSlot);
+            ConvertInteger(left, result, false, "left bitwise operand");
+            emitter.StoreSlot(leftSlot);
+            emitter.LoadSlot(rightSlot);
+            emitter.SizedBitwise(operation, leftSlot, UnsignedInteger(result), IntegerBits(result));
+            return result;
+        }
+
+        private ValueKind EmitBitwiseNot(ValueKind operand)
+        {
+            BitwiseNotKind(operand);
+            if (operand == ValueKind.Number) emitter.BitwiseNot();
+            else emitter.SizedBitwiseNot(UnsignedInteger(operand), IntegerBits(operand));
+            return operand;
+        }
+
         private void ConvertInteger(ValueKind source, ValueKind target, bool truncate, string context)
         {
             if (source == ValueKind.Number || IsSizedFloat(source))
@@ -271,6 +337,268 @@ namespace STL.Compiler.Native
         private readonly Dictionary<string, X64Emitter.Label> parallelMapEntries =
             new Dictionary<string, X64Emitter.Label>(StringComparer.Ordinal);
 
+        private readonly Dictionary<string, X64Emitter.Label> threadEntries =
+            new Dictionary<string, X64Emitter.Label>(StringComparer.Ordinal);
+        private bool threadApiUsed, threadLifecycleUsed, syncApiUsed, clockApiUsed, tcpApiUsed, tcpPollUsed, tcpResolveUsed, udpApiUsed, ipv6TextUsed, ipv6ResolveUsed;
+        private readonly Dictionary<string, ForeignSignature> tcpImports = new Dictionary<string, ForeignSignature>(StringComparer.Ordinal);
+
+        private static bool IsTcpIntrinsic(string name)
+        {
+            switch (name)
+            {
+                case "ipv4": case "tcpOpen": case "tcpBind": case "tcpConnect": case "tcpListen":
+                case "tcpAccept": case "tcpSend": case "tcpReceive": case "tcpShutdown":
+                case "tcpSetReceiveTimeout": case "tcpSetSendTimeout":
+                case "tcpLocalPort": case "tcpPeerPort": case "tcpLocalAddress": case "tcpPeerAddress":
+                case "tcpClose": case "tcpCount": case "tcpCloseAll": case "tcpError":
+                case "tcpSetBlocking": case "tcpPendingBytes": case "tcpSocketError":
+                case "tcpPoll": case "tcpPollMany": case "tcpSetNoDelay": case "tcpSetKeepAlive":
+                case "tcpResolve4": case "tcpResolveAll4": return true;
+                default: return false;
+            }
+        }
+
+        private static bool IsUdpIntrinsic(string name)
+        {
+            switch (name)
+            {
+                case "udpOpen": case "udpBind": case "udpConnect": case "udpSend": case "udpReceive":
+                case "udpSendTo": case "udpReceiveFrom": case "udpSenderAddress": case "udpSenderPort":
+                case "udpLocalAddress": case "udpLocalPort": case "udpPeerAddress": case "udpPeerPort":
+                case "udpSetBlocking": case "udpSetReceiveTimeout": case "udpSetSendTimeout": case "udpSetBroadcast":
+                case "udpPendingBytes": case "udpSocketError": case "udpPoll": case "udpPollMany": case "netPollMany":
+                case "udpCount": case "udpClose": case "udpCloseAll": case "udpError": return true;
+                default: return false;
+            }
+        }
+
+        private static bool IsIpv6Intrinsic(string name)
+        {
+            switch (name)
+            {
+                case "ipv6Endpoint": case "ipv6Text": case "netResolve6":
+                case "tcpOpen6": case "udpOpen6": case "tcpBind6": case "tcpConnect6":
+                case "udpBind6": case "udpConnect6": case "udpSendTo6": case "udpReceiveFrom6":
+                case "tcpLocalEndpoint6": case "tcpPeerEndpoint6":
+                case "udpLocalEndpoint6": case "udpPeerEndpoint6": case "udpSenderEndpoint6":
+                case "netFamily": case "netSetV6Only": return true;
+                default: return false;
+            }
+        }
+
+        private static ValueKind Ipv6ResultKind(string name, int count)
+        {
+            int arity = name == "ipv6Endpoint" || name == "udpSendTo6" ? 4 :
+                name == "netResolve6" || name == "udpReceiveFrom6" ? 3 :
+                name == "tcpOpen6" || name == "udpOpen6" ? 0 :
+                name == "ipv6Text" || name == "netFamily" ? 1 : 2;
+            if (count != arity) throw BuiltinArity(name, arity);
+            switch (name)
+            {
+                case "tcpOpen6": case "udpOpen6": return ValueKind.uint64;
+                case "ipv6Text": return ValueKind.String;
+                case "netResolve6": case "udpSendTo6": case "udpReceiveFrom6": return ValueKind.int32;
+                case "netFamily": return ValueKind.uint8;
+                default: return ValueKind.uint1;
+            }
+        }
+
+        private static ValueKind UdpResultKind(string name, int count)
+        {
+            int arity = name == "udpSendTo" ? 5 :
+                name == "udpOpen" || name == "udpCount" || name == "udpCloseAll" || name == "udpError" ? 0 :
+                name == "udpBind" || name == "udpConnect" || name == "udpSend" || name == "udpReceive" ||
+                name == "udpReceiveFrom" || name == "udpPoll" || name == "udpPollMany" || name == "netPollMany" ? 3 :
+                name == "udpSetBlocking" || name == "udpSetReceiveTimeout" || name == "udpSetSendTimeout" ||
+                name == "udpSetBroadcast" ? 2 : 1;
+            if (count != arity) throw BuiltinArity(name, arity);
+            switch (name)
+            {
+                case "udpOpen": case "udpCount": case "udpCloseAll": return ValueKind.uint64;
+                case "udpSend": case "udpReceive": case "udpSendTo": case "udpReceiveFrom":
+                case "udpLocalPort": case "udpPeerPort": case "udpSenderPort": case "udpSocketError":
+                case "udpPoll": case "udpPollMany": case "netPollMany": case "udpError": return ValueKind.int32;
+                case "udpLocalAddress": case "udpPeerAddress": case "udpSenderAddress": case "udpPendingBytes": return ValueKind.int64;
+                default: return ValueKind.uint1;
+            }
+        }
+
+        // Explicit numeric types preserve opaque handles and exact byte counts.
+        private static ValueKind TcpResultKind(string name, int count)
+        {
+            int arity = name == "ipv4" ? 4 :
+                name == "tcpOpen" || name == "tcpCount" || name == "tcpCloseAll" || name == "tcpError" ? 0 :
+                name == "tcpBind" || name == "tcpConnect" || name == "tcpSend" || name == "tcpReceive" ||
+                name == "tcpPoll" || name == "tcpPollMany" || name == "tcpResolveAll4" ? 3 :
+                name == "tcpListen" || name == "tcpShutdown" || name == "tcpSetReceiveTimeout" || name == "tcpSetSendTimeout" ||
+                name == "tcpSetBlocking" || name == "tcpSetNoDelay" || name == "tcpSetKeepAlive" ? 2 : 1;
+            if (count != arity) throw BuiltinArity(name, arity);
+            switch (name)
+            {
+                case "ipv4": return ValueKind.uint32;
+                case "tcpOpen": case "tcpAccept": case "tcpCount": case "tcpCloseAll": return ValueKind.uint64;
+                case "tcpSend": case "tcpReceive": case "tcpLocalPort": case "tcpPeerPort": case "tcpError":
+                case "tcpPoll": case "tcpPollMany": case "tcpSocketError": case "tcpResolveAll4": return ValueKind.int32;
+                case "tcpLocalAddress": case "tcpPeerAddress": case "tcpPendingBytes": case "tcpResolve4": return ValueKind.int64;
+                default: return ValueKind.uint1;
+            }
+        }
+
+        private void PrepareTcpImports()
+        {
+            if (!tcpApiUsed) return;
+            foreach (string export in new[] { "WSAStartup", "WSACleanup", "WSASocketW", "WSAGetLastError",
+                "bind", "connect", "listen", "accept", "send", "recv", "shutdown", "setsockopt",
+                "getsockname", "getpeername", "closesocket", "ioctlsocket", "getsockopt" })
+                tcpImports.Add(export, ThreadImport("ws2_32.dll", export));
+            if (udpApiUsed)
+                foreach (string export in new[] { "sendto", "recvfrom" })
+                    tcpImports.Add(export, ThreadImport("ws2_32.dll", export));
+            if (tcpPollUsed)
+                foreach (string export in new[] { "select", "__WSAFDIsSet" })
+                    tcpImports.Add(export, ThreadImport("ws2_32.dll", export));
+            if (ipv6TextUsed)
+                foreach (string export in new[] { "InetPtonW", "InetNtopW" })
+                    tcpImports.Add(export, ThreadImport("ws2_32.dll", export));
+            if (tcpResolveUsed || ipv6ResolveUsed)
+                foreach (string export in new[] { "GetAddrInfoW", "FreeAddrInfoW" })
+                    tcpImports.Add(export, ThreadImport("ws2_32.dll", export));
+        }
+        private ForeignSignature threadCreate, threadWait, threadClose, threadGetId, threadSleep;
+        private ForeignSignature syncCreateEvent, syncSetEvent, syncResetEvent, syncCreateSemaphore,
+            syncReleaseSemaphore, syncCreateMutex, syncReleaseMutex, clockCounter, clockFrequency;
+
+        private static bool IsSyncIntrinsic(string name)
+        {
+            switch (name)
+            {
+                case "eventCreate": case "eventSet": case "eventReset":
+                case "semaphoreCreate": case "semaphoreRelease":
+                case "mutexCreate": case "mutexRelease":
+                case "syncWait": case "syncPoll": case "syncClose": case "syncCount": case "syncCloseAll":
+                    return true;
+                default: return false;
+            }
+        }
+
+        private static bool IsClockIntrinsic(string name)
+        { return name == "clockTicks" || name == "clockFrequency"; }
+
+        private static ValueKind SyncResultKind(string name, int count)
+        {
+            int arity = name == "eventCreate" || name == "semaphoreCreate" ||
+                name == "semaphoreRelease" || name == "syncWait" ? 2 :
+                name == "mutexCreate" || name == "syncCount" || name == "syncCloseAll" ? 0 : 1;
+            if (count != arity) throw BuiltinArity(name, arity);
+            switch (name)
+            {
+                case "eventCreate": case "semaphoreCreate": case "mutexCreate":
+                case "syncCount": case "syncCloseAll": return ValueKind.uint64;
+                case "syncWait": case "syncPoll": return ValueKind.uint8;
+                case "semaphoreRelease": return ValueKind.uint32;
+                default: return ValueKind.uint1;
+            }
+        }
+
+        private static bool IsThreadIntrinsic(string name)
+        {
+            switch (name)
+            {
+                case "threadStart": case "threadWait": case "threadReady": case "threadJoin":
+                case "threadJoinAll": case "threadCount": case "threadId": case "threadSleep": return true;
+                default: return false;
+            }
+        }
+
+        private static ValueKind[] ThreadParameterKinds(int count)
+        {
+            var kinds = new ValueKind[count];
+            for (int i = 0; i < count; i++) kinds[i] = ValueKind.uint64;
+            return kinds;
+        }
+
+        private static ValueKind ThreadResultKind(string name, int count)
+        {
+            if (name == "threadStart")
+            {
+                if (count < 1 || count > 5)
+                    throw new CompilerException("Native threadStart: expects a literal worker name and 0..4 arguments.", 0);
+                return ValueKind.uint64;
+            }
+            int arity = name == "threadWait" ? 2 :
+                (name == "threadReady" || name == "threadJoin" || name == "threadSleep") ? 1 : 0;
+            if (count != arity) throw BuiltinArity(name, arity);
+            if (name == "threadWait" || name == "threadReady") return ValueKind.uint1;
+            if (name == "threadId") return ValueKind.uint32;
+            return ValueKind.uint64;
+        }
+
+        private ValueKind InferThreadIntrinsic(FunctionalExpression call)
+        {
+            string name = call.NativeName;
+            var args = call.NativeArguments;
+            ValueKind result = ThreadResultKind(name, args.Count);
+            threadApiUsed = true;
+            if (name != "threadId" && name != "threadSleep") threadLifecycleUsed = true;
+            if (name == "threadStart")
+            {
+                string workerName = ForeignSignature.CallbackName(args[0]);
+                FunctionDefineStatement worker;
+                if (!functions.TryGetValue(workerName, out worker) || worker.NativeParameters.Count != args.Count - 1)
+                    throw new CompilerException("Native threadStart: worker must name a user function with the same number of arguments.", 0);
+                if (!threadEntries.ContainsKey(workerName))
+                {
+                    // A separate, exact-word worker subset. It cannot call user
+                    // functions, the GC, allocator, arbitrary DLLs, or the registry.
+                    RequireWorkerBody(worker.NativeBody, true);
+                    threadEntries.Add(workerName, new X64Emitter.Label());
+                }
+                GetSpecialization(worker, ThreadParameterKinds(args.Count - 1));
+            }
+            return result;
+        }
+
+        private ForeignSignature ThreadImport(string library, string export)
+        {
+            var signature = new ForeignSignature { Alias = "<thread-" + export + ">",
+                Library = library, Export = export, Result = ForeignKind.Void, Parameters = new ForeignKind[0] };
+            foreignOrder.Add(signature);
+            return signature;
+        }
+
+        private void PrepareThreadImports()
+        {
+            if (threadApiUsed || syncApiUsed || tcpApiUsed)
+                threadGetId = ThreadImport("kernel32.dll", "GetCurrentThreadId");
+            if (threadApiUsed) threadSleep = ThreadImport("kernel32.dll", "Sleep");
+            if (threadLifecycleUsed) threadCreate = ThreadImport("kernel32.dll", "CreateThread");
+            if (threadLifecycleUsed || syncApiUsed)
+            {
+                threadWait = ThreadImport("kernel32.dll", "WaitForSingleObject");
+                threadClose = ThreadImport("kernel32.dll", "CloseHandle");
+            }
+            if (syncApiUsed)
+            {
+                syncCreateEvent = ThreadImport("kernel32.dll", "CreateEventW");
+                syncSetEvent = ThreadImport("kernel32.dll", "SetEvent");
+                syncResetEvent = ThreadImport("kernel32.dll", "ResetEvent");
+                syncCreateSemaphore = ThreadImport("kernel32.dll", "CreateSemaphoreW");
+                syncReleaseSemaphore = ThreadImport("kernel32.dll", "ReleaseSemaphore");
+                syncCreateMutex = ThreadImport("kernel32.dll", "CreateMutexW");
+                syncReleaseMutex = ThreadImport("kernel32.dll", "ReleaseMutex");
+            }
+            if (clockApiUsed)
+            {
+                clockCounter = ThreadImport("kernel32.dll", "QueryPerformanceCounter");
+                clockFrequency = ThreadImport("kernel32.dll", "QueryPerformanceFrequency");
+            }
+            // Dedicated workers make no CRT calls, even on a checked failure.
+            // Keep their fatal diagnostic on a Win32-only path.
+            if (threadEntries.Count != 0)
+                emitter.ConfigureNativeThreadFailure(ThreadImport("kernel32.dll", "GetStdHandle"),
+                    ThreadImport("kernel32.dll", "WriteFile"), ThreadImport("kernel32.dll", "ExitProcess"));
+        }
+
         private static int ParallelMapMaximum(Expression expression)
         {
             var literal = expression as ValueExpression;
@@ -431,8 +759,8 @@ namespace STL.Compiler.Native
         }
 
         // Import modules at compile time by parsing their source, never executing it.
-        // Restrict modules to public functions until global storage and per-file
-        // access semantics are shared by both interpreter and native backend.
+        // Restrict modules to public functions and compile-time raw schemas until
+        // global storage and per-file access semantics are shared by both backends.
         private void ExpandImports(Statement program, BlockStatement destination, string root,
             HashSet<string> active, HashSet<string> loaded, bool isModule)
         {
@@ -466,8 +794,8 @@ namespace STL.Compiler.Native
                 {
                     seenStatement = true;
                     var definition = child as FunctionDefineStatement;
-                    if (isModule && (definition == null || definition.NativeAccess != AccessModifier.Public))
-                        throw new CompilerException("Native: imported STL modules may contain only imports and public functions.", 0);
+                    if (isModule && RawDeclaration(child) == null && (definition == null || definition.NativeAccess != AccessModifier.Public))
+                        throw new CompilerException("Native: imported STL modules may contain only imports, raw layouts and public functions.", 0);
                     destination.Add(child);
                     continue;
                 }
@@ -538,11 +866,32 @@ namespace STL.Compiler.Native
                 }
                 functions.Add(name, definition);
             }
+            CollectRawStructureLayouts(root);
+            ResolveForeignAggregates();
+            // Raw schema declarations are compile-time only. Remove only the
+            // top-level declaration statements; a call in any expression is invalid.
+            var executableRoot = new BlockStatement();
+            foreach (Statement child in root.NativeStatements)
+                if (RawDeclaration(child) == null) executableRoot.Add(child);
+            root = executableRoot;
             InferSignatures(root);
             PrepareParallelImports();
+            PrepareThreadImports();
+            PrepareTcpImports();
             var foreignImports = emitter.PrepareForeignImports(foreignOrder);
+            if (threadLifecycleUsed || syncApiUsed || tcpApiUsed) emitter.InitializeNativeThreads(threadGetId);
+            if (tcpApiUsed) emitter.InitializeTcp(tcpImports["WSAStartup"]);
             foreach (Statement child in root.NativeStatements)
                 if (!(child is FunctionDefineStatement)) EmitStatement(child);
+            // Structured normal shutdown: no background worker can outlive
+            // the STL process's normal main path. Errors still terminate.
+            if (threadLifecycleUsed) emitter.MachineThreadJoinAll(threadGetId);
+            if (syncApiUsed) emitter.MachineSyncCloseAll(threadGetId);
+            if (tcpApiUsed)
+            {
+                emitter.MachineTcpCloseAll(threadGetId, 0); // all socket kinds on shutdown
+                emitter.FinishTcp(tcpImports["WSACleanup"]);
+            }
             emitter.EndFrame(true);
             foreach (FunctionInfo info in functionOrder) EmitFunction(info);
             foreach (var callback in callbackEntries)
@@ -570,6 +919,18 @@ namespace STL.Compiler.Native
                 var info = specializations[Signature(worker.Key, new[] { ValueKind.Number })];
                 emitter.EmitParallelMapWorker(worker.Value, info.Entry);
             }
+            foreach (var worker in threadEntries)
+            {
+                int count = functions[worker.Key].NativeParameters.Count;
+                var info = specializations[Signature(worker.Key, ThreadParameterKinds(count))];
+                emitter.EmitNativeThreadEntry(worker.Value, info.Entry);
+            }
+            if (threadLifecycleUsed) emitter.EmitNativeThreadRuntime(threadWait, threadClose);
+            if (syncApiUsed) emitter.EmitSyncRuntime(threadClose);
+            if (tcpApiUsed) emitter.EmitTcpRuntime(tcpImports["closesocket"], tcpImports["WSAGetLastError"]);
+            if (tcpPollUsed) emitter.EmitTcpPollRuntime(tcpImports["select"], tcpImports["__WSAFDIsSet"], tcpImports["WSAGetLastError"]);
+            if (tcpResolveUsed) emitter.EmitTcpResolveRuntime(tcpImports["GetAddrInfoW"], tcpImports["FreeAddrInfoW"]);
+            if (ipv6ResolveUsed) emitter.EmitTcpResolveRuntime(tcpImports["GetAddrInfoW"], tcpImports["FreeAddrInfoW"], true);
             emitter.EmitHeapRuntime();
             return foreignImports;
         }
@@ -582,11 +943,13 @@ namespace STL.Compiler.Native
             returnTarget = new X64Emitter.Label();
             activeReturnKind = info.ReturnKind.Value;
             emitter.Mark(info.Entry);
-            // Only verified, numeric-only one-argument specializations can run
-            // without registering a root frame. The worker never touches GC state.
-            bool worker = info.ParameterKinds.Length == 1 && info.ParameterKinds[0] == ValueKind.Number &&
-                parallelEntries.ContainsKey(info.Definition.NativeName);
-            emitter.BeginFrame(!worker);
+            // Only verified numeric worker specializations bypass the root
+            // registry. Dedicated workers also use a Win32-only failure path.
+            bool nativeThread = threadEntries.ContainsKey(info.Definition.NativeName) &&
+                Array.TrueForAll(info.ParameterKinds, kind => kind == ValueKind.uint64);
+            bool worker = nativeThread || (info.ParameterKinds.Length == 1 &&
+                info.ParameterKinds[0] == ValueKind.Number && parallelEntries.ContainsKey(info.Definition.NativeName));
+            emitter.BeginFrame(!worker, nativeThread);
             var parameters = info.Definition.NativeParameters;
             for (int i = 0; i < parameters.Count; i++)
             {
@@ -677,6 +1040,12 @@ namespace STL.Compiler.Native
             foreach (var worker in parallelEntries)
                 if (specializations[Signature(worker.Key, new[] { ValueKind.Number })].ReturnKind != ValueKind.Number)
                     throw new CompilerException("Native parallelPair: worker must return a number.", 0);
+            foreach (var worker in threadEntries)
+            {
+                int count = functions[worker.Key].NativeParameters.Count;
+                if (specializations[Signature(worker.Key, ThreadParameterKinds(count))].ReturnKind != ValueKind.uint64)
+                    throw new CompilerException("Native threadStart: worker must explicitly return uint64 on every path: '" + worker.Key + "'.", 0);
+            }
             foreach (var callback in callbackEntries)
                 if (specializations[Signature(callback.Key, new[] { ValueKind.Number, ValueKind.Number })].ReturnKind != ValueKind.Number)
                     throw new CompilerException("Native: callback must return a number: '" + callback.Key + "'.", 0);
@@ -720,52 +1089,95 @@ namespace STL.Compiler.Native
             compiler.EmitFunction(info);
         }
 
-        private static void RequireWorkerExpression(Expression expression)
+        private static bool IsNativeThreadWorkerIntrinsic(string name)
+        {
+            if (name == "threadId" || name == "threadSleep" || name == "atomicFence" ||
+                name == "cpuPause" || name == "nativeRdtsc" || IsClockIntrinsic(name) ||
+                name == "syncWait" || name == "syncPoll" || name == "eventSet" || name == "eventReset" ||
+                name == "semaphoreRelease" || name == "mutexRelease") return true;
+            string operation; int width, arity;
+            return TryFixedWordIntrinsic(name, out operation, out width, out arity);
+        }
+
+        private static void RequireWorkerExpression(Expression expression, bool nativeThread = false)
         {
             var literal = expression as ValueExpression;
             if (literal != null && literal.NativeValue is DoubleValue) return;
             var variable = expression as VariableExpression;
             if (variable != null) return;
             var binary = expression as BinaryExpression;
-            if (binary != null) { RequireWorkerExpression(binary.NativeLeft); RequireWorkerExpression(binary.NativeRight); return; }
+            if (binary != null)
+            { RequireWorkerExpression(binary.NativeLeft, nativeThread); RequireWorkerExpression(binary.NativeRight, nativeThread); return; }
             var comparison = expression as ConditionalExpression;
-            if (comparison != null) { RequireWorkerExpression(comparison.NativeLeft); RequireWorkerExpression(comparison.NativeRight); return; }
+            if (comparison != null)
+            { RequireWorkerExpression(comparison.NativeLeft, nativeThread); RequireWorkerExpression(comparison.NativeRight, nativeThread); return; }
             var unary = expression as UnaryExpression;
-            if (unary != null) { RequireWorkerExpression(unary.NativeOperand); return; }
-            throw new CompilerException("Native parallelPair: worker expressions must be numeric and contain no calls or references.", 0);
+            if (unary != null) { RequireWorkerExpression(unary.NativeOperand, nativeThread); return; }
+            if (nativeThread)
+            {
+                var conversion = expression as ExplicitTypeExpression;
+                if (conversion != null && SizedTypes.IsInteger(conversion.TypeName))
+                {
+                    if (!conversion.NativeHasLiteral) RequireWorkerExpression(conversion.NativeOperand, true);
+                    return;
+                }
+                var call = expression as FunctionalExpression;
+                if (call != null && IsNativeThreadWorkerIntrinsic(call.NativeName))
+                {
+                    foreach (Expression arg in call.NativeArguments) RequireWorkerExpression(arg, true);
+                    return;
+                }
+            }
+            throw new CompilerException(nativeThread ?
+                "Native threadStart: worker expressions require local numbers and approved atomic/bit/thread intrinsics." :
+                "Native parallelPair: worker expressions must be numeric and contain no calls or references.", 0);
         }
 
-        private static void RequireWorkerBody(Statement statement)
+        private static void RequireWorkerBody(Statement statement, bool nativeThread = false)
         {
             var block = statement as BlockStatement;
-            if (block != null) { foreach (Statement child in block.NativeStatements) RequireWorkerBody(child); return; }
+            if (block != null) { foreach (Statement child in block.NativeStatements) RequireWorkerBody(child, nativeThread); return; }
             var assignment = statement as AssigmentStatement;
             if (assignment != null)
             {
-                RequireWorkerExpression(assignment.NativeExpression);
+                RequireWorkerExpression(assignment.NativeExpression, nativeThread);
                 return;
             }
             var returned = statement as ReturnStatement;
-            if (returned != null) { RequireWorkerExpression(returned.NativeExpression); return; }
+            if (returned != null) { RequireWorkerExpression(returned.NativeExpression, nativeThread); return; }
+            var called = statement as FunctionalStatement;
+            if (nativeThread && called != null)
+            {
+                RequireWorkerExpression(called.NativeFunction, true);
+                return;
+            }
             var conditional = statement as IfStatement;
             if (conditional != null)
             {
-                RequireWorkerExpression(conditional.NativeCondition); RequireWorkerBody(conditional.NativeThen);
-                if (conditional.NativeElse != null) RequireWorkerBody(conditional.NativeElse);
+                RequireWorkerExpression(conditional.NativeCondition, nativeThread);
+                RequireWorkerBody(conditional.NativeThen, nativeThread);
+                if (conditional.NativeElse != null) RequireWorkerBody(conditional.NativeElse, nativeThread);
                 return;
             }
             var loop = statement as WhileStatement;
-            if (loop != null) { RequireWorkerExpression(loop.NativeCondition); RequireWorkerBody(loop.NativeBody); return; }
+            if (loop != null)
+            { RequireWorkerExpression(loop.NativeCondition, nativeThread); RequireWorkerBody(loop.NativeBody, nativeThread); return; }
             var post = statement as DoWhileStatement;
-            if (post != null) { RequireWorkerExpression(post.NativeCondition); RequireWorkerBody(post.NativeBody); return; }
+            if (post != null)
+            { RequireWorkerExpression(post.NativeCondition, nativeThread); RequireWorkerBody(post.NativeBody, nativeThread); return; }
             var counted = statement as ForStatement;
             if (counted != null)
             {
-                RequireWorkerBody(counted.NativeInitialization); RequireWorkerExpression(counted.NativeCondition);
-                RequireWorkerBody(counted.NativeBody); RequireWorkerBody(counted.NativeIncrement); return;
+                RequireWorkerBody(counted.NativeInitialization, nativeThread);
+                RequireWorkerExpression(counted.NativeCondition, nativeThread);
+                RequireWorkerBody(counted.NativeBody, nativeThread);
+                RequireWorkerBody(counted.NativeIncrement, nativeThread);
+                return;
             }
             if (statement is BreakStatement || statement is ContinueStatement) return;
-            throw new CompilerException("Native parallelPair: worker must contain only local numeric computation and control flow.", 0);
+            throw new CompilerException(nativeThread ?
+                "Native threadStart: worker must contain only local numeric computation, control flow and approved native calls." :
+                "Native parallelPair: worker must contain only local numeric computation and control flow.", 0);
         }
 
         private static ValueKind[] DialogParameterKinds()
@@ -1020,6 +1432,8 @@ namespace STL.Compiler.Native
                 ValueKind? right = InferExpression(binary.NativeRight, locals);
                 if (binary.NativeOperator == "+" && (left == ValueKind.String || right == ValueKind.String)) return ValueKind.String;
                 if (left == ValueKind.RuntimeNumeric || right == ValueKind.RuntimeNumeric) return ValueKind.RuntimeNumeric;
+                if (left.HasValue && right.HasValue && IsBitwiseOperator(binary.NativeOperator))
+                    return BitwiseKind(binary.NativeOperator, left.Value, right.Value);
                 if (left.HasValue && right.HasValue)
                     return IsSizedFloat(left.Value) || IsSizedFloat(right.Value) ? PromoteFloat(left.Value, right.Value) :
                         IsSizedInteger(left.Value) || IsSizedInteger(right.Value) ? PromoteSized(left.Value, right.Value) : ValueKind.Number;
@@ -1040,11 +1454,14 @@ namespace STL.Compiler.Native
                 ValueKind? operand = InferExpression(unary.NativeOperand, locals);
                 if (!operand.HasValue) return null;
                 if (operand == ValueKind.RuntimeNumeric) return unary.NativeOperator == '!' ? ValueKind.uint1 : ValueKind.RuntimeNumeric;
+                if (unary.NativeOperator == '~') return BitwiseNotKind(operand.Value);
                 return IsSizedNumeric(operand.Value) ? (unary.NativeOperator == '!' ? ValueKind.uint1 : operand.Value) : ValueKind.Number;
             }
             var call = expression as FunctionalExpression;
             if (call != null)
             {
+                var bitwiseCall = BitwiseBuiltinExpression(call);
+                if (bitwiseCall != null) return InferExpression(bitwiseCall, locals);
                 var args = call.NativeArguments;
                 var types = new ValueKind[args.Count];
                 bool known = true;
@@ -1053,6 +1470,44 @@ namespace STL.Compiler.Native
                     ValueKind? arg = InferExpression(args[i], locals);
                     if (arg.HasValue) types[i] = arg.Value;
                     else known = false;
+                }
+                if (IsRawStructureIntrinsic(call.NativeName))
+                    return ResolveRawStructureCall(call).Result;
+                if (IsArrayMemoryIntrinsic(call.NativeName))
+                    return ArrayMemoryKind(call.NativeName, args, known && types.Length != 0 ? (ValueKind?)types[0] : null);
+                if (IsThreadIntrinsic(call.NativeName))
+                    return InferThreadIntrinsic(call);
+                if (IsSyncIntrinsic(call.NativeName))
+                {
+                    syncApiUsed = true;
+                    return SyncResultKind(call.NativeName, args.Count);
+                }
+                if (IsIpv6Intrinsic(call.NativeName))
+                {
+                    tcpApiUsed = true;
+                    if (call.NativeName == "ipv6Endpoint" || call.NativeName == "ipv6Text") ipv6TextUsed = true;
+                    if (call.NativeName == "netResolve6") ipv6ResolveUsed = true;
+                    if (call.NativeName == "udpSendTo6" || call.NativeName == "udpReceiveFrom6") udpApiUsed = true;
+                    return Ipv6ResultKind(call.NativeName, args.Count);
+                }
+                if (IsUdpIntrinsic(call.NativeName))
+                {
+                    tcpApiUsed = udpApiUsed = true;
+                    if (call.NativeName == "udpPoll" || call.NativeName == "udpPollMany" || call.NativeName == "netPollMany") tcpPollUsed = true;
+                    return UdpResultKind(call.NativeName, args.Count);
+                }
+                if (IsTcpIntrinsic(call.NativeName))
+                {
+                    if (call.NativeName != "ipv4") tcpApiUsed = true;
+                    if (call.NativeName == "tcpPoll" || call.NativeName == "tcpPollMany") tcpPollUsed = true;
+                    if (call.NativeName == "tcpResolve4" || call.NativeName == "tcpResolveAll4") tcpResolveUsed = true;
+                    return TcpResultKind(call.NativeName, args.Count);
+                }
+                if (IsClockIntrinsic(call.NativeName))
+                {
+                    if (args.Count != 0) throw BuiltinArity(call.NativeName, 0);
+                    clockApiUsed = true;
+                    return ValueKind.uint64;
                 }
                 if (IsMachineIntrinsic(call.NativeName))
                     return MachineResultKind(call.NativeName, args.Count);
@@ -1127,7 +1582,12 @@ namespace STL.Compiler.Native
                             if (!windowEntries.ContainsKey(name)) windowEntries.Add(name, new X64Emitter.Label());
                         }
                         if (known && !AcceptsForeignArgument(foreign.Parameters[i], types[i]))
-                            throw new CompilerException("Native: incorrect extern argument type for '" + call.NativeName + "'.", 0);
+                            throw new CompilerException(
+                                $"Native: extern '{call.NativeName}', " +
+                                $"argument {i + 1}: " +
+                                $"expected {foreign.Parameters[i]} " +
+                                $"({ForeignArgumentKind(foreign.Parameters[i])}), " +
+                                $"received {types[i]}.", 0);
                     }
                     return ForeignResultKind(foreign.Result);
                 }
@@ -1155,11 +1615,14 @@ namespace STL.Compiler.Native
                         if (args.Count < 2 || !known) return null;
                         return IsTypedArray(types[0]) ? TypedAccessKind(types[0], args.Count - 1, false, call.NativeName) :
                             call.NativeName == "arrGetArray" ? ValueKind.Array : call.NativeName == "arrGetString" ? ValueKind.String : ValueKind.Number;
+                    case "ptrAlignDown": case "ptrAlignUp":
+                        if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
+                        return ValueKind.uint64;
                     case "len": case "matrixRows": case "matrixCols":
                     case "gcCollect": case "gcLiveBytes":
                     case "sin": case "cos": case "tan": case "toNum":
                     case "existsFile": case "writef": case "appendText": case "copy": case "move": case "del":
-                    case "band": case "bor": case "bxor": case "bnot": case "bshl": case "bshr": return ValueKind.Number;
+                        return ValueKind.Number;
                     default: throw new CompilerException("Native: unknown or unsupported function '" + call.NativeName + "'.", 0);
                 }
             }
@@ -1175,11 +1638,13 @@ namespace STL.Compiler.Native
 
         private static ValueKind ForeignResultKind(ForeignKind kind)
         {
+            if (kind == ForeignKind.Aggregate) return ValueKind.uint64;
             string name = kind.SizedName();
             return name == null ? ValueKind.Number : ExplicitKind(name);
         }
         private static bool AcceptsForeignArgument(ForeignKind target, ValueKind source)
         {
+            if (target == ForeignKind.Aggregate) return source == ValueKind.uint64;
             ValueKind expected = ForeignArgumentKind(target);
             return source == expected || (expected == ValueKind.Number && IsSizedNumeric(source)) ||
                 (source == ValueKind.RuntimeNumeric && target.SizedName() != null) ||
@@ -1197,6 +1662,7 @@ namespace STL.Compiler.Native
                 var originals = new int[arguments.Count];
                 var slots = new int[arguments.Count];
                 var sourceKinds = new ValueKind[arguments.Count];
+                var aggregateCopies = new List<int>();
                 var taggedArguments = new RuntimeCell[arguments.Count];
                 // Evaluate every argument first (as the interpreter does), retaining
                 // original references across any allocation in later arguments.
@@ -1217,10 +1683,19 @@ namespace STL.Compiler.Native
                         throw new CompilerException("Native: incorrect extern argument type for '" + call.NativeName + "'.", 0);
                     originals[i] = emitter.NewSlot();
                     emitter.StoreSlot(originals[i]);
+                    if (foreign.Parameters[i] == ForeignKind.Aggregate)
+                    {
+                        // Take the by-value snapshot when this argument is evaluated,
+                        // before a later argument can alter or release the input.
+                        int size = foreign.ParameterAggregateSizes[i];
+                        slots[i] = emitter.PrepareForeignAggregate(originals[i], size);
+                        if (!ForeignSignature.IsRegisterAggregate(size)) aggregateCopies.Add(slots[i]);
+                    }
                 }
                 int bufferIndex = -1;
                 for (int i = 0; i < arguments.Count; i++)
                 {
+                    if (foreign.Parameters[i] == ForeignKind.Aggregate) continue;
                     if (foreign.Parameters[i] == ForeignKind.EnumCallback)
                     {
                         slots[i] = emitter.PrepareEnumCallback(callbackEntries[ForeignSignature.CallbackName(arguments[i])]);
@@ -1279,7 +1754,20 @@ namespace STL.Compiler.Native
                 bool discardMessageResult = discardResult &&
                     string.Equals(foreign.Library, "user32.dll", StringComparison.OrdinalIgnoreCase) &&
                     (foreign.Export == "DispatchMessageW" || foreign.Export == "DispatchMessageA");
-                emitter.ForeignCall(foreign, slots, discardMessageResult);
+                int aggregateResult = foreign.Result == ForeignKind.Aggregate ?
+                    emitter.PrepareForeignAggregateResult(foreign.ResultAggregateSize) : -1;
+                emitter.ForeignCall(foreign, slots, discardMessageResult, aggregateResult);
+                if (aggregateCopies.Count != 0)
+                {
+                    int returnValue = emitter.NewSlot(); emitter.StoreSlot(returnValue);
+                    foreach (int copy in aggregateCopies) emitter.ReleaseForeignAggregate(copy);
+                    emitter.LoadSlot(returnValue);
+                }
+                if (aggregateResult >= 0 && discardResult)
+                {
+                    emitter.LoadSlot(aggregateResult);
+                    emitter.MachineFree(); // discarded returned record must not leak
+                }
                 if (dialogBuffer >= 0) slots[0] = dialogBuffer;
                 if (bufferIndex >= 0)
                 {
@@ -1317,15 +1805,570 @@ namespace STL.Compiler.Native
 
         // These intrinsics have no interpreter fallback. Their integer payloads
         // are exact ABI words and never converted to binary64 addresses.
-        internal static bool IsMachineIntrinsic(string name)
+        // Recognize only documented memory access names, not arbitrary prefixes.
+        private static bool TryMemoryAccess(string name, out bool store, out ValueKind kind, out bool bigEndian)
         {
-            if (name.StartsWith(":", StringComparison.Ordinal)) return true;
+            store = name.StartsWith("memStore", StringComparison.Ordinal);
+            kind = ValueKind.Number;
+            bigEndian = false;
+            if (!store && !name.StartsWith("memLoad", StringComparison.Ordinal)) return false;
+            string suffix = name.Substring(store ? 8 : 7);
+            if (suffix.EndsWith("BE", StringComparison.Ordinal))
+            {
+                bigEndian = true;
+                suffix = suffix.Substring(0, suffix.Length - 2);
+            }
+            bool signed = suffix.StartsWith("I", StringComparison.Ordinal);
+            if (signed) suffix = suffix.Substring(1);
+            if (suffix != "8" && suffix != "16" && suffix != "32" && suffix != "64") return false;
+            if (bigEndian && suffix == "8") return false;
+            kind = IntegerKind((signed ? "int" : "uint") + suffix);
+            return true;
+        }
+
+        // A raw layout is immutable metadata derived from the explicitly typed
+        // field declarations of an existing top-level STL struct. The ordinary
+        // struct's values and later retyping remain separate from raw memory.
+        private const int MaxRawBytes = 64 * 1024 * 1024;
+        private const int MaxRawDepth = 64;
+        private sealed class RawField
+        {
+            internal ValueKind Kind;
+            internal RawLayout Nested;
+            internal int Offset, Size, Stride, Count = 1;
+        }
+
+        private sealed class RawLayout
+        {
+            internal int Size, Alignment, Depth = 1;
+            internal readonly Dictionary<string, RawField> Fields =
+                new Dictionary<string, RawField>(StringComparer.Ordinal);
+        }
+
+        private readonly Dictionary<string, RawLayout> rawLayouts =
+            new Dictionary<string, RawLayout>(StringComparer.Ordinal);
+        private readonly Dictionary<string, FunctionalExpression> rawDeclarations =
+            new Dictionary<string, FunctionalExpression>(StringComparer.Ordinal);
+        private readonly HashSet<string> rawResolving = new HashSet<string>(StringComparer.Ordinal);
+
+        private static int RawFieldSize(ValueKind kind)
+        {
+            int bits = IsSizedInteger(kind) ? IntegerBits(kind) : FloatBits(kind);
+            return Math.Max(1, bits / 8); // uint1 occupies one independent byte
+        }
+
+        private static int AlignRaw(int value, int alignment)
+        {
+            return checked((value + alignment - 1) & ~(alignment - 1));
+        }
+
+        private static bool IsRawDeclaration(string name)
+        { return name == "rawStruct" || name == "rawUnion"; }
+
+        private static FunctionalExpression RawDeclaration(Statement child)
+        {
+            var statement = child as FunctionalStatement;
+            var call = statement == null ? null : statement.NativeFunction as FunctionalExpression;
+            return call != null && IsRawDeclaration(call.NativeName) ? call : null;
+        }
+
+        private static bool RawScalar(string name, out ValueKind kind)
+        {
+            return Enum.TryParse<ValueKind>(name, out kind) &&
+                IsSizedNumeric(kind) && kind.ToString() == name;
+        }
+
+        private static bool RawIdentifier(string name)
+        {
+            if (string.IsNullOrEmpty(name) || name.Length > 128) return false;
+            for (int i = 0; i < name.Length; i++)
+            {
+                char c = name[i];
+                if (!(c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                    (i > 0 && c >= '0' && c <= '9'))) return false;
+            }
+            return true;
+        }
+
+        private static int RawLiteralInt(Expression expression, int min, int max, string context)
+        {
+            var literal = expression as ValueExpression;
+            var number = literal == null ? null : literal.NativeValue as DoubleValue;
+            if (number == null) throw StructureError(context + " must be an untyped integer literal.");
+            double value = number.ToDouble();
+            if (double.IsNaN(value) || value < min || value > max || value != Math.Truncate(value))
+                throw StructureError(context + " is out of range.");
+            return (int)value;
+        }
+
+        private static void AddRawField(RawLayout layout, string name, RawField field,
+            int naturalAlignment, int packing, bool union, ref int cursor)
+        {
+            int alignment = Math.Min(naturalAlignment, packing);
+            long bytes = (long)field.Stride * field.Count;
+            if (bytes <= 0 || bytes > MaxRawBytes)
+                throw StructureError("raw field exceeds 64 MiB.");
+            field.Size = (int)bytes;
+            field.Offset = union ? 0 : AlignRaw(cursor, alignment);
+            long end = (long)field.Offset + field.Size;
+            if (end > MaxRawBytes) throw StructureError("raw layout exceeds 64 MiB.");
+            cursor = Math.Max(cursor, (int)end);
+            layout.Alignment = Math.Max(layout.Alignment, alignment);
+            if (layout.Fields.ContainsKey(name))
+                throw StructureError("duplicate raw field '" + name + "'.");
+            layout.Fields.Add(name, field);
+        }
+
+        private void CollectRawStructureLayouts(BlockStatement root)
+        {
+            var ordinaryNames = new HashSet<string>(StringComparer.Ordinal);
+            foreach (Statement child in root.NativeStatements)
+            {
+                var structure = child as StructAssigmentStatement;
+                if (structure == null) continue;
+                ordinaryNames.Add(structure.NativeName);
+                if (structure.NativeFields.Count == 0) continue;
+                var layout = new RawLayout { Alignment = 1 };
+                int cursor = 0;
+                bool eligible = true;
+                foreach (string field in structure.NativeFields)
+                {
+                    var typed = structure.NativeInitializers[field] as ExplicitTypeExpression;
+                    if (typed == null) { eligible = false; break; }
+                    ValueKind kind = ExplicitKind(typed.TypeName);
+                    int size = RawFieldSize(kind);
+                    AddRawField(layout, field, new RawField { Kind = kind, Stride = size },
+                        size, 8, false, ref cursor);
+                }
+                if (!eligible) continue;
+                layout.Size = AlignRaw(cursor, layout.Alignment);
+                if (rawLayouts.ContainsKey(structure.NativeName))
+                    throw StructureError("duplicate raw structure '" + structure.NativeName + "'.");
+                rawLayouts.Add(structure.NativeName, layout);
+            }
+            foreach (Statement child in root.NativeStatements)
+            {
+                var call = RawDeclaration(child);
+                if (call == null) continue;
+                var args = call.NativeArguments;
+                if (args.Count < 5 || (args.Count - 2) % 3 != 0)
+                    throw StructureError(call.NativeName + " expects name, packing and field/type/count triples.");
+                string name = RawName(args[0], "raw layout name");
+                ValueKind unused;
+                if (!RawIdentifier(name) || RawScalar(name, out unused) ||
+                    ordinaryNames.Contains(name) || rawDeclarations.ContainsKey(name))
+                    throw StructureError("invalid, reserved or duplicate raw layout name '" + name + "'.");
+                rawDeclarations.Add(name, call);
+            }
+            foreach (string name in rawDeclarations.Keys) ResolveRawLayout(name);
+        }
+
+        private RawLayout ResolveRawLayout(string name)
+        {
+            RawLayout layout;
+            if (rawLayouts.TryGetValue(name, out layout)) return layout;
+            FunctionalExpression declaration;
+            if (!rawDeclarations.TryGetValue(name, out declaration))
+                throw StructureError("raw layout '" + name + "' requires a rawStruct/rawUnion declaration or a nonempty top-level struct with explicitly typed numeric fields.");
+            if (rawResolving.Count >= MaxRawDepth || !rawResolving.Add(name))
+                throw StructureError("cyclic or excessively deep raw layout '" + name + "'.");
+            try
+            {
+                var args = declaration.NativeArguments;
+                int packing = RawLiteralInt(args[1], 0, 8, "raw packing");
+                if (packing == 0) packing = 8;
+                if (packing != 1 && packing != 2 && packing != 4 && packing != 8)
+                    throw StructureError("raw packing must be 0, 1, 2, 4 or 8.");
+                layout = new RawLayout { Alignment = 1 };
+                int cursor = 0;
+                for (int i = 2; i < args.Count; i += 3)
+                {
+                    string fieldName = RawName(args[i], "raw field name");
+                    string type = RawName(args[i + 1], "raw field type");
+                    if (!RawIdentifier(fieldName)) throw StructureError("invalid raw field name '" + fieldName + "'.");
+                    var field = new RawField { Count = RawLiteralInt(args[i + 2], 1, MaxRawBytes, "raw field count") };
+                    int alignment;
+                    if (RawScalar(type, out field.Kind))
+                        alignment = field.Stride = RawFieldSize(field.Kind);
+                    else
+                    {
+                        field.Nested = ResolveRawLayout(type);
+                        if (field.Nested.Depth >= MaxRawDepth)
+                            throw StructureError("raw layout exceeds maximum nesting depth (64).");
+                        layout.Depth = Math.Max(layout.Depth, field.Nested.Depth + 1);
+                        field.Stride = field.Nested.Size;
+                        alignment = field.Nested.Alignment;
+                    }
+                    AddRawField(layout, fieldName, field, alignment, packing,
+                        declaration.NativeName == "rawUnion", ref cursor);
+                }
+                layout.Size = AlignRaw(cursor, layout.Alignment);
+                rawLayouts.Add(name, layout);
+                return layout;
+            }
+            finally { rawResolving.Remove(name); }
+        }
+
+        private void ResolveForeignAggregates()
+        {
+            foreach (ForeignSignature signature in foreignOrder)
+            {
+                if (!signature.HasAggregates) continue;
+                if (signature.Result == ForeignKind.Aggregate)
+                    signature.ResultAggregateSize = ResolveRawLayout(signature.ResultAggregateName).Size;
+                signature.ParameterAggregateSizes = new int[signature.Parameters.Length];
+                for (int i = 0; i < signature.Parameters.Length; i++)
+                    if (signature.Parameters[i] == ForeignKind.Aggregate)
+                        signature.ParameterAggregateSizes[i] = ResolveRawLayout(signature.ParameterAggregateNames[i]).Size;
+                if (signature.HasHiddenAggregateResult && signature.Parameters.Length >= 12)
+                    throw StructureError("extern '" + signature.Alias + "' has more than 12 ABI arguments including the hidden return pointer.");
+            }
+        }
+
+        // Literal dotted paths can select nested fields and constant indices.
+        // Return a copy: the original layout metadata must remain immutable.
+        private static RawField ResolveRawField(RawLayout layout, string path)
+        {
+            int offset = 0;
+            string[] segments = path.Split('.');
+            if (segments.Length > MaxRawDepth) throw StructureError("raw field path is too deep.");
+            for (int i = 0; i < segments.Length; i++)
+            {
+                string segment = segments[i];
+                int bracket = segment.IndexOf('[');
+                string name = bracket < 0 ? segment : segment.Substring(0, bracket);
+                RawField field;
+                if (layout == null || !layout.Fields.TryGetValue(name, out field))
+                    throw StructureError("unknown raw field '" + path + "'.");
+                offset += field.Offset;
+                int count = field.Count;
+                if (bracket >= 0)
+                {
+                    int index;
+                    if (!segment.EndsWith("]", StringComparison.Ordinal) ||
+                        !int.TryParse(segment.Substring(bracket + 1, segment.Length - bracket - 2),
+                            System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out index) ||
+                        index < 0 || index >= field.Count)
+                        throw StructureError("invalid raw field index in '" + path + "'.");
+                    offset += index * field.Stride;
+                    count = 1;
+                }
+                if (i == segments.Length - 1)
+                    return new RawField { Kind = field.Kind, Nested = field.Nested, Offset = offset,
+                        Count = count, Stride = field.Stride, Size = count * field.Stride };
+                if (count != 1 || field.Nested == null)
+                    throw StructureError("raw field path requires a single nested structure in '" + path + "'.");
+                layout = field.Nested;
+            }
+            throw StructureError("invalid raw field path.");
+        }
+
+        private sealed class RawStructureCall
+        {
+            internal RawLayout Layout;
+            internal RawField Field;
+            internal bool Element, Read, Write, Bits;
+            internal int BitOffset, BitWidth;
+            internal ValueKind Result = ValueKind.uint64;
+        }
+
+        private static bool IsRawStructureIntrinsic(string name)
+        {
             switch (name)
             {
-                case "memAlloc": case "memFree": case "memCopy":
-                case "memLoad8": case "memLoad16": case "memLoad32": case "memLoad64":
-                case "memStore8": case "memStore16": case "memStore32": case "memStore64":
-                case "asm64": case "nativeRdtsc": return true;
+                case "rawStruct": case "rawUnion":
+                case "structSize": case "structAlign": case "structOffset": case "structFieldSize":
+                case "structFieldCount": case "structFieldStride":
+                case "structAlloc": case "structAt": case "structCheckedAt": case "structCheck": case "structAddr":
+                case "structRead": case "structWrite": case "structBitsRead": case "structBitsWrite":
+                case "structElemAddr": case "structElemRead": case "structElemWrite": return true;
+                default: return false;
+            }
+        }
+
+        private static string RawName(Expression expression, string context)
+        {
+            var literal = expression as ValueExpression;
+            var value = literal == null ? null : literal.NativeValue as StringValue;
+            if (value == null)
+                throw StructureError(context + " must be a quoted literal.");
+            return value.ToString();
+        }
+
+        private RawStructureCall ResolveRawStructureCall(FunctionalExpression call)
+        {
+            string name = call.NativeName;
+            if (IsRawDeclaration(name))
+                throw StructureError(name + " must be a standalone top-level declaration.");
+            var args = call.NativeArguments;
+            bool query = name == "structSize" || name == "structAlign" ||
+                name == "structOffset" || name == "structFieldSize" ||
+                name == "structFieldCount" || name == "structFieldStride";
+            bool allocation = name == "structAlloc";
+            bool element = name.StartsWith("structElem", StringComparison.Ordinal);
+            bool bits = name == "structBitsRead" || name == "structBitsWrite";
+            bool read = name == "structRead" || name == "structElemRead" || name == "structBitsRead";
+            bool write = name == "structWrite" || name == "structElemWrite" || name == "structBitsWrite";
+            int expected = name == "structSize" || name == "structAlign" ? 1 :
+                query || allocation || name == "structCheck" ? 2 : 3 + (element ? 1 : 0) + (bits ? 2 : 0) + (write ? 1 : 0);
+            if (args.Count != expected) throw BuiltinArity(name, expected);
+
+            string schema = RawName(args[query || allocation ? 0 : 1], name + " structure name");
+            var result = new RawStructureCall { Layout = ResolveRawLayout(schema),
+                Element = element, Read = read, Write = write, Bits = bits };
+            if (!allocation && name != "structSize" && name != "structAlign" && name != "structAt" && name != "structCheckedAt" && name != "structCheck")
+            {
+                string field = RawName(args[query ? 1 : 2], name + " field name");
+                result.Field = ResolveRawField(result.Layout, field);
+                if (read || write)
+                {
+                    if (result.Field.Nested != null || (!element && result.Field.Count != 1))
+                        throw StructureError(name + " requires a scalar field or scalar array element.");
+                    result.Result = result.Field.Kind;
+                    if (bits)
+                    {
+                        ValueKind kind = result.Field.Kind;
+                        if (kind != ValueKind.uint8 && kind != ValueKind.uint16 &&
+                            kind != ValueKind.uint32 && kind != ValueKind.uint64)
+                            throw StructureError(name + " requires uint8, uint16, uint32 or uint64 storage.");
+                        int storage = IntegerBits(kind);
+                        result.BitOffset = RawLiteralInt(args[3], 0, storage - 1, "bit offset");
+                        result.BitWidth = RawLiteralInt(args[4], 1, storage - result.BitOffset, "bit width");
+                        result.Result = ValueKind.uint64;
+                    }
+                }
+            }
+            return result;
+        }
+
+        private ValueKind EmitRawStructureIntrinsic(FunctionalExpression call)
+        {
+            string name = call.NativeName;
+            var args = call.NativeArguments;
+            RawStructureCall info = ResolveRawStructureCall(call);
+            if (name == "structSize") emitter.LoadInteger((ulong)info.Layout.Size);
+            else if (name == "structAlign") emitter.LoadInteger((ulong)info.Layout.Alignment);
+            else if (name == "structOffset") emitter.LoadInteger((ulong)info.Field.Offset);
+            else if (name == "structFieldSize") emitter.LoadInteger((ulong)info.Field.Size);
+            else if (name == "structFieldCount") emitter.LoadInteger((ulong)info.Field.Count);
+            else if (name == "structFieldStride") emitter.LoadInteger((ulong)info.Field.Stride);
+            else if (name == "structAlloc")
+            {
+                MachineArgument(args[1], ValueKind.uint64, name);
+                emitter.RawStructureAlloc(info.Layout.Size);
+            }
+            else
+            {
+                MachineArgument(args[0], ValueKind.uint64, name);
+                int address = emitter.NewSlot(); emitter.StoreSlot(address);
+                if (info.Bits)
+                {
+                    int value = -1;
+                    if (info.Write)
+                    {
+                        MachineArgument(args[5], ValueKind.uint64, name);
+                        value = emitter.NewSlot(); emitter.StoreSlot(value);
+                    }
+                    // Validate the entire record against tracked memory before RMW.
+                    emitter.LoadInteger((ulong)info.Layout.Size);
+                    emitter.MachineMemoryCheck(address, false);
+                    emitter.RawStructureAddress(info.Field.Offset, info.Field.Size);
+                    int field = emitter.NewSlot(); emitter.StoreSlot(field);
+                    emitter.RawStructureBits(field, IntegerBits(info.Field.Kind), info.BitOffset, info.BitWidth, value);
+                }
+                else if (name == "structCheck")
+                {
+                    emitter.LoadInteger((ulong)info.Layout.Size);
+                    emitter.MachineMemoryCheck(address, false);
+                }
+                else if (name == "structAt" || name == "structCheckedAt")
+                {
+                    MachineArgument(args[2], ValueKind.uint64, name);
+                    int index = emitter.NewSlot(); emitter.StoreSlot(index);
+                    if (name == "structCheckedAt")
+                    {
+                        emitter.LoadInteger((ulong)info.Layout.Size);
+                        emitter.MachineCheckedPointerIndex(address, index);
+                    }
+                    else
+                    {
+                        emitter.LoadSlot(address); emitter.RequireRawStructureBase();
+                        emitter.LoadInteger((ulong)info.Layout.Size);
+                        emitter.MachinePointerIndex(address, index);
+                        emitter.RawStructureAddress(0, info.Layout.Size);
+                    }
+                }
+                else
+                {
+                    int index = -1, value = -1;
+                    if (info.Element)
+                    {
+                        MachineArgument(args[3], ValueKind.uint64, name);
+                        index = emitter.NewSlot(); emitter.StoreSlot(index);
+                    }
+                    if (info.Write)
+                    {
+                        // Evaluate all arguments in order before touching raw memory.
+                        ValueKind kind = info.Field.Kind;
+                        Expression source = args[info.Element ? 4 : 3];
+                        if (!EmitRuntimeRead(source, k => ConvertTyped(k, kind, false, name)))
+                            ConvertTyped(EmitExpression(source), kind, false, name);
+                        value = emitter.NewSlot(); emitter.StoreSlot(value);
+                    }
+                    emitter.LoadSlot(address);
+                    emitter.RawStructureAddress(info.Field.Offset, info.Field.Size);
+                    if (info.Element)
+                    {
+                        int array = emitter.NewSlot(); emitter.StoreSlot(array);
+                        emitter.LoadSlot(index);
+                        emitter.CheckRawElementIndex(info.Field.Count);
+                        emitter.LoadInteger((ulong)info.Field.Stride);
+                        emitter.MachinePointerIndex(array, index);
+                        emitter.RawStructureAddress(0, info.Field.Stride);
+                    }
+                    if (info.Write)
+                    {
+                        int field = emitter.NewSlot(); emitter.StoreSlot(field);
+                        emitter.LoadSlot(value);
+                        emitter.RawStructureWrite(field, TypedArrayTag(info.Field.Kind));
+                    }
+                    else if (info.Read)
+                    {
+                        emitter.RawStructureRead(TypedArrayTag(info.Field.Kind));
+                        if (IsSizedFloat(info.Field.Kind))
+                            ConvertTyped(info.Field.Kind, info.Field.Kind, false, name);
+                    }
+                }
+            }
+            return info.Result;
+        }
+
+        private static bool IsArrayMemoryIntrinsic(string name)
+        {
+            return name == "arrayByteSize" || name == "arrayToMem" ||
+                name == "arrayWriteMem" || name == "memToArray";
+        }
+
+        private static ValueKind IntegerArrayElement(ValueKind array)
+        {
+            if (!IsTypedArray(array) || TypedRank(array) != 1 || !IsSizedInteger(ElementKind(array)))
+                throw new CompilerException("Native: binary array transfer requires a rank-one typed integer array.", 0);
+            return ElementKind(array);
+        }
+
+        private static ValueKind ArrayMemoryKind(string name, IList<Expression> args, ValueKind? source)
+        {
+            int expected = name == "memToArray" ? 4 : name == "arrayWriteMem" ? 3 : 1;
+            if (args.Count != expected) throw BuiltinArity(name, expected);
+            if (name == "memToArray")
+            {
+                var marker = args[3] as ExplicitTypeExpression;
+                if (marker == null || !marker.NativeHasLiteral || !SizedTypes.IsInteger(marker.TypeName))
+                    throw new CompilerException("Native: memToArray requires an explicit integer zero type marker.", 0);
+                SizedNumber value;
+                try { value = (SizedNumber)marker.Eval(); }
+                catch (Exception ex)
+                {
+                    throw new CompilerException("Native: invalid memToArray type marker: " + ex.Message, 0);
+                }
+                if (value.Integer != 0)
+                    throw new CompilerException("Native: memToArray type marker must be zero.", 0);
+                return TypedArrayKind(IntegerKind(marker.TypeName));
+            }
+            if (source.HasValue) IntegerArrayElement(source.Value);
+            return ValueKind.uint64;
+        }
+
+        private ValueKind EmitArrayMemoryIntrinsic(FunctionalExpression call)
+        {
+            string name = call.NativeName;
+            var args = call.NativeArguments;
+            ValueKind result = ArrayMemoryKind(name, args, null);
+            if (name == "memToArray")
+            {
+                MachineArgument(args[0], ValueKind.uint64, name);
+                int address = emitter.NewSlot(); emitter.StoreSlot(address);
+                MachineArgument(args[1], ValueKind.uint64, name);
+                int capacity = emitter.NewSlot(); emitter.StoreSlot(capacity);
+                MachineArgument(args[2], ValueKind.uint64, name);
+                emitter.MemoryToArray(address, capacity, TypedArrayTag(ElementKind(result)));
+            }
+            else
+            {
+                ValueKind source = EmitExpression(args[0]);
+                int tag = TypedArrayTag(IntegerArrayElement(source));
+                int array = emitter.NewSlot(); emitter.StoreSlot(array);
+                if (name == "arrayByteSize") emitter.PackedArrayByteSize(array, tag);
+                else if (name == "arrayToMem") emitter.ArrayToMemory(array, tag);
+                else
+                {
+                    MachineArgument(args[1], ValueKind.uint64, name);
+                    int address = emitter.NewSlot(); emitter.StoreSlot(address);
+                    MachineArgument(args[2], ValueKind.uint64, name);
+                    int capacity = emitter.NewSlot(); emitter.StoreSlot(capacity);
+                    emitter.ArrayWriteMemory(array, address, capacity, tag);
+                }
+            }
+            return result;
+        }
+
+        // Fixed-width native words: explicit suffixes avoid implicit promotion
+        // and make the accessed memory width independent of argument kinds.
+        private static bool TryFixedWordIntrinsic(string name, out string operation, out int width, out int arity)
+        {
+            operation = null; width = 0; arity = 0;
+            if (!name.StartsWith("atomic", StringComparison.Ordinal) &&
+                !name.StartsWith("bit", StringComparison.Ordinal)) return false;
+            string suffix = name.EndsWith("16", StringComparison.Ordinal) ? "16" :
+                name.EndsWith("32", StringComparison.Ordinal) ? "32" :
+                name.EndsWith("64", StringComparison.Ordinal) ? "64" :
+                name.EndsWith("8", StringComparison.Ordinal) ? "8" : null;
+            if (suffix == null) return false;
+            operation = name.Substring(0, name.Length - suffix.Length);
+            switch (operation)
+            {
+                case "atomicLoad":
+                case "bitPopCount": case "bitClz": case "bitCtz": case "bitByteSwap":
+                    arity = 1; break;
+                case "atomicStore": case "atomicExchange":
+                case "atomicFetchAdd": case "atomicFetchSub":
+                case "atomicFetchAnd": case "atomicFetchOr": case "atomicFetchXor":
+                case "bitRotl": case "bitRotr":
+                    arity = 2; break;
+                case "atomicCompareExchange":
+                    arity = 3; break;
+                default: return false;
+            }
+            width = int.Parse(suffix, System.Globalization.CultureInfo.InvariantCulture);
+            return true;
+        }
+
+        private static ValueKind FixedWordResult(string operation, int width)
+        {
+            return operation == "bitPopCount" || operation == "bitClz" || operation == "bitCtz" ?
+                ValueKind.uint8 : IntegerKind("uint" + width);
+        }
+
+        internal static bool IsMachineIntrinsic(string name)
+        {
+            if (name.StartsWith(":", StringComparison.Ordinal) || IsArrayMemoryIntrinsic(name) ||
+                IsRawStructureIntrinsic(name) || IsThreadIntrinsic(name) || IsSyncIntrinsic(name) ||
+                IsClockIntrinsic(name) || IsTcpIntrinsic(name) || IsUdpIntrinsic(name) || IsIpv6Intrinsic(name)) return true;
+            bool store, bigEndian; ValueKind kind;
+            if (TryMemoryAccess(name, out store, out kind, out bigEndian)) return true;
+            string operation; int width, arity;
+            if (TryFixedWordIntrinsic(name, out operation, out width, out arity)) return true;
+            switch (name)
+            {
+                case "memAlloc": case "memFree": case "memCopy": case "memFill": case "memCompare": case "memFind": case "memEqual":
+                case "memReverse": case "memCount": case "memFindLast":
+                case "memRealloc": case "memClone": case "ptrIndex":
+                case "memBase": case "memSize": case "memRemaining":
+                case "memContains": case "memCheck": case "memSlice":
+                case "ptrCheckedIndex": case "memLiveBytes": case "memLiveCount":
+                case "binOpen": case "binClose": case "binRead": case "binWrite":
+                case "binSeek": case "binTell": case "binSize": case "binFlush":
+                case "asm64": case "nativeRdtsc": case "atomicFence": case "cpuPause": return true;
                 default: return false;
             }
         }
@@ -1342,8 +2385,25 @@ namespace STL.Compiler.Native
                 if (count != arity) throw BuiltinArity(name, arity);
                 return IntegerKind("uint" + bits);
             }
-            int expected = name == "nativeRdtsc" ? 0 :
-                name == "memCopy" ? 3 : name.StartsWith("memStore", StringComparison.Ordinal) ? 2 : 1;
+            string operation; int width, wordArity;
+            if (TryFixedWordIntrinsic(name, out operation, out width, out wordArity))
+            {
+                if (count != wordArity) throw BuiltinArity(name, wordArity);
+                return FixedWordResult(operation, width);
+            }
+            bool store, bigEndian; ValueKind accessKind;
+            if (TryMemoryAccess(name, out store, out accessKind, out bigEndian))
+            {
+                int arity = store ? 2 : 1;
+                if (count != arity) throw BuiltinArity(name, arity);
+                return accessKind;
+            }
+            int expected = name == "nativeRdtsc" || name == "atomicFence" || name == "cpuPause" ||
+                name == "memLiveBytes" || name == "memLiveCount" ? 0 :
+                (name == "memReverse" || name == "memRealloc" || name == "memClone" || name == "binOpen" || name == "memCheck" || name == "memContains") ? 2 :
+                (name == "binRead" || name == "binWrite" || name == "binSeek" || name == "ptrIndex" || name == "ptrCheckedIndex" || name == "memSlice" ||
+                 name == "memCopy" || name == "memFill" || name == "memCompare" || name == "memFind" ||
+                 name == "memEqual" || name == "memCount" || name == "memFindLast") ? 3 : 1;
             if (name == "asm64")
             {
                 if (count < 2 || count > 257)
@@ -1352,10 +2412,8 @@ namespace STL.Compiler.Native
             }
             if (count != expected) throw BuiltinArity(name, expected);
             if (name == "memFree") return ValueKind.Number;
-            if (name.StartsWith("memLoad", StringComparison.Ordinal))
-                return IntegerKind("uint" + name.Substring(7));
-            if (name.StartsWith("memStore", StringComparison.Ordinal))
-                return IntegerKind("uint" + name.Substring(8));
+            if (name == "memCompare") return ValueKind.int64;
+            if (name == "memContains" || name == "memEqual" || name == "binClose" || name == "binFlush") return ValueKind.uint1;
             return ValueKind.uint64;
         }
 
@@ -1375,10 +2433,358 @@ namespace STL.Compiler.Native
             ConvertInteger(source, target, false, context);
         }
 
+        private int EmitSocketWord(Expression argument, ValueKind kind, string name)
+        {
+            MachineArgument(argument, kind, name);
+            int slot = emitter.NewSlot(); emitter.StoreSlot(slot); return slot;
+        }
+
+        private ValueKind EmitIpv6Intrinsic(FunctionalExpression call)
+        {
+            string name = call.NativeName;
+            var args = call.NativeArguments;
+            ValueKind result = Ipv6ResultKind(name, args.Count);
+            ForeignSignature error = tcpImports["WSAGetLastError"];
+            int protocol = name.StartsWith("udp", StringComparison.Ordinal) ? 2 : 1;
+            if (name == "tcpOpen6" || name == "udpOpen6")
+                emitter.MachineTcpOpen(threadGetId, tcpImports["WSASocketW"], error, protocol, 23);
+            else if (name == "ipv6Endpoint" || name == "netResolve6")
+            {
+                if (EmitExpression(args[0]) != ValueKind.String)
+                    throw new CompilerException("Native: " + name + " requires a string.", 0);
+                int host = emitter.PrepareForeignArgument(ForeignKind.Utf16);
+                if (name == "ipv6Endpoint")
+                {
+                    int port = EmitSocketWord(args[1], ValueKind.uint16, name);
+                    int scope = EmitSocketWord(args[2], ValueKind.uint32, name);
+                    int endpoint = EmitSocketWord(args[3], ValueKind.uint64, name);
+                    emitter.MachineIpv6Parse(host, port, scope, endpoint, threadGetId, tcpImports["InetPtonW"], error);
+                }
+                else
+                {
+                    int output = EmitSocketWord(args[1], ValueKind.uint64, name);
+                    int capacity = EmitSocketWord(args[2], ValueKind.uint32, name);
+                    emitter.MachineTcpResolveAll(host, output, capacity, threadGetId, true);
+                }
+            }
+            else
+            {
+                int first = EmitSocketWord(args[0], ValueKind.uint64, name);
+                if (name == "ipv6Text")
+                    emitter.MachineIpv6Text(first, threadGetId, tcpImports["InetNtopW"], error);
+                else if (name == "netFamily")
+                    emitter.MachineSocketFamily(first, threadGetId);
+                else if (name == "netSetV6Only")
+                {
+                    int flag = EmitSocketWord(args[1], ValueKind.uint1, name);
+                    emitter.MachineTcpSetOption(first, flag, 41, 27, threadGetId, tcpImports["setsockopt"], error, 0, 23);
+                }
+                else if (name == "udpSendTo6" || name == "udpReceiveFrom6")
+                {
+                    int buffer = EmitSocketWord(args[1], ValueKind.uint64, name);
+                    int count = EmitSocketWord(args[2], ValueKind.uint32, name);
+                    if (name == "udpSendTo6")
+                    {
+                        int endpoint = EmitSocketWord(args[3], ValueKind.uint64, name);
+                        emitter.MachineUdpSendTo(first, buffer, count, endpoint, -1, threadGetId, tcpImports["sendto"], error, true);
+                    }
+                    else emitter.MachineUdpReceiveFrom(first, buffer, count, threadGetId, tcpImports["recvfrom"], error, true);
+                }
+                else
+                {
+                    int endpoint = EmitSocketWord(args[1], ValueKind.uint64, name);
+                    if (name == "udpSenderEndpoint6")
+                        emitter.MachineUdpSender6(first, endpoint, threadGetId);
+                    else if (name.EndsWith("Endpoint6", StringComparison.Ordinal))
+                        emitter.MachineIpv6Endpoint(first, endpoint, threadGetId,
+                            tcpImports[name.Contains("Local") ? "getsockname" : "getpeername"], error, protocol);
+                    else
+                        emitter.MachineIpv6AddressOperation(first, endpoint, threadGetId,
+                            tcpImports[name.EndsWith("Bind6", StringComparison.Ordinal) ? "bind" : "connect"], error, protocol);
+                }
+            }
+            return result;
+        }
+
+        private ValueKind EmitUdpIntrinsic(FunctionalExpression call)
+        {
+            string name = call.NativeName;
+            var args = call.NativeArguments;
+            ValueKind result = UdpResultKind(name, args.Count);
+            ForeignSignature error = tcpImports["WSAGetLastError"];
+            const int udp = 2;
+            if (name == "udpOpen") emitter.MachineTcpOpen(threadGetId, tcpImports["WSASocketW"], error, udp);
+            else if (name == "udpCount" || name == "udpError")
+                emitter.MachineTcpStats(threadGetId, name == "udpError", udp);
+            else if (name == "udpCloseAll") emitter.MachineTcpCloseAll(threadGetId, udp);
+            else if (name == "udpPoll" || name == "udpPollMany" || name == "netPollMany")
+            {
+                int first = EmitSocketWord(args[0], ValueKind.uint64, name);
+                int second = EmitSocketWord(args[1], name == "udpPoll" ? ValueKind.uint8 : ValueKind.uint32, name);
+                int timeout = EmitSocketWord(args[2], ValueKind.uint32, name);
+                if (name == "udpPoll") emitter.MachineTcpPoll(first, second, timeout, threadGetId, udp);
+                else emitter.MachineTcpPollMany(first, second, timeout, threadGetId, name == "netPollMany" ? 0 : udp);
+            }
+            else
+            {
+                int token = EmitSocketWord(args[0], ValueKind.uint64, name);
+                if (name == "udpClose") emitter.MachineTcpClose(token, threadGetId, udp);
+                else if (name == "udpPendingBytes")
+                    emitter.MachineTcpPending(token, threadGetId, tcpImports["ioctlsocket"], error, udp);
+                else if (name == "udpSocketError")
+                    emitter.MachineTcpSocketError(token, threadGetId, tcpImports["getsockopt"], error, udp);
+                else if (name == "udpSenderPort" || name == "udpSenderAddress")
+                    emitter.MachineUdpSender(token, name == "udpSenderPort", threadGetId);
+                else if (name == "udpLocalAddress" || name == "udpPeerAddress" || name == "udpLocalPort" || name == "udpPeerPort")
+                    emitter.MachineTcpEndpoint(token, name.EndsWith("Port", StringComparison.Ordinal), threadGetId,
+                        tcpImports[name.StartsWith("udpLocal", StringComparison.Ordinal) ? "getsockname" : "getpeername"], error, udp);
+                else if (name == "udpBind" || name == "udpConnect")
+                {
+                    int ip = EmitSocketWord(args[1], ValueKind.uint32, name);
+                    int port = EmitSocketWord(args[2], ValueKind.uint16, name);
+                    emitter.MachineTcpAddressOperation(token, ip, port, threadGetId,
+                        tcpImports[name == "udpBind" ? "bind" : "connect"], error, udp);
+                }
+                else if (name == "udpSend" || name == "udpReceive" || name == "udpSendTo" || name == "udpReceiveFrom")
+                {
+                    int buffer = EmitSocketWord(args[1], ValueKind.uint64, name);
+                    int count = EmitSocketWord(args[2], ValueKind.uint32, name);
+                    if (name == "udpSendTo")
+                    {
+                        int ip = EmitSocketWord(args[3], ValueKind.uint32, name);
+                        int port = EmitSocketWord(args[4], ValueKind.uint16, name);
+                        emitter.MachineUdpSendTo(token, buffer, count, ip, port, threadGetId, tcpImports["sendto"], error);
+                    }
+                    else if (name == "udpReceiveFrom")
+                        emitter.MachineUdpReceiveFrom(token, buffer, count, threadGetId, tcpImports["recvfrom"], error);
+                    else emitter.MachineTcpTransfer(token, buffer, count, threadGetId,
+                        tcpImports[name == "udpSend" ? "send" : "recv"], error, udp, name == "udpSend");
+                }
+                else
+                {
+                    bool flag = name == "udpSetBlocking" || name == "udpSetBroadcast";
+                    int argument = EmitSocketWord(args[1], flag ? ValueKind.uint1 : ValueKind.uint32, name);
+                    if (name == "udpSetBlocking")
+                        emitter.MachineTcpBlocking(token, argument, threadGetId, tcpImports["ioctlsocket"], error, udp);
+                    else if (name == "udpSetBroadcast")
+                        emitter.MachineTcpSetOption(token, argument, 0xFFFF, 0x20, threadGetId, tcpImports["setsockopt"], error, udp, 2);
+                    else emitter.MachineTcpTimeout(token, argument, name == "udpSetReceiveTimeout", threadGetId,
+                        tcpImports["setsockopt"], error, udp);
+                }
+            }
+            return result;
+        }
+
+        private ValueKind EmitTcpIntrinsic(FunctionalExpression call)
+        {
+            string name = call.NativeName;
+            var args = call.NativeArguments;
+            ValueKind result = TcpResultKind(name, args.Count);
+            if (name == "ipv4")
+            {
+                var octets = new int[4];
+                for (int i = 0; i < octets.Length; i++)
+                {
+                    MachineArgument(args[i], ValueKind.uint8, name);
+                    octets[i] = emitter.NewSlot(); emitter.StoreSlot(octets[i]);
+                }
+                emitter.MachineIpv4(octets);
+                return result;
+            }
+            if (name == "tcpResolve4" || name == "tcpResolveAll4")
+            {
+                if (EmitExpression(args[0]) != ValueKind.String)
+                    throw new CompilerException("Native: " + name + " requires a string host name.", 0);
+                int host = emitter.PrepareForeignArgument(ForeignKind.Utf16);
+                if (name == "tcpResolve4") emitter.MachineTcpResolveOne(host, threadGetId);
+                else
+                {
+                    MachineArgument(args[1], ValueKind.uint64, name);
+                    int buffer = emitter.NewSlot(); emitter.StoreSlot(buffer);
+                    MachineArgument(args[2], ValueKind.uint32, name);
+                    int capacity = emitter.NewSlot(); emitter.StoreSlot(capacity);
+                    emitter.MachineTcpResolveAll(host, buffer, capacity, threadGetId);
+                }
+                return result;
+            }
+            if (name == "tcpPoll" || name == "tcpPollMany")
+            {
+                MachineArgument(args[0], ValueKind.uint64, name);
+                int first = emitter.NewSlot(); emitter.StoreSlot(first);
+                MachineArgument(args[1], name == "tcpPoll" ? ValueKind.uint8 : ValueKind.uint32, name);
+                int second = emitter.NewSlot(); emitter.StoreSlot(second);
+                MachineArgument(args[2], ValueKind.uint32, name);
+                int timeout = emitter.NewSlot(); emitter.StoreSlot(timeout);
+                if (name == "tcpPoll") emitter.MachineTcpPoll(first, second, timeout, threadGetId);
+                else emitter.MachineTcpPollMany(first, second, timeout, threadGetId);
+                return result;
+            }
+            if (name == "tcpOpen") emitter.MachineTcpOpen(threadGetId, tcpImports["WSASocketW"], tcpImports["WSAGetLastError"]);
+            else if (name == "tcpCount" || name == "tcpError")
+                emitter.MachineTcpStats(threadGetId, name == "tcpError");
+            else if (name == "tcpCloseAll") emitter.MachineTcpCloseAll(threadGetId);
+            else
+            {
+                MachineArgument(args[0], ValueKind.uint64, name);
+                int token = emitter.NewSlot(); emitter.StoreSlot(token);
+                if (name == "tcpClose") emitter.MachineTcpClose(token, threadGetId);
+                else if (name == "tcpPendingBytes")
+                    emitter.MachineTcpPending(token, threadGetId, tcpImports["ioctlsocket"], tcpImports["WSAGetLastError"]);
+                else if (name == "tcpSocketError")
+                    emitter.MachineTcpSocketError(token, threadGetId, tcpImports["getsockopt"], tcpImports["WSAGetLastError"]);
+                else if (name == "tcpSetBlocking" || name == "tcpSetNoDelay" || name == "tcpSetKeepAlive")
+                {
+                    MachineArgument(args[1], ValueKind.uint1, name);
+                    int flag = emitter.NewSlot(); emitter.StoreSlot(flag);
+                    if (name == "tcpSetBlocking")
+                        emitter.MachineTcpBlocking(token, flag, threadGetId, tcpImports["ioctlsocket"], tcpImports["WSAGetLastError"]);
+                    else
+                        emitter.MachineTcpSetOption(token, flag, name == "tcpSetNoDelay" ? 6 : 0xFFFF,
+                            name == "tcpSetNoDelay" ? 1 : 8, threadGetId, tcpImports["setsockopt"], tcpImports["WSAGetLastError"]);
+                }
+                else if (name == "tcpAccept")
+                    emitter.MachineTcpAccept(token, threadGetId, tcpImports["accept"], tcpImports["WSAGetLastError"]);
+                else if (name == "tcpLocalAddress" || name == "tcpPeerAddress" || name == "tcpLocalPort" || name == "tcpPeerPort")
+                    emitter.MachineTcpEndpoint(token, name.EndsWith("Port", StringComparison.Ordinal), threadGetId,
+                        tcpImports[name.StartsWith("tcpLocal", StringComparison.Ordinal) ? "getsockname" : "getpeername"],
+                        tcpImports["WSAGetLastError"]);
+                else if (name == "tcpBind" || name == "tcpConnect" || name == "tcpSend" || name == "tcpReceive")
+                {
+                    bool endpoint = name == "tcpBind" || name == "tcpConnect";
+                    MachineArgument(args[1], endpoint ? ValueKind.uint32 : ValueKind.uint64, name);
+                    int second = emitter.NewSlot(); emitter.StoreSlot(second);
+                    MachineArgument(args[2], endpoint ? ValueKind.uint16 : ValueKind.uint32, name);
+                    int third = emitter.NewSlot(); emitter.StoreSlot(third);
+                    if (endpoint)
+                        emitter.MachineTcpAddressOperation(token, second, third, threadGetId,
+                            tcpImports[name == "tcpBind" ? "bind" : "connect"], tcpImports["WSAGetLastError"]);
+                    else
+                        emitter.MachineTcpTransfer(token, second, third, threadGetId,
+                            tcpImports[name == "tcpSend" ? "send" : "recv"], tcpImports["WSAGetLastError"]);
+                }
+                else
+                {
+                    MachineArgument(args[1], name == "tcpShutdown" ? ValueKind.uint8 : ValueKind.uint32, name);
+                    int argument = emitter.NewSlot(); emitter.StoreSlot(argument);
+                    if (name == "tcpListen" || name == "tcpShutdown")
+                        emitter.MachineTcpControl(token, argument, name == "tcpListen", threadGetId,
+                            tcpImports[name == "tcpListen" ? "listen" : "shutdown"], tcpImports["WSAGetLastError"]);
+                    else
+                        emitter.MachineTcpTimeout(token, argument, name == "tcpSetReceiveTimeout", threadGetId,
+                            tcpImports["setsockopt"], tcpImports["WSAGetLastError"]);
+                }
+            }
+            return result;
+        }
+
+        private ValueKind EmitSyncIntrinsic(FunctionalExpression call)
+        {
+            string name = call.NativeName;
+            var args = call.NativeArguments;
+            ValueKind result = SyncResultKind(name, args.Count);
+            if (name == "mutexCreate")
+                emitter.MachineSyncCreate(3, -1, -1, threadGetId, syncCreateMutex);
+            else if (name == "eventCreate" || name == "semaphoreCreate")
+            {
+                bool isEvent = name == "eventCreate";
+                ValueKind kind = isEvent ? ValueKind.uint1 : ValueKind.uint32;
+                MachineArgument(args[0], kind, name);
+                int first = emitter.NewSlot(); emitter.StoreSlot(first);
+                MachineArgument(args[1], kind, name);
+                int second = emitter.NewSlot(); emitter.StoreSlot(second);
+                emitter.MachineSyncCreate(isEvent ? 1 : 2, first, second, threadGetId,
+                    isEvent ? syncCreateEvent : syncCreateSemaphore);
+            }
+            else if (name == "syncCloseAll") emitter.MachineSyncCloseAll(threadGetId);
+            else if (name == "syncCount") emitter.MachineSyncCount(threadGetId);
+            else
+            {
+                MachineArgument(args[0], ValueKind.uint64, name);
+                int token = emitter.NewSlot(); emitter.StoreSlot(token);
+                if (name == "syncClose") emitter.MachineSyncClose(token, threadGetId);
+                else if (name == "syncWait" || name == "syncPoll")
+                {
+                    int timeout = -1;
+                    if (name == "syncWait")
+                    {
+                        MachineArgument(args[1], ValueKind.uint32, name);
+                        timeout = emitter.NewSlot(); emitter.StoreSlot(timeout);
+                    }
+                    emitter.MachineSyncWait(token, timeout, threadWait);
+                }
+                else if (name == "semaphoreRelease")
+                {
+                    MachineArgument(args[1], ValueKind.uint32, name);
+                    int amount = emitter.NewSlot(); emitter.StoreSlot(amount);
+                    emitter.MachineSemaphoreRelease(token, amount, syncReleaseSemaphore);
+                }
+                else if (name == "mutexRelease") emitter.MachineSyncSignal(token, 3, syncReleaseMutex);
+                else emitter.MachineSyncSignal(token, 1, name == "eventSet" ? syncSetEvent : syncResetEvent);
+            }
+            return result;
+        }
+
+        private ValueKind EmitThreadIntrinsic(FunctionalExpression call)
+        {
+            string name = call.NativeName;
+            var args = call.NativeArguments;
+            ValueKind result = ThreadResultKind(name, args.Count);
+            if (name == "threadId") emitter.MachineThreadId(threadGetId);
+            else if (name == "threadSleep")
+            {
+                MachineArgument(args[0], ValueKind.uint32, name);
+                emitter.MachineThreadSleep(threadSleep);
+            }
+            else if (name == "threadStart")
+            {
+                string worker = ForeignSignature.CallbackName(args[0]);
+                var values = new int[args.Count - 1];
+                for (int i = 0; i < values.Length; i++)
+                {
+                    MachineArgument(args[i + 1], ValueKind.uint64, name);
+                    values[i] = emitter.NewSlot(); emitter.StoreSlot(values[i]);
+                }
+                emitter.MachineThreadStart(threadEntries[worker], values, threadGetId, threadCreate);
+            }
+            else if (name == "threadJoinAll") emitter.MachineThreadJoinAll(threadGetId);
+            else if (name == "threadCount") emitter.MachineThreadCount(threadGetId);
+            else
+            {
+                MachineArgument(args[0], ValueKind.uint64, name);
+                int token = emitter.NewSlot(); emitter.StoreSlot(token);
+                if (name == "threadJoin") emitter.MachineThreadJoin(token, threadGetId);
+                else
+                {
+                    int timeout = -1; // threadReady is a zero-duration wait
+                    if (name == "threadWait")
+                    {
+                        MachineArgument(args[1], ValueKind.uint32, name);
+                        timeout = emitter.NewSlot(); emitter.StoreSlot(timeout);
+                    }
+                    emitter.MachineThreadWait(token, timeout, threadGetId, threadWait);
+                }
+            }
+            return result;
+        }
+
         private ValueKind EmitMachineIntrinsic(FunctionalExpression call)
         {
             string name = call.NativeName;
             var args = call.NativeArguments;
+            if (IsRawStructureIntrinsic(name)) return EmitRawStructureIntrinsic(call);
+            if (IsArrayMemoryIntrinsic(name)) return EmitArrayMemoryIntrinsic(call);
+            if (IsThreadIntrinsic(name)) return EmitThreadIntrinsic(call);
+            if (IsSyncIntrinsic(name)) return EmitSyncIntrinsic(call);
+            if (IsTcpIntrinsic(name)) return EmitTcpIntrinsic(call);
+            if (IsUdpIntrinsic(name)) return EmitUdpIntrinsic(call);
+            if (IsIpv6Intrinsic(name)) return EmitIpv6Intrinsic(call);
+            if (IsClockIntrinsic(name))
+            {
+                if (args.Count != 0) throw BuiltinArity(name, 0);
+                emitter.MachinePerformanceClock(name == "clockFrequency" ? clockFrequency : clockCounter,
+                    name == "clockFrequency");
+                return ValueKind.uint64;
+            }
             ValueKind result = MachineResultKind(name, args.Count);
             if (name.StartsWith(":", StringComparison.Ordinal))
             {
@@ -1395,6 +2801,48 @@ namespace STL.Compiler.Native
                 return result;
             }
             if (name == "nativeRdtsc") { emitter.MachineTimestamp(); return result; }
+            if (name == "atomicFence" || name == "cpuPause")
+            {
+                emitter.MachineSynchronization(name == "atomicFence"); return result;
+            }
+            string operation; int width, wordArity;
+            if (TryFixedWordIntrinsic(name, out operation, out width, out wordArity))
+            {
+                ValueKind word = IntegerKind("uint" + width);
+                if (operation.StartsWith("atomic", StringComparison.Ordinal))
+                {
+                    MachineArgument(args[0], ValueKind.uint64, name);
+                    int address = emitter.NewSlot(); emitter.StoreSlot(address);
+                    int first = -1, second = -1;
+                    if (wordArity >= 2)
+                    {
+                        MachineArgument(args[1], word, name);
+                        first = emitter.NewSlot(); emitter.StoreSlot(first);
+                    }
+                    if (wordArity == 3)
+                    {
+                        MachineArgument(args[2], word, name);
+                        second = emitter.NewSlot(); emitter.StoreSlot(second);
+                    }
+                    emitter.MachineAtomic(operation, width, address, first, second);
+                }
+                else
+                {
+                    MachineArgument(args[0], word, name);
+                    int countSlot = -1;
+                    if (wordArity == 2)
+                    {
+                        int value = emitter.NewSlot(); emitter.StoreSlot(value);
+                        MachineArgument(args[1], ValueKind.uint64, name);
+                        countSlot = emitter.NewSlot(); emitter.StoreSlot(countSlot);
+                        emitter.LoadSlot(value);
+                    }
+                    emitter.MachineWordBits(operation, width, countSlot);
+                }
+                return result;
+            }
+            if (name == "memLiveBytes" || name == "memLiveCount")
+            { emitter.MachineMemoryStats(name == "memLiveCount"); return result; }
             if (name == "asm64")
             {
                 var instructions = new List<string>();
@@ -1410,9 +2858,76 @@ namespace STL.Compiler.Native
                 emitter.MachineAsm(instructions);
                 return result;
             }
+            if (name == "binOpen" || name == "binSize")
+            {
+                // Modes are deliberately restricted to the six binary CRT modes.
+                string mode = "rb";
+                if (name == "binOpen")
+                {
+                    var literal = args[1] as ValueExpression;
+                    var value = literal == null ? null : literal.NativeValue as StringValue;
+                    mode = value == null ? null : value.ToString();
+                    if (mode != "rb" && mode != "wb" && mode != "ab" &&
+                        mode != "r+b" && mode != "w+b" && mode != "a+b")
+                        throw new CompilerException("Native: binOpen expects a literal binary file mode.", 0);
+                }
+                int path = EmitTextArgument(args[0], false);
+                if (name == "binOpen") emitter.BinaryOpen(path, mode);
+                else emitter.BinarySize(path);
+                return result;
+            }
             MachineArgument(args[0], ValueKind.uint64, name);
-            if (name == "memAlloc") emitter.MachineAlloc();
+            if (name == "binClose" || name == "binFlush" || name == "binTell" ||
+                name == "binSeek" || name == "binRead" || name == "binWrite")
+            {
+                int file = emitter.NewSlot(); emitter.StoreSlot(file);
+                if (name == "binClose" || name == "binFlush") emitter.BinaryFinish(file, name == "binClose");
+                else if (name == "binTell") emitter.BinaryTell(file);
+                else
+                {
+                    MachineArgument(args[1], name == "binSeek" ? ValueKind.int64 : ValueKind.uint64, name);
+                    int second = emitter.NewSlot(); emitter.StoreSlot(second);
+                    MachineArgument(args[2], name == "binSeek" ? ValueKind.uint8 : ValueKind.uint64, name);
+                    if (name == "binSeek") emitter.BinarySeek(file, second);
+                    else emitter.BinaryTransfer(file, second, name == "binWrite");
+                }
+                return result;
+            }
+            if (name == "memBase" || name == "memSize" || name == "memRemaining")
+                emitter.MachineMemoryQuery(name);
+            else if (name == "memContains" || name == "memCheck")
+            {
+                int address = emitter.NewSlot(); emitter.StoreSlot(address);
+                MachineArgument(args[1], ValueKind.uint64, name);
+                emitter.MachineMemoryCheck(address, name == "memContains");
+            }
+            else if (name == "memSlice")
+            {
+                int address = emitter.NewSlot(); emitter.StoreSlot(address);
+                MachineArgument(args[1], ValueKind.uint64, name);
+                int offset = emitter.NewSlot(); emitter.StoreSlot(offset);
+                MachineArgument(args[2], ValueKind.uint64, name);
+                int count = emitter.NewSlot(); emitter.StoreSlot(count);
+                emitter.MachineMemorySlice(address, offset, count);
+            }
+            else if (name == "ptrIndex" || name == "ptrCheckedIndex")
+            {
+                int address = emitter.NewSlot(); emitter.StoreSlot(address);
+                MachineArgument(args[1], ValueKind.uint64, name);
+                int index = emitter.NewSlot(); emitter.StoreSlot(index);
+                MachineArgument(args[2], ValueKind.uint64, name);
+                if (name == "ptrCheckedIndex") emitter.MachineCheckedPointerIndex(address, index);
+                else emitter.MachinePointerIndex(address, index);
+            }
+            else if (name == "memAlloc") emitter.MachineAlloc();
             else if (name == "memFree") emitter.MachineFree();
+            else if (name == "memRealloc" || name == "memClone")
+            {
+                int address = emitter.NewSlot(); emitter.StoreSlot(address);
+                MachineArgument(args[1], ValueKind.uint64, name);
+                if (name == "memRealloc") emitter.MachineRealloc(address);
+                else emitter.MachineClone(address);
+            }
             else if (name == "memCopy")
             {
                 int destination = emitter.NewSlot(); emitter.StoreSlot(destination);
@@ -1421,15 +2936,59 @@ namespace STL.Compiler.Native
                 MachineArgument(args[2], ValueKind.uint64, name);
                 emitter.MachineCopy(destination, source);
             }
-            else if (name.StartsWith("memLoad", StringComparison.Ordinal))
-                emitter.MachineLoad(IntegerBits(result));
-            else
+            else if (name == "memFill")
+            {
+                int destination = emitter.NewSlot(); emitter.StoreSlot(destination);
+                MachineArgument(args[1], ValueKind.uint8, name);
+                int value = emitter.NewSlot(); emitter.StoreSlot(value);
+                MachineArgument(args[2], ValueKind.uint64, name);
+                emitter.MachineFill(destination, value);
+            }
+            else if (name == "memReverse")
             {
                 int address = emitter.NewSlot(); emitter.StoreSlot(address);
-                MachineArgument(args[1], result, name);
-                emitter.MachineStore(address, IntegerBits(result));
+                MachineArgument(args[1], ValueKind.uint64, name);
+                emitter.MachineReverse(address);
+            }
+            else if (name == "memCompare" || name == "memEqual" || name == "memFind" ||
+                name == "memFindLast" || name == "memCount")
+            {
+                int address = emitter.NewSlot(); emitter.StoreSlot(address);
+                bool scan = name == "memFind" || name == "memFindLast" || name == "memCount";
+                MachineArgument(args[1], scan ? ValueKind.uint8 : ValueKind.uint64, name);
+                int second = emitter.NewSlot(); emitter.StoreSlot(second);
+                MachineArgument(args[2], ValueKind.uint64, name);
+                if (scan) emitter.MachineScan(address, second, name);
+                else emitter.MachineCompare(address, second, name == "memEqual");
+            }
+            else
+            {
+                bool store, bigEndian; ValueKind accessKind;
+                if (!TryMemoryAccess(name, out store, out accessKind, out bigEndian))
+                    throw new CompilerException("Native: unsupported machine intrinsic " + name, 0);
+                if (!store) emitter.MachineLoad(IntegerBits(accessKind), !UnsignedInteger(accessKind), bigEndian);
+                else
+                {
+                    int address = emitter.NewSlot(); emitter.StoreSlot(address);
+                    MachineArgument(args[1], accessKind, name);
+                    emitter.MachineStore(address, IntegerBits(accessKind), bigEndian);
+                }
             }
             return result;
+        }
+
+        private void EmitAlignmentArgument(Expression expression)
+        {
+            if (EmitRuntimeRead(expression, kind =>
+            {
+                if (kind != ValueKind.Number && !IsSizedInteger(kind))
+                    emitter.RuntimeFailure("pointer alignment requires integral operands");
+                else ConvertInteger(kind, ValueKind.uint64, false, "pointer alignment operand");
+            })) return;
+            ValueKind source = EmitExpression(expression);
+            if (source != ValueKind.Number && !IsSizedInteger(source))
+                throw new CompilerException("Native: pointer alignment requires integral operands.", 0);
+            ConvertInteger(source, ValueKind.uint64, false, "pointer alignment operand");
         }
 
         private ValueKind EmitBuiltin(FunctionalExpression call, bool discardResult)
@@ -1515,16 +3074,17 @@ namespace STL.Compiler.Native
                         case "del": emitter.FileDelete(path); break;
                     }
                     return ValueKind.Number;
-                case "band": case "bor": case "bxor": case "bshl": case "bshr":
+                case "ptrAlignDown": case "ptrAlignUp":
                     if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
-                    RequireNumber(args[0]); int bitLeft = emitter.NewSlot(); emitter.StoreSlot(bitLeft);
-                    RequireNumber(args[1]);
-                    string bitOperator = call.NativeName == "band" ? "&" : call.NativeName == "bor" ? "|" :
-                        call.NativeName == "bxor" ? "^" : call.NativeName == "bshl" ? "<<" : ">>";
-                    emitter.Bitwise(bitOperator, bitLeft); return ValueKind.Number;
-                case "bnot":
-                    if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
-                    RequireNumber(args[0]); emitter.BitwiseNot(); return ValueKind.Number;
+                    EmitAlignmentArgument(args[0]);
+                    int addressSlot = emitter.NewSlot(); emitter.StoreSlot(addressSlot);
+                    EmitAlignmentArgument(args[1]);
+                    emitter.PointerAlign(addressSlot, call.NativeName == "ptrAlignUp");
+                    return ValueKind.uint64;
+                case "band": case "bor": case "bxor": case "bshl": case "bshr": case "bnot":
+                    var bitwise = BitwiseBuiltinExpression(call);
+                    if (discardResult && EmitRuntimeRead(bitwise, kind => { })) return ValueKind.Number;
+                    return EmitExpression(bitwise);
                 case "gcCollect":
                     if (args.Count != 0) throw BuiltinArity(call.NativeName, 0);
                     emitter.GcCollect();
@@ -1988,6 +3548,8 @@ namespace STL.Compiler.Native
         {
             string name;
             if (TryRuntimeName(expression, out name)) return true;
+            var bitwiseCall = BitwiseBuiltinExpression(expression as FunctionalExpression);
+            if (bitwiseCall != null) return ContainsRuntimeNumeric(bitwiseCall);
             var binary = expression as BinaryExpression;
             if (binary != null) return !IsKnownText(binary) && (ContainsRuntimeNumeric(binary.NativeLeft) || ContainsRuntimeNumeric(binary.NativeRight));
             var comparison = expression as ConditionalExpression;
@@ -2029,6 +3591,8 @@ namespace STL.Compiler.Native
         private bool TryEmitRuntimeValue(Expression expression, out RuntimeCell cell)
         {
             cell = null;
+            var bitwiseCall = BitwiseBuiltinExpression(expression as FunctionalExpression);
+            if (bitwiseCall != null) expression = bitwiseCall;
             if (!ContainsRuntimeNumeric(expression)) return false;
             // Capture result storage outside all alternative dispatch scopes.
             RuntimeCell result = NewRuntimeTemporary();
@@ -2042,8 +3606,8 @@ namespace STL.Compiler.Native
                 if (binary != null || comparison != null)
                 {
                     string operation = binary == null ? null : binary.NativeOperator;
-                    if (binary != null && operation != "+" && operation != "-" && operation != "*" && operation != "/")
-                        throw new CompilerException("Native: runtime numeric arithmetic supports +, -, * and / only.", 0);
+                    if (binary != null && !IsBitwiseOperator(operation) && operation != "+" && operation != "-" && operation != "*" && operation != "/")
+                        throw new CompilerException("Native: unsupported runtime numeric binary operator.", 0);
                     NumericOperand left = CaptureNumericOperand(binary != null ? binary.NativeLeft : comparison.NativeLeft);
                     NumericOperand right = CaptureNumericOperand(binary != null ? binary.NativeRight : comparison.NativeRight);
                     int scratch = emitter.NewSlot();
@@ -2074,6 +3638,11 @@ namespace STL.Compiler.Native
                             if (IsSizedNumeric(kind)) ConvertTyped(kind, kind, false, "negation of " + kind);
                             StoreRuntimePayload(result, kind);
                         }
+                        else if (unary.NativeOperator == '~' && !IsSizedFloat(kind))
+                        {
+                            EmitBitwiseNot(kind);
+                            StoreRuntimePayload(result, kind);
+                        }
                         else emitter.RuntimeFailure("runtime numeric unary operator is not supported for this type");
                     });
                 }
@@ -2093,6 +3662,23 @@ namespace STL.Compiler.Native
             int scratch, out ValueKind result)
         {
             result = ValueKind.Number;
+            if (IsBitwiseOperator(operation))
+            {
+                if (IsSizedFloat(left) || IsSizedFloat(right))
+                {
+                    emitter.RuntimeFailure("bitwise operations require integers");
+                    return false;
+                }
+                if (!IsShift(operation) && IncompatibleIntegers(left, right))
+                {
+                    emitter.RuntimeFailure("mixing uint64 with signed integers requires an explicit conversion");
+                    return false;
+                }
+                emitter.LoadSlot(leftRaw); emitter.StoreSlot(scratch);
+                emitter.LoadSlot(rightRaw);
+                result = EmitBitwise(operation, left, right, scratch);
+                return true;
+            }
             if (IsSizedFloat(left) || IsSizedFloat(right))
             {
                 result = PromoteFloat(left, right);
@@ -2781,7 +4367,7 @@ namespace STL.Compiler.Native
             if (binary != null)
             {
                 string operation = binary.NativeOperator;
-                bool bitwise = operation == "&" || operation == "|" || operation == "^" || operation == "<<" || operation == ">>";
+                bool bitwise = IsBitwiseOperator(operation);
                 if (!bitwise && operation != "+" && operation != "-" && operation != "*" && operation != "/")
                     throw new CompilerException("Native MVP: unsupported binary operator '" + operation + "'.", 0);
                 if (operation == "+" && IsKnownText(binary) &&
@@ -2813,9 +4399,9 @@ namespace STL.Compiler.Native
                 int temporary = emitter.NewSlot();
                 emitter.StoreSlot(temporary);
                 ValueKind right = EmitExpression(binary.NativeRight);
+                if (bitwise) return EmitBitwise(operation, left, right, temporary);
                 if ((IsSizedFloat(left) || IsSizedFloat(right)) && left != ValueKind.String && right != ValueKind.String)
                 {
-                    if (bitwise) throw new CompilerException("Native: bitwise operations require integers.", 0);
                     ValueKind promoted = PromoteFloat(left, right);
                     ConvertToFloatOperand(right, false, "right floating operand");
                     int rightReal = emitter.NewSlot(); emitter.StoreSlot(rightReal);
@@ -2827,7 +4413,6 @@ namespace STL.Compiler.Native
                 }
                 if ((IsSizedInteger(left) || IsSizedInteger(right)) && left != ValueKind.String && right != ValueKind.String)
                 {
-                    if (bitwise) throw new CompilerException("Native: sized integer bitwise operations are not implemented yet.", 0);
                     ValueKind promoted = PromoteSized(left, right);
                     ConvertInteger(right, promoted, false, "right integer operand");
                     int rightInteger = emitter.NewSlot(); emitter.StoreSlot(rightInteger);
@@ -2841,8 +4426,7 @@ namespace STL.Compiler.Native
                 }
                 if (IsNumericKind(left) && IsNumericKind(right))
                 {
-                    if (bitwise) emitter.Bitwise(operation, temporary);
-                    else emitter.Binary(operation, temporary);
+                    emitter.Binary(operation, temporary);
                     return ValueKind.Number;
                 }
                 if (operation != "+" || IsArrayKind(left) || IsArrayKind(right))
@@ -2920,6 +4504,7 @@ namespace STL.Compiler.Native
             if (unary != null && (unary.NativeOperator == '-' || unary.NativeOperator == '!' || unary.NativeOperator == '~'))
             {
                 ValueKind operand = EmitExpression(unary.NativeOperand);
+                if (unary.NativeOperator == '~') return EmitBitwiseNot(operand);
                 if (IsSizedFloat(operand))
                 {
                     if (unary.NativeOperator == '!')
@@ -2927,7 +4512,6 @@ namespace STL.Compiler.Native
                         emitter.CheckFloatTruth(); emitter.LogicalNot();
                         emitter.DoubleToSizedInteger(true, 1, false, "logical result"); return ValueKind.uint1;
                     }
-                    if (unary.NativeOperator == '~') throw new CompilerException("Native: bitwise not requires an integer.", 0);
                     emitter.Negate(); ConvertTyped(operand, operand, false, "negation of " + operand);
                     return operand;
                 }
@@ -2938,14 +4522,12 @@ namespace STL.Compiler.Native
                         emitter.SizedTruthToNumber(); emitter.LogicalNot();
                         emitter.DoubleToSizedInteger(true, 1, false, "logical result"); return ValueKind.uint1;
                     }
-                    if (unary.NativeOperator == '~') throw new CompilerException("Native: sized bitwise not is not implemented yet.", 0);
                     emitter.SizedNegate(UnsignedInteger(operand));
                     ConvertInteger(operand, operand, false, "negation of " + operand);
                     return operand;
                 }
                 if (!IsNumericKind(operand)) throw new CompilerException("Native: numeric operand required.", 0);
                 if (unary.NativeOperator == '-') emitter.Negate();
-                else if (unary.NativeOperator == '~') emitter.BitwiseNot();
                 else emitter.LogicalNot();
                 return ValueKind.Number;
             }
@@ -2995,7 +4577,7 @@ namespace STL.Compiler.Native
 {
     internal enum ForeignKind { I32, U32, F64, Utf8, Utf16, NullPointer, Void, I64, U64, F32, Handle, OutBytes, InOutBytes, EnumCallback, DialogCallback, WindowClass, FileDialog,
         TypedInt8, TypedUInt8, TypedInt16, TypedUInt16, TypedInt32, TypedUInt32,
-        TypedInt64, TypedUInt64, TypedFloat32, TypedFloat64 }
+        TypedInt64, TypedUInt64, TypedFloat32, TypedFloat64, Aggregate }
 
     internal static class ForeignKinds
     {
@@ -3030,6 +4612,16 @@ namespace STL.Compiler.Native
         internal string Alias, Library, Export;
         internal ForeignKind Result;
         internal ForeignKind[] Parameters;
+        internal string ResultAggregateName;
+        internal string[] ParameterAggregateNames;
+        internal int ResultAggregateSize;
+        internal int[] ParameterAggregateSizes;
+        internal bool HasAggregates
+        { get { return Result == ForeignKind.Aggregate || (Parameters != null && Array.IndexOf(Parameters, ForeignKind.Aggregate) >= 0); } }
+        internal static bool IsRegisterAggregate(int size)
+        { return size == 1 || size == 2 || size == 4 || size == 8; }
+        internal bool HasHiddenAggregateResult
+        { get { return Result == ForeignKind.Aggregate && !IsRegisterAggregate(ResultAggregateSize); } }
         internal int IatOffset;
         // USER/GDI object handles have 32 significant bits on Win64. Do not
         // apply this rule to HMODULE, arbitrary pointers, or third-party DLLs.
@@ -3200,7 +4792,7 @@ namespace STL.Compiler.Native
              "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrSet arrGetString arrGetArray " +
              "matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del " +
              "existsFile appendText input toNum " +
-             "band bor bxor bnot bshl bshr addToArr gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep").Split(' '),
+             "band bor bxor bnot bshl bshr ptrAlignDown ptrAlignUp addToArr gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep").Split(' '),
             StringComparer.Ordinal);
 
         private static CompilerException Invalid(string message)
@@ -3221,7 +4813,7 @@ namespace STL.Compiler.Native
                 case "int32": return ForeignKind.TypedInt32;
                 case "uint32": return ForeignKind.TypedUInt32;
                 case "int64": return ForeignKind.TypedInt64;
-                case "uint64": return ForeignKind.TypedUInt64;
+                case "ptr": case "uint64": return ForeignKind.TypedUInt64;
                 case "float32": return ForeignKind.TypedFloat32;
                 case "float64": return ForeignKind.TypedFloat64;
                 case "i32": return ForeignKind.I32;
@@ -3243,6 +4835,18 @@ namespace STL.Compiler.Native
                 case "filedialog": if (!result) return ForeignKind.FileDialog; break;
             }
             throw Invalid("unsupported " + (result ? "return" : "parameter") + " type '" + text + "'.");
+        }
+
+        private static ForeignKind ParseAggregateKind(string text, bool result, out string schema)
+        {
+            schema = null;
+            if (!text.StartsWith("struct:", StringComparison.Ordinal)) return ParseKind(text, result);
+            schema = text.Substring(7);
+            if (schema.Length == 0 || schema.Length > 128 || (!Letter(schema[0]) && schema[0] != '_'))
+                throw Invalid("invalid aggregate schema name.");
+            foreach (char c in schema)
+                if (!Letter(c) && !Digit(c) && c != '_') throw Invalid("invalid aggregate schema name.");
+            return ForeignKind.Aggregate;
         }
 
         internal static string CallbackName(Expression expression)
@@ -3280,13 +4884,19 @@ namespace STL.Compiler.Native
             if (export.Length > 255) throw Invalid("export name too long.");
             foreach (char c in export) if (c < 33 || c > 126) throw Invalid("export must be printable ASCII.");
             var signature = new ForeignSignature { Alias = alias, Library = library, Export = export,
-                Result = ParseKind(words[3], true), Parameters = new ForeignKind[args.Count - 4] };
+                Parameters = new ForeignKind[args.Count - 4], ParameterAggregateNames = new string[args.Count - 4] };
+            signature.Result = ParseAggregateKind(words[3], true, out signature.ResultAggregateName);
             int bufferCount = 0;
             for (int i = 0; i < signature.Parameters.Length; i++)
             {
-                signature.Parameters[i] = ParseKind(words[i + 4], false);
+                signature.Parameters[i] = ParseAggregateKind(words[i + 4], false, out signature.ParameterAggregateNames[i]);
                 if (signature.Parameters[i].IsBuffer()) bufferCount++;
             }
+            if (signature.HasAggregates)
+                foreach (ForeignKind parameter in signature.Parameters)
+                    if (parameter.IsBuffer() || parameter == ForeignKind.EnumCallback ||
+                        parameter == ForeignKind.DialogCallback || parameter == ForeignKind.WindowClass)
+                        throw Invalid("aggregate signatures cannot contain managed byte buffers or callback adapters.");
             // Reject multiple buffers until aliasing (the same array passed twice)
             // can preserve the exact pointer identity and in/out semantics.
             if (bufferCount > 1) throw Invalid("at most one mutable byte buffer is supported per declaration.");
@@ -3333,7 +4943,12 @@ namespace STL.Compiler.Native
         {
             if (!string.Equals(Library, other.Library, StringComparison.OrdinalIgnoreCase) || Export != other.Export ||
                 Result != other.Result || Parameters.Length != other.Parameters.Length) return false;
-            for (int i = 0; i < Parameters.Length; i++) if (Parameters[i] != other.Parameters[i]) return false;
+            if (Result == ForeignKind.Aggregate && ResultAggregateName != other.ResultAggregateName) return false;
+            for (int i = 0; i < Parameters.Length; i++)
+            {
+                if (Parameters[i] != other.Parameters[i]) return false;
+                if (Parameters[i] == ForeignKind.Aggregate && ParameterAggregateNames[i] != other.ParameterAggregateNames[i]) return false;
+            }
             return true;
         }
     }
@@ -3430,6 +5045,8 @@ namespace STL.Compiler.Native
         internal static void Declare(FunctionalExpression call)
         {
             ForeignSignature signature = ForeignSignature.Parse(call);
+            if (signature.HasAggregates)
+                throw new Exception("STL extern: aggregate signatures require the Native x64 compiler.");
             if (Array.IndexOf(signature.Parameters, ForeignKind.WindowClass) >= 0)
                 throw new Exception("STL extern: windowclass is currently native EXE only; compile this program instead of running it in the editor.");
             if (IntPtr.Size != 8 || Environment.OSVersion.Platform != PlatformID.Win32NT)

@@ -1,0 +1,1462 @@
+diff --git a/ROADMAP.md b/ROADMAP.md
+index daf8cda..dff07b7 100644
+--- a/ROADMAP.md
++++ b/ROADMAP.md
+@@ -57,3 +57,15 @@
+   виклик функцій із робочих потоків залишаються майбутніми задачами.
+ - Новий набір NativeSyncSmoke та окрема ABI-перевірка; потрібен запуск
+   регресій на Windows. Етап 0.3 ще не завершено.
++
++## Мережеві можливості (0.3, патч 21)
++- Native Windows x64: вбудована підтримка блокуючих TCP/IPv4 клієнтів і
++  серверів через Winsock 2.2 (19 функцій), адреси/порти, тайм-аути
++  читання/запису, частковий обмін бінарними даними та коди помилок.
++- Додано окремий реєстр на 64 сокети, неповторювані токени, перевірені
++  межі ручних буферів, автоматичне закриття й очищення Winsock при
++  нормальному завершенні. Виклики залишаються в головному потоці.
++- Додано тест TCP через loopback без зовнішніх сервісів, негативні
++  сценарії, окрему перевірку Win64 ABI з локальними сокетами Linux.
++- DNS, TLS, IPv6, UDP, асинхронна мережа, повноцінні мережеві фонові
++  потоки й перевірка інтеграції Windows залишаються майбутніми задачами.
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index d1a82a1..740df04 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -339,7 +339,48 @@ namespace STL.Compiler.Native
+ 
+         private readonly Dictionary<string, X64Emitter.Label> threadEntries =
+             new Dictionary<string, X64Emitter.Label>(StringComparer.Ordinal);
+-        private bool threadApiUsed, threadLifecycleUsed, syncApiUsed, clockApiUsed;
++        private bool threadApiUsed, threadLifecycleUsed, syncApiUsed, clockApiUsed, tcpApiUsed;
++        private readonly Dictionary<string, ForeignSignature> tcpImports = new Dictionary<string, ForeignSignature>(StringComparer.Ordinal);
++
++        private static bool IsTcpIntrinsic(string name)
++        {
++            switch (name)
++            {
++                case "ipv4": case "tcpOpen": case "tcpBind": case "tcpConnect": case "tcpListen":
++                case "tcpAccept": case "tcpSend": case "tcpReceive": case "tcpShutdown":
++                case "tcpSetReceiveTimeout": case "tcpSetSendTimeout":
++                case "tcpLocalPort": case "tcpPeerPort": case "tcpLocalAddress": case "tcpPeerAddress":
++                case "tcpClose": case "tcpCount": case "tcpCloseAll": case "tcpError": return true;
++                default: return false;
++            }
++        }
++
++        // Explicit numeric types preserve opaque handles and exact byte counts.
++        private static ValueKind TcpResultKind(string name, int count)
++        {
++            int arity = name == "ipv4" ? 4 :
++                name == "tcpOpen" || name == "tcpCount" || name == "tcpCloseAll" || name == "tcpError" ? 0 :
++                name == "tcpBind" || name == "tcpConnect" || name == "tcpSend" || name == "tcpReceive" ? 3 :
++                name == "tcpListen" || name == "tcpShutdown" || name == "tcpSetReceiveTimeout" || name == "tcpSetSendTimeout" ? 2 : 1;
++            if (count != arity) throw BuiltinArity(name, arity);
++            switch (name)
++            {
++                case "ipv4": return ValueKind.uint32;
++                case "tcpOpen": case "tcpAccept": case "tcpCount": case "tcpCloseAll": return ValueKind.uint64;
++                case "tcpSend": case "tcpReceive": case "tcpLocalPort": case "tcpPeerPort": case "tcpError": return ValueKind.int32;
++                case "tcpLocalAddress": case "tcpPeerAddress": return ValueKind.int64;
++                default: return ValueKind.uint1;
++            }
++        }
++
++        private void PrepareTcpImports()
++        {
++            if (!tcpApiUsed) return;
++            foreach (string export in new[] { "WSAStartup", "WSACleanup", "WSASocketW", "WSAGetLastError",
++                "bind", "connect", "listen", "accept", "send", "recv", "shutdown", "setsockopt",
++                "getsockname", "getpeername", "closesocket" })
++                tcpImports.Add(export, ThreadImport("ws2_32.dll", export));
++        }
+         private ForeignSignature threadCreate, threadWait, threadClose, threadGetId, threadSleep;
+         private ForeignSignature syncCreateEvent, syncSetEvent, syncResetEvent, syncCreateSemaphore,
+             syncReleaseSemaphore, syncCreateMutex, syncReleaseMutex, clockCounter, clockFrequency;
+@@ -444,7 +485,7 @@ namespace STL.Compiler.Native
+ 
+         private void PrepareThreadImports()
+         {
+-            if (threadApiUsed || syncApiUsed)
++            if (threadApiUsed || syncApiUsed || tcpApiUsed)
+                 threadGetId = ThreadImport("kernel32.dll", "GetCurrentThreadId");
+             if (threadApiUsed) threadSleep = ThreadImport("kernel32.dll", "Sleep");
+             if (threadLifecycleUsed) threadCreate = ThreadImport("kernel32.dll", "CreateThread");
+@@ -753,14 +794,21 @@ namespace STL.Compiler.Native
+             InferSignatures(root);
+             PrepareParallelImports();
+             PrepareThreadImports();
++            PrepareTcpImports();
+             var foreignImports = emitter.PrepareForeignImports(foreignOrder);
+-            if (threadLifecycleUsed || syncApiUsed) emitter.InitializeNativeThreads(threadGetId);
++            if (threadLifecycleUsed || syncApiUsed || tcpApiUsed) emitter.InitializeNativeThreads(threadGetId);
++            if (tcpApiUsed) emitter.InitializeTcp(tcpImports["WSAStartup"]);
+             foreach (Statement child in root.NativeStatements)
+                 if (!(child is FunctionDefineStatement)) EmitStatement(child);
+             // Structured normal shutdown: no background worker can outlive
+             // the STL process's normal main path. Errors still terminate.
+             if (threadLifecycleUsed) emitter.MachineThreadJoinAll(threadGetId);
+             if (syncApiUsed) emitter.MachineSyncCloseAll(threadGetId);
++            if (tcpApiUsed)
++            {
++                emitter.MachineTcpCloseAll(threadGetId);
++                emitter.FinishTcp(tcpImports["WSACleanup"]);
++            }
+             emitter.EndFrame(true);
+             foreach (FunctionInfo info in functionOrder) EmitFunction(info);
+             foreach (var callback in callbackEntries)
+@@ -796,6 +844,7 @@ namespace STL.Compiler.Native
+             }
+             if (threadLifecycleUsed) emitter.EmitNativeThreadRuntime(threadWait, threadClose);
+             if (syncApiUsed) emitter.EmitSyncRuntime(threadClose);
++            if (tcpApiUsed) emitter.EmitTcpRuntime(tcpImports["closesocket"], tcpImports["WSAGetLastError"]);
+             emitter.EmitHeapRuntime();
+             return foreignImports;
+         }
+@@ -1347,6 +1396,11 @@ namespace STL.Compiler.Native
+                     syncApiUsed = true;
+                     return SyncResultKind(call.NativeName, args.Count);
+                 }
++                if (IsTcpIntrinsic(call.NativeName))
++                {
++                    if (call.NativeName != "ipv4") tcpApiUsed = true;
++                    return TcpResultKind(call.NativeName, args.Count);
++                }
+                 if (IsClockIntrinsic(call.NativeName))
+                 {
+                     if (args.Count != 0) throw BuiltinArity(call.NativeName, 0);
+@@ -2192,7 +2246,7 @@ namespace STL.Compiler.Native
+         {
+             if (name.StartsWith(":", StringComparison.Ordinal) || IsArrayMemoryIntrinsic(name) ||
+                 IsRawStructureIntrinsic(name) || IsThreadIntrinsic(name) || IsSyncIntrinsic(name) ||
+-                IsClockIntrinsic(name)) return true;
++                IsClockIntrinsic(name) || IsTcpIntrinsic(name)) return true;
+             bool store, bigEndian; ValueKind kind;
+             if (TryMemoryAccess(name, out store, out kind, out bigEndian)) return true;
+             string operation; int width, arity;
+@@ -2272,6 +2326,66 @@ namespace STL.Compiler.Native
+             ConvertInteger(source, target, false, context);
+         }
+ 
++        private ValueKind EmitTcpIntrinsic(FunctionalExpression call)
++        {
++            string name = call.NativeName;
++            var args = call.NativeArguments;
++            ValueKind result = TcpResultKind(name, args.Count);
++            if (name == "ipv4")
++            {
++                var octets = new int[4];
++                for (int i = 0; i < octets.Length; i++)
++                {
++                    MachineArgument(args[i], ValueKind.uint8, name);
++                    octets[i] = emitter.NewSlot(); emitter.StoreSlot(octets[i]);
++                }
++                emitter.MachineIpv4(octets);
++                return result;
++            }
++            if (name == "tcpOpen") emitter.MachineTcpOpen(threadGetId, tcpImports["WSASocketW"], tcpImports["WSAGetLastError"]);
++            else if (name == "tcpCount" || name == "tcpError")
++                emitter.MachineTcpStats(threadGetId, name == "tcpError");
++            else if (name == "tcpCloseAll") emitter.MachineTcpCloseAll(threadGetId);
++            else
++            {
++                MachineArgument(args[0], ValueKind.uint64, name);
++                int token = emitter.NewSlot(); emitter.StoreSlot(token);
++                if (name == "tcpClose") emitter.MachineTcpClose(token, threadGetId);
++                else if (name == "tcpAccept")
++                    emitter.MachineTcpAccept(token, threadGetId, tcpImports["accept"], tcpImports["WSAGetLastError"]);
++                else if (name == "tcpLocalAddress" || name == "tcpPeerAddress" || name == "tcpLocalPort" || name == "tcpPeerPort")
++                    emitter.MachineTcpEndpoint(token, name.EndsWith("Port", StringComparison.Ordinal), threadGetId,
++                        tcpImports[name.StartsWith("tcpLocal", StringComparison.Ordinal) ? "getsockname" : "getpeername"],
++                        tcpImports["WSAGetLastError"]);
++                else if (name == "tcpBind" || name == "tcpConnect" || name == "tcpSend" || name == "tcpReceive")
++                {
++                    bool endpoint = name == "tcpBind" || name == "tcpConnect";
++                    MachineArgument(args[1], endpoint ? ValueKind.uint32 : ValueKind.uint64, name);
++                    int second = emitter.NewSlot(); emitter.StoreSlot(second);
++                    MachineArgument(args[2], endpoint ? ValueKind.uint16 : ValueKind.uint32, name);
++                    int third = emitter.NewSlot(); emitter.StoreSlot(third);
++                    if (endpoint)
++                        emitter.MachineTcpAddressOperation(token, second, third, threadGetId,
++                            tcpImports[name == "tcpBind" ? "bind" : "connect"], tcpImports["WSAGetLastError"]);
++                    else
++                        emitter.MachineTcpTransfer(token, second, third, threadGetId,
++                            tcpImports[name == "tcpSend" ? "send" : "recv"], tcpImports["WSAGetLastError"]);
++                }
++                else
++                {
++                    MachineArgument(args[1], name == "tcpShutdown" ? ValueKind.uint8 : ValueKind.uint32, name);
++                    int argument = emitter.NewSlot(); emitter.StoreSlot(argument);
++                    if (name == "tcpListen" || name == "tcpShutdown")
++                        emitter.MachineTcpControl(token, argument, name == "tcpListen", threadGetId,
++                            tcpImports[name == "tcpListen" ? "listen" : "shutdown"], tcpImports["WSAGetLastError"]);
++                    else
++                        emitter.MachineTcpTimeout(token, argument, name == "tcpSetReceiveTimeout", threadGetId,
++                            tcpImports["setsockopt"], tcpImports["WSAGetLastError"]);
++                }
++            }
++            return result;
++        }
++
+         private ValueKind EmitSyncIntrinsic(FunctionalExpression call)
+         {
+             string name = call.NativeName;
+@@ -2370,6 +2484,7 @@ namespace STL.Compiler.Native
+             if (IsArrayMemoryIntrinsic(name)) return EmitArrayMemoryIntrinsic(call);
+             if (IsThreadIntrinsic(name)) return EmitThreadIntrinsic(call);
+             if (IsSyncIntrinsic(name)) return EmitSyncIntrinsic(call);
++            if (IsTcpIntrinsic(name)) return EmitTcpIntrinsic(call);
+             if (IsClockIntrinsic(name))
+             {
+                 if (args.Count != 0) throw BuiltinArity(name, 0);
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index e5cabbb..221c576 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -72,8 +72,8 @@ namespace STL.Compiler.Native
+         }
+ 
+         // Synchronization records are stable while any dedicated worker
+-        // remains unjoined. The high token bit separates them from threads.
+-        // Header: low-63-bit sequence, live count. Slot: token, handle, kind,
++        // remains unjoined. The top token bits 10 separate them from threads/sockets.
++        // Header: low-62-bit sequence, live count. Slot: token, handle, kind,
+         // reserved (32 bytes), with kind 1=event, 2=semaphore, 3=mutex.
+         private const int SyncCapacity = 64, SyncSlotSize = 32, SyncHeaderSize = 16;
+         private int syncRegistry = -1;
+@@ -2223,7 +2223,7 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0x8B, 0x05); DataReference(registry + 8);
+             Emit(0x48, 0xFF, 0xC0);
+             Emit(0x48, 0x85, 0xC0);
+-            RuntimeCheck(0x8F, "thread: token space exhausted"); // positive, high bit reserved by sync
++            RuntimeCheck(0x8F, "thread: token space exhausted"); // positive, high bit reserved by sync/TCP
+             Emit(0x48, 0x89, 0x05); DataReference(registry + 8);
+             Emit(0x48, 0x89, 0x41, 0x28); // publish nonzero slot token
+             // HANDLE CreateThread(NULL,0,entry,context,0,NULL).
+@@ -2397,8 +2397,9 @@ namespace STL.Compiler.Native
+ 
+             // Allocate an opaque high-bit-tagged token, without wrap/reuse.
+             Emit(0x48, 0x8B, 0x05); DataReference(registry);
+-            Emit(0x48, 0xFF, 0xC0, 0x48, 0x85, 0xC0);
+-            RuntimeCheck(0x8F, "sync: token space exhausted");
++            Emit(0x48, 0xFF, 0xC0);
++            CompareRaxConstant(0x3FFFFFFFFFFFFFFFUL);
++            RuntimeCheck(0x86, "sync: token space exhausted");
+             Emit(0x48, 0x89, 0x05); DataReference(registry);
+             Emit(0x48, 0x0F, 0xBA, 0xE8, 0x3F); // bts rax,63
+             Emit(0x48, 0x89, 0x01); // slot token
+@@ -2519,7 +2520,8 @@ namespace STL.Compiler.Native
+             // RAX=slot or zero. No allocation, no imports, no failure calls.
+             Mark(syncFind); BeginFrame(false);
+             var scan = new Label(); var found = new Label(); var miss = new Label();
+-            Emit(0x48, 0x85, 0xC9); JumpCondition(0x89, miss); // require high bit
++            Emit(0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE8, 0x3E, 0x83, 0xF8, 0x02);
++            JumpCondition(0x85, miss); // require top token bits 10
+             Emit(0x48, 0x8D, 0x05); DataReference(registry + SyncHeaderSize);
+             Emit(0xBA); Int32(SyncCapacity);
+             Mark(scan);
+@@ -2565,6 +2567,332 @@ namespace STL.Compiler.Native
+             LoadSlot(closed); EndFrame(false);
+         }
+ 
++        // IPv4/TCP: owner-only, blocking Winsock. Registry header contains
++        // low 62-bit sequence, live count, cached DWORD last error, padding.
++        // Each record contains a tagged token and the full native SOCKET.
++        private const int TcpCapacity = 64, TcpSlotSize = 16, TcpHeaderSize = 32;
++        private int tcpRegistry = -1;
++        private readonly Label tcpFind = new Label();
++        private readonly Label tcpCloseSlot = new Label();
++        private readonly Label tcpCloseAll = new Label();
++
++        private int TcpRegistry()
++        {
++            if (tcpRegistry < 0)
++                tcpRegistry = ReserveData(new byte[TcpHeaderSize + TcpCapacity * TcpSlotSize], 16);
++            return tcpRegistry;
++        }
++
++        public void InitializeTcp(ForeignSignature startup)
++        {
++            // WSADATA is 408 bytes on Win64. Reserve an aligned 512-byte
++            // writable region to avoid depending on the caller's locals.
++            int data = ReserveData(new byte[512], 16);
++            Emit(0xB9); Int32(0x0202);
++            Emit(0x48, 0x8D, 0x15); DataReference(data);
++            CallImport(startup.IatOffset);
++            CheckEaxZero("tcp: WSAStartup failed");
++            Emit(0x0F, 0xB7, 0x05); DataReference(data);
++            Emit(0x3D); Int32(0x0202);
++            RuntimeCheck(0x84, "tcp: Winsock 2.2 required");
++        }
++
++        public void FinishTcp(ForeignSignature cleanup)
++        {
++            CallImport(cleanup.IatOffset);
++            CheckEaxZero("tcp: WSACleanup failed");
++        }
++
++        public void MachineIpv4(int[] octets)
++        {
++            // Host-order 0xAABBCCDD, exact uint32, independent of Winsock.
++            Emit(0x8B, 0x84, 0x24); Int32(octets[0]);
++            for (int i = 1; i < 4; i++)
++            {
++                Emit(0xC1, 0xE0, 0x08); // shl eax,8
++                Emit(0x0B, 0x84, 0x24); Int32(octets[i]);
++            }
++            RaxToValue();
++        }
++
++        private void TcpClearError()
++        {
++            // Preserve RAX (socket/byte count from the previous call).
++            Emit(0x31, 0xD2, 0x89, 0x15); DataReference(TcpRegistry() + 16);
++        }
++
++        private void TcpSaveError(ForeignSignature error)
++        {
++            // Must be the next imported call after the failed Winsock call.
++            CallImport(error.IatOffset);
++            Emit(0x89, 0x05); DataReference(TcpRegistry() + 16);
++        }
++
++        private void TcpBoolResult(ForeignSignature error)
++        {
++            var failed = new Label(); var done = new Label();
++            Emit(0x85, 0xC0); JumpCondition(0x85, failed);
++            TcpClearError(); LoadInteger(1); Jump(done);
++            Mark(failed); TcpSaveError(error); LoadInteger(0);
++            Mark(done);
++        }
++
++        private int TcpFreeSlot()
++        {
++            Emit(0x48, 0x8D, 0x05); DataReference(TcpRegistry() + TcpHeaderSize);
++            Emit(0xBA); Int32(TcpCapacity);
++            var scan = new Label(); var found = new Label();
++            Mark(scan);
++            Emit(0x48, 0x83, 0x38, 0x00);
++            JumpCondition(0x84, found);
++            Emit(0x48, 0x83, 0xC0, TcpSlotSize);
++            Emit(0xFF, 0xCA); JumpCondition(0x85, scan);
++            RuntimeFailure("tcp: limit of 64 live sockets exceeded");
++            Mark(found);
++            return SaveRax();
++        }
++
++        private void TcpPublish(int context, ForeignSignature error)
++        {
++            var failed = new Label(); var done = new Label();
++            Emit(0x48, 0x83, 0xF8, 0xFF); // INVALID_SOCKET == UINT64_MAX, not zero
++            JumpCondition(0x84, failed);
++            LoadPointerRcx(context);
++            Emit(0x48, 0x89, 0x41, 0x08);
++            int registry = TcpRegistry();
++            Emit(0x48, 0x8B, 0x05); DataReference(registry);
++            Emit(0x48, 0xFF, 0xC0);
++            CompareRaxConstant(0x3FFFFFFFFFFFFFFFUL);
++            RuntimeCheck(0x86, "tcp: token space exhausted");
++            Emit(0x48, 0x89, 0x05); DataReference(registry);
++            Emit(0x48, 0x0F, 0xBA, 0xE8, 0x3E, 0x48, 0x0F, 0xBA, 0xE8, 0x3F);
++            Emit(0x48, 0x89, 0x01);
++            Emit(0x48, 0xFF, 0x05); DataReference(registry + 8);
++            TcpClearError(); RaxToValue(); Jump(done);
++            Mark(failed); TcpSaveError(error); LoadInteger(0);
++            Mark(done);
++        }
++
++        // Resolve the full SOCKET, which may be zero. Only the token
++        // lookup result (record pointer) is tested for nonzero.
++        private void LoadTcpSocket(int token, ForeignSignature owner)
++        {
++            CheckThreadOwner(owner);
++            LoadPointerRcx(token); CallRaw(tcpFind);
++            CheckRaxNonzero("tcp: invalid or closed token");
++            Emit(0x48, 0x8B, 0x48, 0x08);
++        }
++
++        public void MachineTcpOpen(ForeignSignature owner, ForeignSignature open, ForeignSignature error)
++        {
++            CheckThreadOwner(owner);
++            int context = TcpFreeSlot();
++            // WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, NULL, 0,
++            // WSA_FLAG_NO_HANDLE_INHERIT). Blocking, non-overlapped socket.
++            Emit(0xB9); Int32(2);
++            Emit(0xBA); Int32(1);
++            Emit(0x41, 0xB8); Int32(6);
++            Emit(0x45, 0x31, 0xC9);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0x80);
++            CallImport(open.IatOffset);
++            TcpPublish(context, error);
++        }
++
++        public void MachineTcpAccept(int token, ForeignSignature owner, ForeignSignature accept, ForeignSignature error)
++        {
++            CheckThreadOwner(owner);
++            int context = TcpFreeSlot();
++            LoadTcpSocket(token, owner);
++            Emit(0x31, 0xD2, 0x45, 0x31, 0xC0); // no peer sockaddr requested
++            CallImport(accept.IatOffset);
++            TcpPublish(context, error);
++        }
++
++        private int TcpSockaddr()
++        {
++            int address = NewSlot();
++            int tail = NewSlot();
++            ClearNamedRoot(address); ClearNamedRoot(tail);
++            return address;
++        }
++
++        public void MachineTcpAddressOperation(int token, int ip, int port,
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
++        {
++            int address = TcpSockaddr();
++            // sockaddr_in layout: little-endian family, network-order
++            // uint16 port and uint32 address, then eight zero bytes.
++            Emit(0x66, 0xC7, 0x84, 0x24); Int32(address); Emit(0x02, 0x00);
++            Emit(0x8B, 0x84, 0x24); Int32(port);
++            Emit(0x66, 0xC1, 0xC0, 0x08); // rol ax,8
++            Emit(0x66, 0x89, 0x84, 0x24); Int32(address + 2);
++            Emit(0x8B, 0x84, 0x24); Int32(ip);
++            Emit(0x0F, 0xC8); // bswap eax
++            Emit(0x89, 0x84, 0x24); Int32(address + 4);
++            LoadTcpSocket(token, owner);
++            Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
++            Emit(0x41, 0xB8); Int32(16);
++            CallImport(operation.IatOffset);
++            TcpBoolResult(error);
++        }
++
++        public void MachineTcpControl(int token, int argument, bool listen,
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
++        {
++            LoadSlot(argument); ValueToRax();
++            if (listen) CheckRaxNonzero("tcpListen: backlog must be positive");
++            CompareRaxConstant(listen ? 2147483647UL : 2UL);
++            RuntimeCheck(0x86, listen ? "tcpListen: backlog exceeds INT_MAX" : "tcpShutdown: invalid direction");
++            LoadTcpSocket(token, owner);
++            LoadPointerRdx(argument);
++            CallImport(operation.IatOffset);
++            TcpBoolResult(error);
++        }
++
++        public void MachineTcpTransfer(int token, int buffer, int count,
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
++        {
++            // Ownership and buffer checks precede the Winsock access.
++            CheckThreadOwner(owner);
++            LoadSlot(count); ValueToRax();
++            CheckRaxNonzero("tcp: transfer length must be positive");
++            CompareRaxConstant(2147483647UL);
++            RuntimeCheck(0x86, "tcp: transfer length exceeds INT_MAX");
++            LoadSlot(count); MachineMemoryCheck(buffer, false);
++            LoadTcpSocket(token, owner);
++            LoadPointerRdx(buffer); LoadR8(count);
++            Emit(0x45, 0x31, 0xC9); // flags=0
++            CallImport(operation.IatOffset);
++            var failed = new Label(); var done = new Label();
++            Emit(0x85, 0xC0); JumpCondition(0x88, failed);
++            TcpClearError();
++            Emit(0x89, 0xC0); // exact, zero-extended nonnegative byte count
++            RaxToValue(); Jump(done);
++            Mark(failed); TcpSaveError(error); LoadInteger(ulong.MaxValue);
++            Mark(done);
++        }
++
++        public void MachineTcpTimeout(int token, int duration, bool receive,
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
++        {
++            LoadTcpSocket(token, owner);
++            Emit(0xBA); Int32(0xFFFF); // SOL_SOCKET
++            Emit(0x41, 0xB8); Int32(receive ? 0x1006 : 0x1005);
++            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(duration); // DWORD*
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(4);
++            CallImport(operation.IatOffset);
++            TcpBoolResult(error);
++        }
++
++        public void MachineTcpEndpoint(int token, bool port, ForeignSignature owner,
++            ForeignSignature operation, ForeignSignature error)
++        {
++            int address = TcpSockaddr();
++            int length = NewSlot();
++            Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(16);
++            LoadTcpSocket(token, owner);
++            Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
++            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(length);
++            CallImport(operation.IatOffset);
++            var failed = new Label(); var done = new Label();
++            Emit(0x85, 0xC0); JumpCondition(0x85, failed);
++            Emit(0x83, 0xBC, 0x24); Int32(length); Emit(16);
++            RuntimeCheck(0x84, "tcp: unexpected IPv4 endpoint length");
++            Emit(0x66, 0x83, 0xBC, 0x24); Int32(address); Emit(2);
++            RuntimeCheck(0x84, "tcp: unexpected endpoint family");
++            if (port)
++            {
++                Emit(0x0F, 0xB7, 0x84, 0x24); Int32(address + 2);
++                Emit(0x66, 0xC1, 0xC0, 0x08);
++            }
++            else
++            {
++                Emit(0x8B, 0x84, 0x24); Int32(address + 4);
++                Emit(0x0F, 0xC8);
++            }
++            TcpClearError(); RaxToValue(); Jump(done);
++            Mark(failed); TcpSaveError(error); LoadInteger(ulong.MaxValue);
++            Mark(done);
++        }
++
++        public void MachineTcpClose(int token, ForeignSignature owner)
++        {
++            CheckThreadOwner(owner);
++            LoadPointerRcx(token); CallRaw(tcpFind);
++            CheckRaxNonzero("tcp: invalid or closed token");
++            Emit(0x48, 0x89, 0xC1); CallRaw(tcpCloseSlot);
++        }
++
++        public void MachineTcpStats(ForeignSignature owner, bool error)
++        {
++            CheckThreadOwner(owner);
++            if (error) { Emit(0x48, 0x63, 0x05); DataReference(TcpRegistry() + 16); }
++            else { Emit(0x48, 0x8B, 0x05); DataReference(TcpRegistry() + 8); }
++            RaxToValue();
++        }
++
++        public void MachineTcpCloseAll(ForeignSignature owner)
++        {
++            CheckThreadOwner(owner);
++            CallRaw(tcpCloseAll);
++        }
++
++        public void EmitTcpRuntime(ForeignSignature close, ForeignSignature error)
++        {
++            int registry = TcpRegistry();
++            // RCX=token; RAX=record or zero. Top two bits must be 11.
++            Mark(tcpFind); BeginFrame(false);
++            var scan = new Label(); var found = new Label(); var miss = new Label();
++            Emit(0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE8, 0x3E, 0x83, 0xF8, 0x03);
++            JumpCondition(0x85, miss);
++            Emit(0x48, 0x8D, 0x05); DataReference(registry + TcpHeaderSize);
++            Emit(0xBA); Int32(TcpCapacity);
++            Mark(scan);
++            Emit(0x48, 0x39, 0x08); JumpCondition(0x84, found);
++            Emit(0x48, 0x83, 0xC0, TcpSlotSize);
++            Emit(0xFF, 0xCA); JumpCondition(0x85, scan);
++            Mark(miss); Emit(0x31, 0xC0);
++            Mark(found); EndFrame(false);
++
++            // RCX=record. Failed closes keep the record live, so caller may
++            // inspect the cached error and retry. Success reclaims the slot.
++            Mark(tcpCloseSlot); BeginFrame(false);
++            int context = NewSlot();
++            Emit(0x48, 0x89, 0x8C, 0x24); Int32(context);
++            Emit(0x48, 0x8B, 0x49, 0x08);
++            CallImport(close.IatOffset);
++            var failed = new Label(); var done = new Label();
++            Emit(0x85, 0xC0); JumpCondition(0x85, failed);
++            LoadPointerRcx(context);
++            Emit(0x48, 0xC7, 0x01); Int32(0);
++            Emit(0x48, 0xC7, 0x41, 0x08); Int32(0);
++            Emit(0x48, 0xFF, 0x0D); DataReference(registry + 8);
++            TcpClearError(); LoadInteger(1); Jump(done);
++            Mark(failed); TcpSaveError(error); LoadInteger(0);
++            Mark(done); EndFrame(false);
++
++            Mark(tcpCloseAll); BeginFrame(false);
++            Emit(0x48, 0x8D, 0x05); DataReference(registry + TcpHeaderSize);
++            int cursor = SaveRax();
++            LoadInteger(TcpCapacity);
++            int remaining = NewSlot(); StoreSlot(remaining);
++            LoadInteger(0);
++            int closed = NewSlot(); StoreSlot(closed);
++            var next = new Label(); var skip = new Label();
++            Mark(next);
++            LoadPointerRcx(cursor);
++            Emit(0x48, 0x83, 0x39, 0x00); JumpCondition(0x84, skip);
++            CallRaw(tcpCloseSlot);
++            ValueToRax(); CheckRaxNonzero("tcp: close-all failed");
++            Emit(0x48, 0xFF, 0x84, 0x24); Int32(closed);
++            Mark(skip);
++            Emit(0x48, 0x83, 0x84, 0x24); Int32(cursor); Emit(TcpSlotSize);
++            Emit(0x48, 0xFF, 0x8C, 0x24); Int32(remaining);
++            JumpCondition(0x85, next);
++            LoadSlot(closed); EndFrame(false);
++        }
++
+         // Use the process's default Windows thread pool. The work object is
+         // scoped to this invocation; the OS owns and can reuse worker threads.
+         private void CreateParallelWork(Label thunk, ForeignSignature create, int context, int work)
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index a6334e4..46c3ef5 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -66,7 +66,7 @@ namespace STL.Editor
+         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount threadStart threadWait threadReady threadJoin threadJoinAll threadCount threadId threadSleep eventCreate eventSet eventReset semaphoreCreate semaphoreRelease mutexCreate mutexRelease syncWait syncPoll syncClose syncCount syncCloseAll clockTicks clockFrequency atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount threadStart threadWait threadReady threadJoin threadJoinAll threadCount threadId threadSleep eventCreate eventSet eventReset semaphoreCreate semaphoreRelease mutexCreate mutexRelease syncWait syncPoll syncClose syncCount syncCloseAll clockTicks clockFrequency ipv4 tcpOpen tcpBind tcpConnect tcpListen tcpAccept tcpSend tcpReceive tcpShutdown tcpSetReceiveTimeout tcpSetSendTimeout tcpLocalPort tcpPeerPort tcpLocalAddress tcpPeerAddress tcpClose tcpCount tcpCloseAll tcpError atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+diff --git a/docs/STL-NATIVE-SYNC.md b/docs/STL-NATIVE-SYNC.md
+index 3e5b74e..bc9b4d9 100644
+--- a/docs/STL-NATIVE-SYNC.md
++++ b/docs/STL-NATIVE-SYNC.md
+@@ -58,8 +58,10 @@ mutex just like a successful zero-timeout wait.
+ There can be at most 64 live synchronization objects per generated
+ process, separate from the limit of 64 unjoined workers. They use an
+ unnamed, noninheritable Win32 handle internally. The exposed token has
+-its high bit set and a unique low-63-bit sequence; thread tokens have the
+-high bit clear. Neither kind is a raw pointer, handle or thread ID.
++its high bit set. Since patch 21, synchronization tokens have prefix 10
++and a unique low-62-bit sequence; socket tokens have prefix 11, and
++thread tokens have the high bit clear. These are not raw pointers or
++operating-system handles.
+ A slot may be reused but its token never is.
+ 
+ Only the owner (main thread) can create, close and count objects.
+diff --git a/docs/STL-NATIVE-TCP.md b/docs/STL-NATIVE-TCP.md
+new file mode 100644
+index 0000000..51e9131
+--- /dev/null
++++ b/docs/STL-NATIVE-TCP.md
+@@ -0,0 +1,172 @@
++# STL Native — TCP/IPv4 (patch 21)
++
++Apply after patch 20. The native Windows x64 compiler imports Winsock 2.2
++directly from the system ws2_32.dll; no additional STL networking DLL is
++required. The intrinsics are Native-only (including the pure IPv4 helper)
++and are not emulated by the interpreter. At this stage sockets are blocking,
++IPv4/TCP only, and manipulated by the main/owner thread.
++
++## Functions
++
++| Intrinsic | Result |
++| --- | --- |
++| ipv4(a b c d) | uint32 IPv4 address in host order (four uint8 octets) |
++| tcpOpen() | uint64 socket token, or 0 on OS failure |
++| tcpBind(s ip port) | uint1: 1 success, 0 OS failure |
++| tcpListen(s backlog) | uint1: 1 success, 0 OS failure |
++| tcpConnect(s ip port) | uint1: 1 success, 0 OS failure |
++| tcpAccept(s) | uint64 connected socket token, or 0 on OS failure |
++| tcpSend(s buffer count) | int32 actual bytes sent, or -1 |
++| tcpReceive(s buffer count) | int32 actual bytes read, 0 EOF, or -1 |
++| tcpShutdown(s direction) | uint1: 1 success, 0 OS failure |
++| tcpSetReceiveTimeout(s ms) | uint1: 1 success, 0 OS failure |
++| tcpSetSendTimeout(s ms) | uint1: 1 success, 0 OS failure |
++| tcpLocalPort(s) | int32 port (0..65535), or -1 |
++| tcpPeerPort(s) | int32 remote port, or -1 |
++| tcpLocalAddress(s) | int64 IPv4 address (0..4294967295), or -1 |
++| tcpPeerAddress(s) | int64 remote IPv4 address, or -1 |
++| tcpClose(s) | uint1: 1 success (consumes token), 0 OS failure (retains token) |
++| tcpCount() | uint64 number of live socket tokens |
++| tcpCloseAll() | uint64 number closed; fatal if any close fails |
++| tcpError() | int32 cached Winsock error (0 if none) |
++
++Addresses are unsigned host-order words, e.g. ipv4(127 0 0 1) ==
++uint32 #7F000001. The backend converts the IPv4 address and uint16 port
++to network byte order in a private 16-byte sockaddr_in. Binding port
++0 requests an ephemeral port, retrievable with tcpLocalPort. Use loopback
++for local-only services. Binding ipv4(0 0 0 0) allows listening on every
++local IPv4 interface, subject to OS network/firewall rules. Listen backlog
++is a positive uint32 not greater than INT_MAX.
++
++Operation failures from Winsock are ordinary return values, **not** fatal
++programming errors. Check each operation, then read tcpError() immediately
++if it failed. For example, a failed connect returns 0, a failed read
++returns -1. The runtime obtains WSAGetLastError before another imported
++function can overwrite it and caches the result. Successful individual
++socket operations clear the cache; tcpCount, tcpError, ipv4 and an empty
++tcpCloseAll do not change it. Endpoint query results are signed to leave
++-1 distinguishable from the entire valid unsigned address/port domain.
++
++Invalid tokens, using a token from another API, exceeded registry limit,
++wrong argument types/ranges, invalid buffer lifetimes and failed runtime
++initialization/cleanup are programming/runtime errors. Argument checking does
++not replace validation of application-level messages received from a peer.
++
++## Data transfer and blocking
++
++- The buffer is a uint64 address into a live manual allocation (memAlloc,
++  structAlloc, arrayToMem, etc.). An interior address is accepted only if
++  the entire positive byte count fits in that allocation. Counts are uint32
++  and must not exceed INT_MAX; no zero-length transfer is accepted.
++- Send and receive can both transfer fewer bytes than requested. Loop and
++  advance the pointer by the actual successful count when a complete
++  message is required. TCP is a byte stream: it has no intrinsic message
++  boundaries. A zero receive with a nonzero request means end of stream.
++- Send/receive timeouts use uint32 milliseconds (0 means no timeout).
++  They are set separately. A timed-out operation may leave a connection
++  unusable; close it if the application cannot safely resume. These options
++  are not timeouts for blocking connect or accept.
++- Direction for tcpShutdown is 0 (receive), 1 (send) or 2 (both).
++  It does not close the token; call tcpClose afterward.
++- No TLS/encryption, DNS, IPv6, UDP, asynchronous I/O or connect/accept
++  timeout is provided yet. Do not send confidential data over unencrypted
++  network connections. Do not block the GUI event loop on network I/O.
++- No worker may access or modify a buffer during socket I/O. The compiler
++  cannot establish shared raw-pointer ownership; enforce that in the caller.
++  Workers cannot call these intrinsics, including via user functions.
++
++## Lifetime and implementation
++
++WSAStartup(0x0202, WSADATA*) runs once when a program uses socket APIs.
++The opaque token is neither an operating-system SOCKET nor a pointer.
++The high two bits of a TCP token are 11 with a unique low-62-bit sequence;
++synchronization tokens are 10 and thread tokens have the high bit clear.
++The 64 records are reused but their tokens never are. Zero and foreign or
++stale tokens are rejected before socket operations. Failed open/accept
++does not consume a record; failed close retains it.
++
++The Win64 SOCKET is a full machine word, and INVALID_SOCKET is all ones,
++not zero. The emitter never converts it to binary64 or returns it directly.
++WSASocketW requests a non-inheritable, non-overlapped socket using the
++Windows 7 SP1-or-later flag. Win64 shadow space and fifth/sixth arguments
++are handled directly. On normal program exit, unjoined workers are joined,
++remaining synchronization objects and sockets are closed, and WSACleanup
++runs once. Fatal errors terminate the process; normal cleanup is not a
++guarantee after process termination.
++
++## Local example
++
++The following compact example uses a listening socket and a client in
++a single process. The client connects to the listening backlog before
++accept; no external service is needed. It transfers one byte; real
++applications should handle every failure return and loop for larger
++transfers.
++
++```stl
++ip = ipv4(127 0 0 1)
++server = tcpOpen()
++if server != uint64 0 {
++    if tcpBind(server ip 0) == uint1 1 {
++        if tcpListen(server 4) == uint1 1 {
++            port = tcpLocalPort(server)
++            client = tcpOpen()
++            if client != uint64 0 {
++                if tcpConnect(client ip port) == uint1 1 {
++                    peer = tcpAccept(server)
++                    if peer != uint64 0 {
++                        p = memAlloc(1)
++                        memStore8(p uint8 42)
++                        if tcpSend(client p 1) == int32 1 {
++                            if tcpReceive(peer p 1) == int32 1 {
++                                writeln memLoad8(p)
++                            }
++                        }
++                        memFree(p)
++                    }
++                }
++            }
++        }
++    }
++}
++tcpCloseAll()
++```
++
++Expected output on success: 42.
++
++## Validation
++
++After your regular Windows developer build run:
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/NativeTcpSmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/RunNativeValidation.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++```
++
++The suite uses loopback only, an OS-assigned port, byte transfers, endpoint
++queries and EOF. It checks recovery and error caching, receive timeout,
++registry limits, stale/foreign tokens, tracked allocation guards,
++intrinsic arity, worker restrictions and interpreter rejection.
++
++Independent host checks on x86-64 Linux with GCC:
++
++```bash
++gcc -std=c11 -O2 -Wall -Wextra -Werror tests/NativeTcpAbiFixture.c tests/NativeTcpAbiFixture.S -o /tmp/stl-tcp-abi
++/tmp/stl-tcp-abi
++```
++
++The hand-written assembly mirror calls Win64 ABI C shims for real local
++TCP sockets. It tests 256 binary bytes, network-order fields, exact
++64-bit and zero-valued SOCKET handles, stack arguments 5 and 6, timeouts,
++EOF, error capture, failed-close retention, capacity and stale tokens.
++This is not execution of the C# emitter or generated Windows PE; Windows
++verification is still required.
++
++Microsoft API references:
++- https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-wsastartup
++- https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-wsasocketw
++- https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-connect
++- https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-listen
++- https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-send
++- https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-recv
++- https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-setsockopt
++- https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-shutdown
+diff --git a/docs/STL-NATIVE-THREADS.md b/docs/STL-NATIVE-THREADS.md
+index 5d334c2..47ef25d 100644
+--- a/docs/STL-NATIVE-THREADS.md
++++ b/docs/STL-NATIVE-THREADS.md
+@@ -19,7 +19,8 @@ The interpreter rejects the new intrinsics instead of emulating threads.
+ 
+ The token is **not** an address, OS thread ID or Windows handle. Each
+ successful start gets a unique, monotonically increasing nonzero token.
+-Since patch 20, the high bit is reserved for synchronization-object tokens.
++Since patch 20, thread tokens have their high bit clear. Patch 21
++separates synchronization tokens (prefix 10) and TCP tokens (prefix 11).
+ Only the main thread can start, wait for, join or count these workers.
+ A token is invalid after join/joinAll, even if the underlying slot has
+ been reused. Unknown tokens, repeated joins, failed creation or failed
+diff --git a/tests/NativeTcpAbiFixture.S b/tests/NativeTcpAbiFixture.S
+new file mode 100644
+index 0000000..6263cf3
+--- /dev/null
++++ b/tests/NativeTcpAbiFixture.S
+@@ -0,0 +1,292 @@
++/* SysV adapters around a handwritten mirror of the STL Win64 socket
++   emitter sequences. Linux ms_abi shims perform actual loopback I/O.
++   Programming errors return sentinels instead of exiting the fixture. */
++.intel_syntax noprefix
++.text
++
++/* Return free slot in RAX, or zero. */
++free_slot:
++    lea rax,[rip+table]
++    mov edx,64
++1:  cmp qword ptr [rax],0
++    je 2f
++    add rax,16
++    dec edx
++    jne 1b
++    xor eax,eax
++2:  ret
++
++/* Private RCX=token; RAX=slot or zero. */
++lookup:
++    mov rax,rcx
++    shr rax,62
++    cmp eax,3
++    jne 2f
++    lea rax,[rip+table]
++    mov edx,64
++1:  cmp [rax],rcx
++    je 3f
++    add rax,16
++    dec edx
++    jne 1b
++2:  xor eax,eax
++3:  ret
++
++/* Common publication path: RAX=SOCKET, saved free slot at rsp+136. */
++publish:
++    cmp rax,-1
++    je publish_fail
++    mov rcx,[rsp+136]
++    mov [rcx+8],rax
++    mov rax,[rip+sequence]
++    inc rax
++    mov r10,0x3fffffffffffffff
++    cmp rax,r10
++    ja open_fail
++    mov [rip+sequence],rax
++    bts rax,62
++    bts rax,63
++    mov [rcx],rax
++    inc qword ptr [rip+live]
++    xor edx,edx
++    mov [rip+last_error],edx
++    add rsp,152
++    ret
++publish_fail:
++    call fake_error
++    mov [rip+last_error],eax
++open_fail:
++    xor eax,eax
++    add rsp,152
++    ret
++
++.globl mirror_open
++mirror_open:
++    sub rsp,152
++    call free_slot
++    test rax,rax
++    jz open_fail
++    mov [rsp+136],rax
++    mov ecx,2
++    mov edx,1
++    mov r8d,6
++    xor r9d,r9d
++    mov qword ptr [rsp+32],0
++    mov qword ptr [rsp+40],0x80
++    call fake_open
++    jmp publish
++
++.globl mirror_accept
++mirror_accept:
++    sub rsp,152
++    mov [rsp+112],rdi
++    call free_slot
++    test rax,rax
++    jz open_fail
++    mov [rsp+136],rax
++    mov rcx,[rsp+112]
++    call lookup
++    test rax,rax
++    jz open_fail
++    mov rcx,[rax+8]
++    xor edx,edx
++    xor r8d,r8d
++    call fake_accept
++    jmp publish
++
++/* token, host-order IP, port, operation (0=bind,1=connect). */
++.globl mirror_address
++mirror_address:
++    sub rsp,152
++    mov [rsp+136],rcx
++    mov qword ptr [rsp+112],0
++    mov qword ptr [rsp+120],0
++    mov word ptr [rsp+112],2
++    mov eax,edx
++    rol ax,8
++    mov [rsp+114],ax
++    mov eax,esi
++    bswap eax
++    mov [rsp+116],eax
++    mov rcx,rdi
++    call lookup
++    test rax,rax
++    jz bool_invalid
++    mov rcx,[rax+8]
++    lea rdx,[rsp+112]
++    mov r8d,16
++    cmp qword ptr [rsp+136],0
++    jne address_connect
++    call fake_bind
++    jmp bool_result
++address_connect:
++    call fake_connect
++    jmp bool_result
++
++/* token, scalar, 0=listen,1=shutdown */
++.globl mirror_control
++mirror_control:
++    sub rsp,152
++    mov [rsp+112],rsi
++    mov [rsp+120],rdx
++    mov rcx,rdi
++    call lookup
++    test rax,rax
++    jz bool_invalid
++    mov rcx,[rax+8]
++    mov rdx,[rsp+112]
++    cmp qword ptr [rsp+120],0
++    jne control_shutdown
++    call fake_listen
++    jmp bool_result
++control_shutdown:
++    call fake_shutdown
++    jmp bool_result
++
++/* token, timeout, 1=receive,0=send */
++.globl mirror_timeout
++mirror_timeout:
++    sub rsp,152
++    mov [rsp+112],rsi
++    mov [rsp+120],rdx
++    mov rcx,rdi
++    call lookup
++    test rax,rax
++    jz bool_invalid
++    mov rcx,[rax+8]
++    mov edx,0xffff
++    mov r8d,0x1005
++    cmp qword ptr [rsp+120],0
++    je 1f
++    mov r8d,0x1006
++1:  lea r9,[rsp+112]
++    mov qword ptr [rsp+32],4
++    call fake_setopt
++    jmp bool_result
++
++/* token, peer flag, port flag */
++.globl mirror_endpoint
++mirror_endpoint:
++    sub rsp,152
++    mov [rsp+136],rdx
++    mov [rsp+144],rsi
++    mov qword ptr [rsp+112],0
++    mov qword ptr [rsp+120],0
++    mov qword ptr [rsp+128],16
++    mov rcx,rdi
++    call lookup
++    test rax,rax
++    jz value_invalid
++    mov rcx,[rax+8]
++    lea rdx,[rsp+112]
++    lea r8,[rsp+128]
++    cmp qword ptr [rsp+144],0
++    jne endpoint_peer
++    call fake_local
++    jmp endpoint_check
++endpoint_peer:
++    call fake_peer
++endpoint_check:
++    test eax,eax
++    jne value_failed
++    cmp dword ptr [rsp+128],16
++    jne value_invalid
++    cmp word ptr [rsp+112],2
++    jne value_invalid
++    cmp qword ptr [rsp+136],0
++    je endpoint_ip
++    movzx eax,word ptr [rsp+114]
++    rol ax,8
++    jmp value_success
++endpoint_ip:
++    mov eax,[rsp+116]
++    bswap eax
++    jmp value_success
++
++/* token, pointer, count, 1=send/0=receive. Allocator checks tested
++   in Windows STL smoke tests, not duplicated by this fixture. */
++.globl mirror_io
++mirror_io:
++    sub rsp,152
++    mov [rsp+112],rsi
++    mov [rsp+120],rdx
++    mov [rsp+128],rcx
++    mov rcx,rdi
++    call lookup
++    test rax,rax
++    jz value_invalid
++    mov rcx,[rax+8]
++    mov rdx,[rsp+112]
++    mov r8,[rsp+120]
++    xor r9d,r9d
++    cmp qword ptr [rsp+128],0
++    je io_receive
++    call fake_send
++    jmp io_check
++io_receive:
++    call fake_recv
++io_check:
++    test eax,eax
++    js value_failed
++value_success:
++    xor edx,edx
++    mov [rip+last_error],edx
++    mov eax,eax
++    add rsp,152
++    ret
++value_failed:
++    call fake_error
++    mov [rip+last_error],eax
++value_invalid:
++    mov rax,-1
++    add rsp,152
++    ret
++
++.globl mirror_close
++mirror_close:
++    sub rsp,152
++    mov rcx,rdi
++    call lookup
++    test rax,rax
++    jz bool_invalid
++    mov [rsp+112],rax
++    mov rcx,[rax+8]
++    call fake_close
++    test eax,eax
++    jne bool_failed
++    mov rcx,[rsp+112]
++    mov qword ptr [rcx],0
++    mov qword ptr [rcx+8],0
++    dec qword ptr [rip+live]
++bool_result:
++    test eax,eax
++    jne bool_failed
++    xor edx,edx
++    mov [rip+last_error],edx
++    mov eax,1
++    add rsp,152
++    ret
++bool_failed:
++    call fake_error
++    mov [rip+last_error],eax
++bool_invalid:
++    xor eax,eax
++    add rsp,152
++    ret
++
++.globl mirror_count
++mirror_count:
++    mov rax,[rip+live]
++    ret
++.globl mirror_error
++mirror_error:
++    mov eax,[rip+last_error]
++    ret
++
++.bss
++.align 16
++sequence: .zero 8
++live: .zero 8
++last_error: .zero 8
++table: .zero 1024
++.section .note.GNU-stack,"",@progbits
+diff --git a/tests/NativeTcpAbiFixture.c b/tests/NativeTcpAbiFixture.c
+new file mode 100644
+index 0000000..3663b6a
+--- /dev/null
++++ b/tests/NativeTcpAbiFixture.c
+@@ -0,0 +1,148 @@
++/* Native host integration of the Win64 argument/return mirror.
++   This uses POSIX loopback sockets via ms_abi shims, not Windows or STL. */
++#define _GNU_SOURCE
++#include <arpa/inet.h>
++#include <assert.h>
++#include <errno.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <unistd.h>
++#define ABI __attribute__((ms_abi))
++#define TAG UINT64_C(0x1234567800000000)
++#define IP UINT32_C(0x7f000001)
++extern uint64_t mirror_open(void), mirror_accept(uint64_t), mirror_count(void);
++extern int mirror_address(uint64_t,uint32_t,uint16_t,int);
++extern int mirror_control(uint64_t,uint32_t,int), mirror_timeout(uint64_t,uint32_t,int);
++extern int64_t mirror_endpoint(uint64_t,int,int), mirror_io(uint64_t,void*,uint32_t,int);
++extern int mirror_close(uint64_t), mirror_error(void);
++
++static int zero_fd=-1, zero_used, fail_open, fail_close;
++static uint64_t wrap(int fd) {
++    if (fd<0) return UINT64_MAX;
++    if (!zero_used) { zero_used=1; zero_fd=fd; return 0; }
++    return TAG | (uint32_t)fd;
++}
++static int fdof(uint64_t handle) {
++    if (!handle) { assert(zero_fd>=0); return zero_fd; }
++    assert((handle & UINT64_C(0xffffffff00000000))==TAG);
++    return (int)(uint32_t)handle;
++}
++ABI uint64_t fake_open(int family,int kind,int protocol,void *info,uint32_t group,uint32_t flags) {
++    assert(family==2 && kind==1 && protocol==6 && !info && !group && flags==0x80);
++    if (fail_open) { errno=EMFILE; return UINT64_MAX; }
++    return wrap(socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,IPPROTO_TCP));
++}
++ABI uint64_t fake_accept(uint64_t s, void *addr,void *len) {
++    assert(!addr && !len);
++    return wrap(accept4(fdof(s),NULL,NULL,SOCK_CLOEXEC));
++}
++static void checkaddr(const struct sockaddr_in *addr,int len) {
++    assert(sizeof(*addr)==16 && len==16 && addr->sin_family==AF_INET);
++    assert(ntohl(addr->sin_addr.s_addr)==IP);
++    for (int i=0;i<8;i++) assert(!addr->sin_zero[i]);
++}
++ABI int fake_bind(uint64_t s,const struct sockaddr_in *addr,int len) {
++    checkaddr(addr,len);
++    return bind(fdof(s),(const struct sockaddr*)addr,(socklen_t)len);
++}
++ABI int fake_connect(uint64_t s,const struct sockaddr_in *addr,int len) {
++    checkaddr(addr,len);
++    return connect(fdof(s),(const struct sockaddr*)addr,(socklen_t)len);
++}
++ABI int fake_listen(uint64_t s,int backlog) {
++    assert(backlog==4);
++    return listen(fdof(s),backlog);
++}
++ABI int fake_shutdown(uint64_t s,int direction) {
++    assert(direction==1);
++    return shutdown(fdof(s),direction);
++}
++ABI int fake_setopt(uint64_t s,int level,int opt,const uint32_t *value,int len) {
++    assert(level==0xffff && len==4 && (opt==0x1005 || opt==0x1006));
++    struct timeval t={*value/1000,(*value%1000)*1000};
++    return setsockopt(fdof(s),SOL_SOCKET,opt==0x1005?SO_SNDTIMEO:SO_RCVTIMEO,&t,sizeof(t));
++}
++ABI int fake_local(uint64_t s,struct sockaddr_in *addr,uint32_t *len) {
++    assert(*len==16);
++    return getsockname(fdof(s),(struct sockaddr*)addr,len);
++}
++ABI int fake_peer(uint64_t s,struct sockaddr_in *addr,uint32_t *len) {
++    assert(*len==16);
++    return getpeername(fdof(s),(struct sockaddr*)addr,len);
++}
++ABI int fake_send(uint64_t s,const void *p,int count,int flags) {
++    assert(flags==0 && count>0);
++    return (int)send(fdof(s),p,(size_t)count,MSG_NOSIGNAL);
++}
++ABI int fake_recv(uint64_t s,void *p,int count,int flags) {
++    assert(flags==0 && count>0);
++    return (int)recv(fdof(s),p,(size_t)count,0);
++}
++ABI int fake_close(uint64_t s) {
++    if (fail_close) { errno=EIO; return -1; }
++    int r=close(fdof(s));
++    if (!r && !s) zero_fd=-1;
++    return r;
++}
++ABI int fake_error(void) { return errno; }
++
++int main(void) {
++    assert(!mirror_count());
++    fail_open=1;
++    assert(!mirror_open() && mirror_error()==EMFILE && mirror_count()==0);
++    fail_open=0;
++    uint64_t server=mirror_open();
++    assert(server==UINT64_C(0xc000000000000001) && !mirror_error());
++    assert(mirror_address(server,IP,0,0) && mirror_control(server,4,0));
++    int64_t port=mirror_endpoint(server,0,1);
++    assert(port>0 && port<=65535 && mirror_endpoint(server,0,0)==IP);
++    uint64_t client=mirror_open();
++    assert(client>server && mirror_endpoint(client,1,1)==-1 && mirror_error()!=0);
++    assert(mirror_address(client,IP,(uint16_t)port,1) && !mirror_error());
++    uint64_t peer=mirror_accept(server);
++    assert(peer>client && mirror_count()==3);
++    assert(mirror_endpoint(client,1,1)==port && mirror_endpoint(peer,1,0)==IP);
++    assert(mirror_endpoint(peer,1,1)==mirror_endpoint(client,0,1));
++    assert(mirror_timeout(client,1000,0) && mirror_timeout(peer,50,1));
++    unsigned char a[256], b[256];
++    for (unsigned i=0;i<sizeof(a);i++) a[i]=(unsigned char)i;
++    size_t sent=0, received=0;
++    while (sent<sizeof(a)) {
++        int64_t n=mirror_io(client,a+sent,(uint32_t)(sizeof(a)-sent),1);
++        assert(n>0);
++        sent+=(size_t)n;
++    }
++    while (received<sizeof(b)) {
++        int64_t n=mirror_io(peer,b+received,(uint32_t)(sizeof(b)-received),0);
++        assert(n>0);
++        received+=(size_t)n;
++    }
++    assert(!memcmp(a,b,sizeof(a)));
++    assert(mirror_io(peer,b,1,0)==-1 && mirror_error()!=0);
++    assert(mirror_control(client,1,1) && mirror_io(peer,b,1,0)==0 && !mirror_error());
++    fail_close=1;
++    assert(!mirror_close(peer) && mirror_count()==3 && mirror_error()==EIO);
++    fail_close=0;
++    assert(mirror_close(peer) && !mirror_error() && !mirror_close(peer));
++    assert(mirror_close(client) && mirror_close(server) && mirror_count()==0);
++    uint64_t slots[64], last=peer;
++    for (int i=0;i<64;i++) {
++        slots[i]=mirror_open();
++        assert(slots[i]>last);
++        last=slots[i];
++    }
++    assert(mirror_count()==64 && !mirror_open());
++    for (int i=0;i<64;i++) {
++        assert(mirror_close(slots[i]) && mirror_endpoint(slots[i],0,0)==-1);
++        uint64_t r=mirror_open();
++        assert(r>last);
++        last=r;
++        assert(mirror_close(r));
++    }
++    assert(!mirror_count() && !mirror_close(UINT64_C(0x8000000000000001)));
++    puts("PASS TCP ABI mirror: 256 binary bytes, byte order, full/zero handles, 5/6 argument calls, timeout, EOF, errors and 64 slots");
++    return 0;
++}
+diff --git a/tests/NativeTcpLoopback.expected.txt b/tests/NativeTcpLoopback.expected.txt
+new file mode 100644
+index 0000000..573ff30
+--- /dev/null
++++ b/tests/NativeTcpLoopback.expected.txt
+@@ -0,0 +1,30 @@
++2130706433
++4294967295
++1
++1
++1
++1
++2130706433
++1
++1
++3
++1
++1
++2130706433
++2130706433
++1
++1
++1
++1
++165
++1
++1
++42
++1
++0
++0
++1
++2
++2
++0
++0
+diff --git a/tests/NativeTcpLoopback.stl b/tests/NativeTcpLoopback.stl
+new file mode 100644
+index 0000000..8653a09
+--- /dev/null
++++ b/tests/NativeTcpLoopback.stl
+@@ -0,0 +1,41 @@
++// Single process, two independent endpoints. All traffic is loopback-only.
++ip = ipv4(127 0 0 1)
++writeln ip
++writeln ipv4(255 255 255 255)
++server = tcpOpen()
++writeln server > uint64 13835058055282163712
++writeln tcpBind(server ip 0)
++writeln tcpListen(server 4)
++port = tcpLocalPort(server)
++writeln port > int32 0
++writeln tcpLocalAddress(server)
++client = tcpOpen()
++writeln tcpConnect(client ip port)
++peer = tcpAccept(server)
++writeln peer != uint64 0
++writeln tcpCount()
++writeln tcpPeerPort(client) == port
++writeln tcpPeerPort(peer) == tcpLocalPort(client)
++writeln tcpPeerAddress(client)
++writeln tcpLocalAddress(peer)
++writeln tcpSetReceiveTimeout(peer 1000)
++writeln tcpSetSendTimeout(client 1000)
++p = memAlloc(4)
++memStore8(p uint8 165)
++writeln tcpSend(client p 1)
++q = memSlice(p 1 1)
++writeln tcpReceive(peer q 1)
++writeln memLoad8(q)
++memStore8(q uint8 42)
++writeln tcpSend(peer q 1)
++writeln tcpReceive(client p 1)
++writeln memLoad8(p)
++writeln tcpShutdown(client 1)
++writeln tcpReceive(peer q 1)
++writeln tcpError()
++writeln tcpClose(peer)
++writeln tcpCount()
++writeln tcpCloseAll()
++writeln tcpCount()
++memFree(p)
++writeln memLiveCount()
+diff --git a/tests/NativeTcpSmoke.ps1 b/tests/NativeTcpSmoke.ps1
+new file mode 100644
+index 0000000..74b2cba
+--- /dev/null
++++ b/tests/NativeTcpSmoke.ps1
+@@ -0,0 +1,98 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-native-tcp-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $compile.Invoke($null,[object[]]@($source,$exe,$root,$null)) | Out-Null
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(30000)) { throw 'Native TCP test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = $out.Result.Trim() -replace "`r`n","`n"
++        if ($p.ExitCode -ne $exitCode -or ($exitCode -eq 0 -and $actual -cne $expected) -or
++            ($exitCode -ne 0 -and !$actual.Contains($expected))) {
++            throw "Expected exit=$exitCode, output=$expected; got exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++function Test-Rejected([string]$bad) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $failed = $false
++    try { $compile.Invoke($null,[object[]]@($bad,$exe,$root,$null)) | Out-Null }
++    catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++        $failed = $true
++    }
++    if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
++}
++
++try {
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeTcpLoopback.stl')
++    $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeTcpLoopback.expected.txt')).Trim() -replace "`r`n","`n"
++    Test-Run $source $expected
++    Write-Host 'PASS loopback client/server, ephemeral port, endpoint byte order, tracked buffers and EOF'
++
++    # Winsock errors are recoverable, cached, and cleared by a successful socket operation.
++    Test-Run 's=tcpOpen() writeln tcpPeerPort(s) writeln tcpError()>int32 0 writeln tcpPeerAddress(s) writeln tcpError()>int32 0 writeln tcpCount() writeln tcpClose(s) writeln tcpError()' "-1`n1`n-1`n1`n1`n1`n0"
++    Test-Run 's=tcpOpen() p=memAlloc(1) writeln tcpReceive(s p 1) writeln tcpError()>int32 0 memFree(p) tcpClose(s)' "-1`n1"
++    Test-Run 's=tcpOpen() tcpBind(s ipv4(127 0 0 1) 0) tcpListen(s 1) c=tcpOpen() tcpConnect(c ipv4(127 0 0 1) tcpLocalPort(s)) a=tcpAccept(s) tcpSetReceiveTimeout(a 50) p=memAlloc(1) writeln tcpReceive(a p 1) writeln tcpError()>int32 0 memFree(p)' "-1`n1"
++    Test-Run 'i=0 while i<64 { tcpOpen() i=i+1 } writeln tcpCount() writeln tcpCloseAll() writeln tcpCount()' "64`n64`n0"
++    Test-Run 'a=tcpOpen() tcpClose(a) b=tcpOpen() writeln a!=b writeln tcpCount()' "1`n1"
++    Test-Run 'i=0 while i<65 { tcpOpen() i=i+1 }' 'limit of 64 live sockets' 2
++    Test-Run 'a=tcpOpen() tcpClose(a) b=tcpOpen() tcpClose(a)' 'invalid or closed token' 2
++    Test-Run 'tcpClose(0)' 'invalid or closed token' 2
++    Test-Run 'a=eventCreate(1 0) tcpClose(a)' 'invalid or closed token' 2
++    Test-Run 's=tcpOpen() syncPoll(s)' 'invalid or closed token' 2
++    Test-Run 's=tcpOpen() p=memAlloc(1) tcpSend(s p 2)' 'range exceeds allocation' 2
++    Test-Run 's=tcpOpen() p=memAlloc(1) memFree(p) tcpReceive(s p 1)' 'address not in a live STL allocation' 2
++    Test-Run 's=tcpOpen() p=memAlloc(1) tcpSend(s p 0)' 'transfer length must be positive' 2
++    Test-Run 's=tcpOpen() p=memAlloc(1) tcpReceive(s p uint32 2147483648)' 'transfer length exceeds INT_MAX' 2
++    Test-Run 's=tcpOpen() tcpListen(s 0)' 'backlog must be positive' 2
++    Test-Run 's=tcpOpen() tcpListen(s uint32 2147483648)' 'backlog exceeds INT_MAX' 2
++    Test-Run 's=tcpOpen() tcpShutdown(s 3)' 'invalid direction' 2
++    Test-Run 's=tcpOpen() tcpBind(s 0 uint32 65536)' 'integer overflow' 2
++    Test-Run 'ipv4(uint16 256 0 0 1)' 'integer overflow' 2
++    Write-Host 'PASS recoverable error cache, timeout, cleanup, capacity, stale tokens and range checks'
++
++    foreach ($bad in @(
++        'ipv4(1 2 3)', 'tcpOpen(1)', 'tcpBind(1 2)', 'tcpConnect(1 2 3 4)', 'tcpError(1)',
++        'tcpListen(1)', 'tcpAccept()', 'tcpSend(1 2)', 'tcpReceive(1 2 3 4)',
++        'tcpShutdown(1)', 'tcpLocalAddress()', 'tcpSetReceiveTimeout(1)', 'tcpSetSendTimeout(1 "x")',
++        'tcpConnect(1 "localhost" 80)', 'tcpCloseAll(1)',
++        'function bad() { tcpOpen() return uint64 1 } threadStart("bad")',
++        'function bad(x) { tcpClose(x) return x } threadStart("bad" 1)',
++        'function tcpOpen() { return uint64 1 }',
++        'extern("tcpSend" "kernel32.dll" "GetTickCount64" "uint64")'
++    )) { Test-Rejected $bad }
++    foreach ($snippet in @('tcpOpen()', 'tcpCount()', 'ipv4(127 0 0 1)')) {
++        $result = $service.GetType().GetMethod('Execute').Invoke($service,[object[]]@($snippet,$root,'<main>',$false))
++        if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
++            throw "Interpreter accepted a Native-only TCP intrinsic: $snippet"
++        }
++    }
++    Write-Host 'PASS compile-time restrictions and interpreter rejection'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }
+diff --git a/tests/RunNativeValidation.ps1 b/tests/RunNativeValidation.ps1
+index 6a77f0b..e45f0b1 100644
+--- a/tests/RunNativeValidation.ps1
++++ b/tests/RunNativeValidation.ps1
+@@ -68,6 +68,7 @@ try {
+     $results += Invoke-Suite 'atomic-words' (Join-Path $PSScriptRoot 'NativeAtomicWordsSmoke.ps1') ''
+     $results += Invoke-Suite 'native-threads' (Join-Path $PSScriptRoot 'NativeThreadsSmoke.ps1') ''
+     $results += Invoke-Suite 'native-sync' (Join-Path $PSScriptRoot 'NativeSyncSmoke.ps1') ''
++    $results += Invoke-Suite 'native-tcp' (Join-Path $PSScriptRoot 'NativeTcpSmoke.ps1') ''
+     if ($AggregateFixture) {
+         $fixture = (Resolve-Path -LiteralPath $AggregateFixture).Path
+         $results += Invoke-Suite 'aggregate-abi' (Join-Path $PSScriptRoot 'NativeAggregateABISmoke.ps1') (' -FixtureDll "' + $fixture + '"')

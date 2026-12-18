@@ -30,8 +30,7 @@ namespace STL.Expressions
             }
             if (operation == '~')
             {
-                if (value is SizedNumber) throw SizedTypes.Error("Typed bitwise operations are not implemented yet.");
-                return new DoubleValue(~value.ToInt());
+                return SizedTypes.BitwiseNot(value);
             }
             return value;
         }

@@ -1,0 +1,6 @@
+a = int8 10
+a = int64 5000000
+writeln a
+b = int32 5000000
+b += int8 100
+writeln b

@@ -277,6 +277,105 @@ namespace STL.LIb
             return "int" + (unsigned < 8 ? 8 : unsigned * 2);
         }
         private static bool IsNumber(Value v) { return v is SizedNumber || v is DoubleValue; }
+        internal static Value PointerAlign(Value address, Value alignment, bool up)
+        {
+            decimal addressValue, alignmentValue; string ignored;
+            if (!TryInteger(address, out addressValue, out ignored) ||
+                !TryInteger(alignment, out alignmentValue, out ignored))
+                throw Error("Pointer alignment requires integral operands.");
+            IntegerValue("uint64", addressValue);
+            IntegerValue("uint64", alignmentValue);
+            ulong value = (ulong)addressValue, align = (ulong)alignmentValue;
+            if (align == 0 || (align & (align - 1)) != 0)
+                throw Error("Alignment must be a nonzero power of two.");
+            ulong mask = align - 1;
+            if (up)
+            {
+                if (value > ulong.MaxValue - mask) throw Error("Pointer alignment overflow.");
+                value += mask;
+            }
+            return IntegerValue("uint64", (decimal)(value & ~mask));
+        }
+
+        internal static bool IsBitwise(string op)
+        {
+            return op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>";
+        }
+
+        private static ulong RawBits(decimal n)
+        {
+            return n < 0 ? unchecked((ulong)(long)n) : (ulong)n;
+        }
+
+        private static Value FromBits(string kind, ulong raw)
+        {
+            int width = Bits(kind);
+            if (width < 64) raw &= (1UL << width) - 1;
+            decimal n = raw;
+            if (!IsUnsigned(kind) && (raw & (1UL << (width - 1))) != 0)
+                n -= Pow2(width);
+            return IntegerValue(kind, n);
+        }
+
+        // Keep the historical int32 behavior only when neither operand is typed.
+        internal static Value Bitwise(string op, Value left, Value right)
+        {
+            if (!(left is SizedNumber) && !(right is SizedNumber))
+            {
+                int a = left.ToInt(), b = right.ToInt();
+                switch (op)
+                {
+                    case "&": return new DoubleValue(a & b);
+                    case "|": return new DoubleValue(a | b);
+                    case "^": return new DoubleValue(a ^ b);
+                    case "<<": return new DoubleValue(a << b);
+                    case ">>": return new DoubleValue(a >> b);
+                    default: throw Error("Unknown bitwise operator.");
+                }
+            }
+
+            decimal x, y; string xKind, yKind;
+            if (!TryInteger(left, out x, out xKind) || !TryInteger(right, out y, out yKind))
+                throw Error("Bitwise operations require integral operands.");
+            // Native treats an untyped operand as signed int64 in typed expressions.
+            if (left is DoubleValue) xKind = "int64";
+            if (right is DoubleValue) yKind = "int64";
+
+            if (op == "<<" || op == ">>")
+            {
+                IntegerValue(xKind, x);
+                int width = Bits(xKind);
+                if (y < 0 || y >= width) throw Error("Shift count outside operand width.");
+                int count = (int)y;
+                ulong raw = RawBits(x);
+                if (op == "<<") return FromBits(xKind, raw << count);
+                return FromBits(xKind, IsUnsigned(xKind) ? raw >> count :
+                    unchecked((ulong)((long)raw >> count)));
+            }
+
+            if ((xKind == "uint64" && !IsUnsigned(yKind)) ||
+                (yKind == "uint64" && !IsUnsigned(xKind)))
+                throw Error("Mixing uint64 with signed integers requires an explicit conversion.");
+            string kind = PromoteInteger(xKind, yKind);
+            IntegerValue(kind, x); IntegerValue(kind, y);
+            ulong aBits = RawBits(x), bBits = RawBits(y);
+            switch (op)
+            {
+                case "&": return FromBits(kind, aBits & bBits);
+                case "|": return FromBits(kind, aBits | bBits);
+                case "^": return FromBits(kind, aBits ^ bBits);
+                default: throw Error("Unknown bitwise operator.");
+            }
+        }
+
+        internal static Value BitwiseNot(Value value)
+        {
+            var number = value as SizedNumber;
+            if (number == null) return new DoubleValue(~value.ToInt());
+            if (!number.IsInteger) throw Error("Bitwise operations require integers.");
+            return FromBits(number.Kind, ~RawBits(number.Integer));
+        }
+
         internal static bool TryArithmetic(string op, Value left, Value right, out Value result)
         {
             result = null;
@@ -297,7 +396,7 @@ namespace STL.LIb
                         case "/":
                             if (b == 0) throw Error("Division by zero.");
                             n = (a - a % b) / b; break;
-                        default: throw Error("Typed integer bitwise operations are not implemented yet.");
+                        default: throw Error("Unknown typed arithmetic operator " + op + ".");
                     }
                     result = IntegerValue(kind, n);
                     return true;

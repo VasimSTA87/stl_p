@@ -1,0 +1,111 @@
+// Exact integer bytes, independent copies, and function result inference.
+a = newArray(uint64 18446744073709551615 uint64 #FEDCBA9876543210)
+writeln arrayByteSize(a)
+p = arrayToMem(a)
+writeln memLoad64(p)
+writeln memLoad64(ptrIndex(p 1 8))
+
+function restore(address) {
+    return memToArray(address 16 2 uint64 0)
+}
+b = restore(p)
+writeln b[0]
+writeln b[1]
+arrSet(a 0 uint64 7)
+writeln memLoad64(p)
+memStore64(p uint64 9)
+writeln b[0]
+
+q = memAlloc(24)
+memFill(q 170 24)
+writeln arrayWriteMem(b q 24)
+writeln memLoad64(q)
+writeln memLoad8(ptrIndex(q 2 8))
+
+// Binary serialization: payload is not a native object header.
+f = binOpen("array13.bin" "wb")
+writeln binWrite(f q 16)
+binClose(f)
+memFill(q 0 16)
+f = binOpen("array13.bin" "rb")
+writeln binRead(f q 16)
+binClose(f)
+c = memToArray(q 16 2 uint64 0)
+writeln c[1]
+memFree(q)
+memFree(p)
+
+// Signed, unsigned, and bit-packed integer representations.
+s8 = newArray(int8 -128 int8 127)
+p = arrayToMem(s8)
+writeln arrayByteSize(s8)
+r8 = memToArray(p 2 2 int8 0)
+writeln r8[0]
+writeln r8[1]
+memFree(p)
+s16 = newArray(int16 -32768 int16 32767)
+p = arrayToMem(s16)
+writeln arrayByteSize(s16)
+r16 = memToArray(p 4 2 int16 0)
+writeln r16[0]
+memFree(p)
+s32 = newArray(int32 -2147483648 int32 2147483647)
+p = arrayToMem(s32)
+writeln arrayByteSize(s32)
+r32 = memToArray(p 8 2 int32 0)
+writeln r32[0]
+memFree(p)
+s64 = newArray(int64 -9223372036854775808 int64 9223372036854775807)
+p = arrayToMem(s64)
+writeln arrayByteSize(s64)
+r64 = memToArray(p 16 2 int64 0)
+writeln r64[0]
+writeln r64[1]
+memFree(p)
+
+u8 = newArray(uint8 0 uint8 255)
+p = arrayToMem(u8)
+u8copy = memToArray(p 2 2 uint8 0)
+writeln u8copy[1]
+memFree(p)
+u16 = newArray(uint16 0 uint16 65535)
+p = arrayToMem(u16)
+u16copy = memToArray(p 4 2 uint16 0)
+writeln u16copy[1]
+memFree(p)
+u32 = newArray(uint32 0 uint32 4294967295)
+p = arrayToMem(u32)
+u32copy = memToArray(p 8 2 uint32 0)
+writeln u32copy[1]
+memFree(p)
+
+bits = newArray(uint1 1 0 1 0 1 0 1 0 1 1)
+writeln arrayByteSize(bits)
+p = arrayToMem(bits)
+writeln memLoad8(p)
+writeln memLoad8(ptrIndex(p 1 1))
+memStore8(ptrIndex(p 1 1) 255)
+bitsCopy = memToArray(p 2 10 uint1 0)
+writeln bitsCopy[8]
+writeln bitsCopy[9]
+writeln arrayWriteMem(bitsCopy p 2)
+writeln memLoad8(ptrIndex(p 1 1))
+memFree(p)
+
+// A rank-one row can be serialized, but a noncontiguous matrix cannot.
+m = newNDArray(2 3 uint8 7)
+row = arrGetArray(m 1)
+writeln arrayByteSize(row)
+p = arrayToMem(row)
+writeln memLoad8(ptrIndex(p 2 1))
+memFree(p)
+
+// Two raw structures of 8 bytes each: two uint32 fields per record.
+p = memAlloc(16)
+record = ptrIndex(p 1 8)
+memStore32(record 123)
+memStore32(ptrIndex(record 1 4) 456)
+writeln memLoad32(ptrIndex(p 2 4))
+writeln memLoad32(ptrIndex(p 3 4))
+memFree(p)
+writeln ptrIndex(uint64 18446744073709551615 0 999)

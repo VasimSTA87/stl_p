@@ -1,0 +1,357 @@
+diff --git a/STL/Compiler/Native/PeWriter.cs b/STL/Compiler/Native/PeWriter.cs
+--- a/STL/Compiler/Native/PeWriter.cs
++++ b/STL/Compiler/Native/PeWriter.cs
+@@ -11,7 +11,7 @@
+     {
+         internal const int TextRva = 0x1000;
+         private const int ImportLookup = 64;
+-        private const int KernelLookup = 272;
++        private const int KernelLookup = 200;
+         internal const int PrintfIat = 368;
+         internal const int ExitIat = 376;
+         internal const int CallocIat = 384;
+@@ -26,29 +26,27 @@
+         internal const int StrtodIat = 456;
+         internal const int GetcharIat = 464;
+         internal const int FflushIat = 472;
+-        internal const int WfopenIat = 480;
+-        internal const int FcloseIat = 488;
+-        internal const int FseekIat = 496;
+-        internal const int FtellIat = 504;
+-        internal const int FreadIat = 512;
+-        internal const int FwriteIat = 520;
+-        internal const int MemmoveIat = 528;
+-        internal const int ReallocIat = 536;
+-        internal const int FerrorIat = 544;
+-        internal const int Fseek64Iat = 552;
+-        internal const int Ftell64Iat = 560;
+-        internal const int MultiByteToWideCharIat = 576;
+-        internal const int GetFileAttributesWIat = 584;
+-        internal const int CopyFileWIat = 592;
+-        internal const int MoveFileWIat = 600;
+-        internal const int DeleteFileWIat = 608;
+-        internal const int GetLastErrorIat = 616;
+-        internal const int GetTickCount64Iat = 624;
+-        internal const int GetCurrentProcessIdIat = 632;
+-        internal const int GetCurrentThreadIdIat = 640;
+-        internal const int SleepIat = 648;
+-        internal const int WideCharToMultiByteIat = 656;
+-        internal const int IatSize = 304;
++        internal const int MemmoveIat = 480;
++        internal const int ReallocIat = 488;
++        internal const int MultiByteToWideCharIat = 504;
++        internal const int GetFileAttributesWIat = 512;
++        internal const int CopyFileWIat = 520;
++        internal const int MoveFileWIat = 528;
++        internal const int DeleteFileWIat = 536;
++        internal const int GetLastErrorIat = 544;
++        internal const int GetTickCount64Iat = 552;
++        internal const int GetCurrentProcessIdIat = 560;
++        internal const int GetCurrentThreadIdIat = 568;
++        internal const int SleepIat = 576;
++        internal const int WideCharToMultiByteIat = 584;
++        internal const int CreateFileWIat = 592;
++        internal const int CloseHandleIat = 600;
++        internal const int SetFilePointerExIat = 608;
++        internal const int GetFileSizeExIat = 616;
++        internal const int ReadFileIat = 624;
++        internal const int WriteFileIat = 632;
++        internal const int FlushFileBuffersIat = 640;
++        internal const int IatSize = 288;
+         private const int PrintfName = 672;
+         private const int ExitName = 704;
+         private const int CallocName = 736;
+@@ -63,12 +61,6 @@
+         private const int StrtodName = 1024;
+         private const int GetcharName = 1056;
+         private const int FflushName = 1088;
+-        private const int WfopenName = 1120;
+-        private const int FcloseName = 1152;
+-        private const int FseekName = 1184;
+-        private const int FtellName = 1216;
+-        private const int FreadName = 1248;
+-        private const int FwriteName = 1280;
+         private const int MemmoveName = 1312;
+         private const int MultiByteToWideCharName = 1344;
+         private const int GetFileAttributesWName = 1376;
+@@ -82,9 +74,6 @@
+         private const int SleepName = 1632;
+         private const int WideCharToMultiByteName = 1664;
+         private const int ReallocName = 1696;
+-        private const int FerrorName = 1728;
+-        private const int Fseek64Name = 1760;
+-        private const int Ftell64Name = 1792;
+         private const int DllName = 1824;
+         private const int KernelName = 1840;
+         internal const int Format = 1856;
+@@ -95,7 +84,14 @@
+         internal const int GcObjects = 1896;
+         internal const int GcLive = 1904;
+         internal const int GcBudget = 1912;
+-        internal const int DataSize = 1920;
++        private const int CreateFileWName = 1920;
++        private const int CloseHandleName = 1952;
++        private const int SetFilePointerExName = 1984;
++        private const int GetFileSizeExName = 2016;
++        private const int ReadFileName = 2048;
++        private const int WriteFileName = 2080;
++        private const int FlushFileBuffersName = 2112;
++        internal const int DataSize = 2144;
+         private const int FileAlignment = 0x200;
+         private const int SectionAlignment = 0x1000;
+         private const int HeadersSize = 0x200;
+@@ -209,19 +205,19 @@
+                 w.Write(rva + KernelName); w.Write(rva + MultiByteToWideCharIat);
+                 // Third descriptor is zero; lookup and IAT arrays have zero terminators.
+                 stream.Position = ImportLookup;
+-                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName, SinName, CosName, TanName, StrtodName, GetcharName, FflushName, WfopenName, FcloseName, FseekName, FtellName, FreadName, FwriteName, MemmoveName, ReallocName, FerrorName, Fseek64Name, Ftell64Name })
++                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName, SinName, CosName, TanName, StrtodName, GetcharName, FflushName, MemmoveName, ReallocName })
+                     w.Write((ulong)(rva + name));
+                 w.Write(0UL);
+                 stream.Position = KernelLookup;
+-                foreach (int name in new[] { MultiByteToWideCharName, GetFileAttributesWName, CopyFileWName, MoveFileWName, DeleteFileWName, GetLastErrorName, GetTickCount64Name, GetCurrentProcessIdName, GetCurrentThreadIdName, SleepName, WideCharToMultiByteName })
++                foreach (int name in new[] { MultiByteToWideCharName, GetFileAttributesWName, CopyFileWName, MoveFileWName, DeleteFileWName, GetLastErrorName, GetTickCount64Name, GetCurrentProcessIdName, GetCurrentThreadIdName, SleepName, WideCharToMultiByteName, CreateFileWName, CloseHandleName, SetFilePointerExName, GetFileSizeExName, ReadFileName, WriteFileName, FlushFileBuffersName })
+                     w.Write((ulong)(rva + name));
+                 w.Write(0UL);
+                 stream.Position = PrintfIat;
+-                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName, SinName, CosName, TanName, StrtodName, GetcharName, FflushName, WfopenName, FcloseName, FseekName, FtellName, FreadName, FwriteName, MemmoveName, ReallocName, FerrorName, Fseek64Name, Ftell64Name })
++                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName, SinName, CosName, TanName, StrtodName, GetcharName, FflushName, MemmoveName, ReallocName })
+                     w.Write((ulong)(rva + name));
+                 w.Write(0UL);
+                 stream.Position = MultiByteToWideCharIat;
+-                foreach (int name in new[] { MultiByteToWideCharName, GetFileAttributesWName, CopyFileWName, MoveFileWName, DeleteFileWName, GetLastErrorName, GetTickCount64Name, GetCurrentProcessIdName, GetCurrentThreadIdName, SleepName, WideCharToMultiByteName })
++                foreach (int name in new[] { MultiByteToWideCharName, GetFileAttributesWName, CopyFileWName, MoveFileWName, DeleteFileWName, GetLastErrorName, GetTickCount64Name, GetCurrentProcessIdName, GetCurrentThreadIdName, SleepName, WideCharToMultiByteName, CreateFileWName, CloseHandleName, SetFilePointerExName, GetFileSizeExName, ReadFileName, WriteFileName, FlushFileBuffersName })
+                     w.Write((ulong)(rva + name));
+                 w.Write(0UL);
+                 stream.Position = PrintfName; w.Write((ushort)0); AsciiZ(w, "printf");
+@@ -238,17 +234,8 @@
+                 stream.Position = StrtodName; w.Write((ushort)0); AsciiZ(w, "strtod");
+                 stream.Position = GetcharName; w.Write((ushort)0); AsciiZ(w, "getchar");
+                 stream.Position = FflushName; w.Write((ushort)0); AsciiZ(w, "fflush");
+-                stream.Position = WfopenName; w.Write((ushort)0); AsciiZ(w, "_wfopen");
+-                stream.Position = FcloseName; w.Write((ushort)0); AsciiZ(w, "fclose");
+-                stream.Position = FseekName; w.Write((ushort)0); AsciiZ(w, "fseek");
+-                stream.Position = FtellName; w.Write((ushort)0); AsciiZ(w, "ftell");
+-                stream.Position = FreadName; w.Write((ushort)0); AsciiZ(w, "fread");
+-                stream.Position = FwriteName; w.Write((ushort)0); AsciiZ(w, "fwrite");
+                 stream.Position = MemmoveName; w.Write((ushort)0); AsciiZ(w, "memmove");
+                 stream.Position = ReallocName; w.Write((ushort)0); AsciiZ(w, "realloc");
+-                stream.Position = FerrorName; w.Write((ushort)0); AsciiZ(w, "ferror");
+-                stream.Position = Fseek64Name; w.Write((ushort)0); AsciiZ(w, "_fseeki64");
+-                stream.Position = Ftell64Name; w.Write((ushort)0); AsciiZ(w, "_ftelli64");
+                 stream.Position = MultiByteToWideCharName; w.Write((ushort)0); AsciiZ(w, "MultiByteToWideChar");
+                 stream.Position = GetFileAttributesWName; w.Write((ushort)0); AsciiZ(w, "GetFileAttributesW");
+                 stream.Position = CopyFileWName; w.Write((ushort)0); AsciiZ(w, "CopyFileW");
+@@ -260,6 +247,13 @@
+                 stream.Position = GetCurrentThreadIdName; w.Write((ushort)0); AsciiZ(w, "GetCurrentThreadId");
+                 stream.Position = SleepName; w.Write((ushort)0); AsciiZ(w, "Sleep");
+                 stream.Position = WideCharToMultiByteName; w.Write((ushort)0); AsciiZ(w, "WideCharToMultiByte");
++                stream.Position = CreateFileWName; w.Write((ushort)0); AsciiZ(w, "CreateFileW");
++                stream.Position = CloseHandleName; w.Write((ushort)0); AsciiZ(w, "CloseHandle");
++                stream.Position = SetFilePointerExName; w.Write((ushort)0); AsciiZ(w, "SetFilePointerEx");
++                stream.Position = GetFileSizeExName; w.Write((ushort)0); AsciiZ(w, "GetFileSizeEx");
++                stream.Position = ReadFileName; w.Write((ushort)0); AsciiZ(w, "ReadFile");
++                stream.Position = WriteFileName; w.Write((ushort)0); AsciiZ(w, "WriteFile");
++                stream.Position = FlushFileBuffersName; w.Write((ushort)0); AsciiZ(w, "FlushFileBuffers");
+                 stream.Position = DllName; AsciiZ(w, "msvcrt.dll");
+                 stream.Position = KernelName; AsciiZ(w, "kernel32.dll");
+                 stream.Position = Format; AsciiZ(w, "%.15g");
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -3300,29 +3300,60 @@
+             return wide;
+         }
+ 
+-        private void LoadWideMode(string mode)
+-        {
+-            if ((strings.Count & 1) != 0) strings.Add(0);
+-            int offset = checked(PeWriter.DataSize + strings.Count);
+-            strings.AddRange(Encoding.Unicode.GetBytes(mode + "\0"));
+-            Emit(0x48, 0x8D, 0x15); DataReference(offset); // lea rdx, mode
+-        }
+-
+         private int OpenFile(int widePath, string mode)
+         {
+-            LoadPointerRcx(widePath); LoadWideMode(mode);
+-            CallImport(PeWriter.WfopenIat); CheckRaxNonzero("cannot open file");
+-            return SaveRax();
++            bool append = mode.StartsWith("a", StringComparison.Ordinal);
++            bool update = mode.Contains("+");
++            uint access = mode.StartsWith("r", StringComparison.Ordinal) ? 0x80000000u : 0x40000000u;
++            if (update) access = 0xC0000000u;
++            // Append-only access makes every write append, even after binSeek.
++            if (append) access = update ? 0x80000004u : 4u;
++            int disposition = append ? 4 : mode.StartsWith("w", StringComparison.Ordinal) ? 2 : 3;
++            LoadPointerRcx(widePath); Emit(0xBA); Int32(unchecked((int)access));
++            Emit(0x41, 0xB8); Int32(1); // FILE_SHARE_READ
++            Emit(0x45, 0x31, 0xC9); // security attributes = NULL
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(disposition);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(128);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x30); Int32(0);
++            CallImport(PeWriter.CreateFileWIat);
++            Emit(0x48, 0x83, 0xF8, 0xFF); RuntimeCheck(0x85, "cannot open file");
++            int file = SaveRax();
++            if (append)
++            {
++                LoadPointerRcx(file); Emit(0x31, 0xD2, 0x45, 0x31, 0xC0, 0x41, 0xB9); Int32(2);
++                CallImport(PeWriter.SetFilePointerExIat); CheckEaxNonzero("file seek failed");
++            }
++            return file;
+         }
+ 
+         private void CloseFile(int file)
+         {
+-            LoadPointerRcx(file); CallImport(PeWriter.FcloseIat);
+-            CheckEaxZero("file close failed");
+-        }
+-
+-        // Raw buffers and FILE* handles are owned by the STL program. These
+-        // operations use the same CRT as memAlloc/memFree and existing text IO.
++            LoadPointerRcx(file); CallImport(PeWriter.CloseHandleIat);
++            CheckEaxNonzero("file close failed");
++        }
++
++        private int FileSize(int file)
++        {
++            int size = NewSlot();
++            LoadPointerRcx(file); Emit(0x48, 0x8D, 0x94, 0x24); Int32(size);
++            CallImport(PeWriter.GetFileSizeExIat); CheckEaxNonzero("file size unavailable");
++            return size;
++        }
++
++        private int TransferFile(int file, int buffer, int count, bool write)
++        {
++            int actual = NewSlot();
++            Emit(0x48, 0xC7, 0x84, 0x24); Int32(actual); Int32(0);
++            LoadPointerRcx(file); LoadPointerRdx(buffer); LoadR8(count);
++            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(actual);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0);
++            CallImport(write ? PeWriter.WriteFileIat : PeWriter.ReadFileIat);
++            CheckEaxNonzero(write ? "file write failed" : "file read failed");
++            LoadSlot(actual); ValueToRax();
++            if (write) CheckRaxEqualsSlot(count, "file short write");
++            return actual;
++        }
++
+         private void CheckBinaryBuffer(int buffer, int count, string operation)
+         {
+             LoadPointerRcx(buffer);
+@@ -3355,81 +3386,58 @@
+         public void BinaryFinish(int file, bool close)
+         {
+             LoadBinaryHandle(file, close ? "binClose" : "binFlush");
+-            CallImport(close ? PeWriter.FcloseIat : PeWriter.FflushIat);
+-            CheckEaxZero(close ? "binClose: file close failed" : "binFlush: file flush failed");
++            CallImport(close ? PeWriter.CloseHandleIat : PeWriter.FlushFileBuffersIat);
++            CheckEaxNonzero(close ? "binClose: file close failed" : "binFlush: file flush failed");
+             LoadInteger(1);
+         }
+ 
+         public void BinaryTell(int file)
+         {
++            int position = NewSlot();
+             LoadBinaryHandle(file, "binTell");
+-            CallImport(PeWriter.Ftell64Iat);
+-            Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x89, "binTell: file position unavailable");
+-            RaxToValue();
++            Emit(0x31, 0xD2, 0x4C, 0x8D, 0x84, 0x24); Int32(position);
++            Emit(0x41, 0xB9); Int32(1); // FILE_CURRENT
++            CallImport(PeWriter.SetFilePointerExIat); CheckEaxNonzero("binTell: file position unavailable");
++            LoadSlot(position);
+         }
+ 
+         public void BinarySeek(int file, int offset)
+         {
+-            ValueToRax();
+-            CompareRaxConstant(2);
++            ValueToRax(); CompareRaxConstant(2);
+             RuntimeCheck(0x86, "binSeek: origin must be 0, 1 or 2");
+-            Emit(0x49, 0x89, 0xC0); // mov r8,rax (origin)
+-            LoadBinaryHandle(file, "binSeek");
+-            LoadPointerRdx(offset); // signed 64-bit offset
+-            CallImport(PeWriter.Fseek64Iat);
+-            CheckEaxZero("binSeek: file seek failed");
+-            BinaryTell(file);
++            Emit(0x49, 0x89, 0xC1); // r9 = origin
++            int position = NewSlot();
++            LoadBinaryHandle(file, "binSeek"); LoadPointerRdx(offset);
++            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(position);
++            CallImport(PeWriter.SetFilePointerExIat); CheckEaxNonzero("binSeek: file seek failed");
++            LoadSlot(position);
+         }
+ 
+         public void BinarySize(int path)
+         {
+             int file = OpenFile(WidePath(path), "rb");
+-            LoadPointerRcx(file);
+-            Emit(0x31, 0xD2, 0x41, 0xB8); Int32(2); // SEEK_END
+-            CallImport(PeWriter.Fseek64Iat);
+-            CheckEaxZero("binSize: file seek failed");
+-            BinaryTell(file);
+-            int size = NewSlot(); StoreSlot(size);
+-            CloseFile(file);
+-            LoadSlot(size);
++            int size = FileSize(file); CloseFile(file); LoadSlot(size);
+         }
+ 
+         public void BinaryTransfer(int file, int buffer, bool write)
+         {
+             string operation = write ? "binWrite" : "binRead";
+-            ValueToRax();
+-            CompareRaxConstant(64UL * 1024 * 1024);
++            ValueToRax(); CompareRaxConstant(64UL * 1024 * 1024);
+             RuntimeCheck(0x86, operation + ": size exceeds 64 MiB");
+-            int count = SaveRax();
+-            CheckBinaryBuffer(buffer, count, operation);
+-            LoadBinaryHandle(file, operation);
+-            // fread/fwrite(buffer, 1, count, file): result is number of bytes.
+-            LoadPointerRcx(buffer); Emit(0xBA); Int32(1);
+-            LoadR8(count); LoadR9(file);
+-            CallImport(write ? PeWriter.FwriteIat : PeWriter.FreadIat);
+-            if (write) CheckRaxEqualsSlot(count, "binWrite: short write");
+-            int actual = SaveRax();
+-            LoadPointerRcx(file); CallImport(PeWriter.FerrorIat);
+-            CheckEaxZero(operation + ": file IO error");
+-            LoadSlot(actual);
++            int count = SaveRax(); CheckBinaryBuffer(buffer, count, operation);
++            LoadSlot(TransferFile(file, buffer, count, write));
+         }
+ 
+         public void FileRead(int path)
+         {
+             int file = OpenFile(WidePath(path), "rb");
+-            LoadPointerRcx(file); Emit(0x31, 0xD2, 0x41, 0xB8); Int32(2);
+-            CallImport(PeWriter.FseekIat); CheckEaxZero("file seek failed");
+-            LoadPointerRcx(file); CallImport(PeWriter.FtellIat);
+-            Emit(0x85, 0xC0); RuntimeCheck(0x89, "file size unavailable");
+-            Emit(0x3D); Int32(67108864); RuntimeCheck(0x86, "file exceeds 64 MiB");
+-            // ftell returns a 32-bit signed long in Windows; zero-extend.
+-            Emit(0x89, 0xC0); int size = SaveRax();
+-            LoadPointerRcx(file); Emit(0x31, 0xD2, 0x45, 0x31, 0xC0);
+-            CallImport(PeWriter.FseekIat); CheckEaxZero("file seek failed");
++            int size = FileSize(file);
++            LoadSlot(size); ValueToRax(); CompareRaxConstant(67108864);
++            RuntimeCheck(0x86, "file exceeds 64 MiB");
+             LoadPointerRcx(size); Emit(0x48, 0xFF, 0xC1);
+             AllocateString(); int buffer = SaveRax();
+-            LoadPointerRcx(buffer); Emit(0xBA); Int32(1);
+-            LoadR8(size); LoadR9(file); CallImport(PeWriter.FreadIat);
++            int actual = TransferFile(file, buffer, size, false);
++            LoadSlot(actual); ValueToRax();
+             CheckRaxEqualsSlot(size, "file read failed or file size changed");
+             CloseFile(file);
+             // Reject embedded NUL: native strings are NUL-terminated.
+@@ -3458,9 +3466,9 @@
+             {
+                 LoadPointerRcx(text); CallImport(PeWriter.StrlenIat);
+                 int count = SaveRax();
+-                LoadPointerRcx(text); Emit(0xBA); Int32(1);
+-                LoadR8(count); LoadR9(file); CallImport(PeWriter.FwriteIat);
+-                CheckRaxEqualsSlot(count, "file write failed");
++                LoadSlot(count); ValueToRax(); CompareRaxConstant(uint.MaxValue);
++                RuntimeCheck(0x86, "file write exceeds DWORD limit");
++                TransferFile(file, text, count, true);
+             }
+             CloseFile(file); LoadNumber(0);
+         }

@@ -1,0 +1,84 @@
+diff --git a/ROADMAP.md b/ROADMAP.md
+new file mode 100644
+index 0000000..33283b7
+--- /dev/null
++++ b/ROADMAP.md
+@@ -0,0 +1,32 @@
++# Дорожня карта STL (Super Text Language)
++Узгоджений напрям: 16.12.2026.
++
++## Мета
++Одна мова для прикладних програм, системного програмування, компілятора, завантажувачів, ядра ОС і драйверів. Простий синтаксис із мінімумом розділових знаків; високорівневий та машинний код в одній мові. Прямий доступ до регістрів і пам'яті має бути явним. Типи чисел зберігаються до явного перевизначення.
++
++## Один файл — повноцінне середовище
++Кінцевий дистрибутив для Windows — один STL.exe для відповідної архітектури. Він містить компілятор, інтерпретатор, стандартну бібліотеку, компонувальник, оптимізатор, редактор, налагоджувач, менеджер пакетів, документацію та засоби тестування. Базові можливості працюють офлайн без окремого встановлення .NET, GCC, LLVM, DLL STL, розширень чи бібліотек. Розмір другорядний. Системні API/DLL цільової ОС дозволені для звичайних програм; bare-metal має окремий профіль без ОС. Скомпільовані програми повинні мати режим виконання без STL.exe. Сторонні пакети можуть бути добровільними. Залежності під час збирання самого STL не тотожні залежностям кінцевого користувача.
++
++## Етапи
++| Версія | Зміст | Критерій завершення |
++|---|---|---|
++| 0.1 | Фундамент: нативний x64 PE, інтерпретатор, типізація, точні 64-бітні числа, функції, масиви, цикли, машинні блоки, регресійні тести | Чисте збирання і проходження всіх обов'язкових тестів Windows x64, специфікація базової мови |
++| 0.2 | Системне програмування: адреси, вказівники, ручна пам'ять, структури, побітові операції, низькорівневі інструкції | Перевірені правила розміщення даних, ABI, часу життя пам'яті та машинних операцій |
++| 0.3 | Прикладне програмування: файли, GUI, мережа, потоки, DLL/FFI, стандартна бібліотека | Основні прикладні функції доступні без окремого встановлення STL-бібліотек |
++| 0.4 | Універсальний компілятор: оптимізація, x86/x64/ARM64/RISC-V, Windows/Linux, PE/ELF/RAW, статичні та динамічні бібліотеки | Тестовані цільові профілі та формати, визначений ABI кожної платформи |
++| 0.5 | Самокомпіляція: компілятор STL мовою STL, власні компонувальник і runtime | Компілятор збирає наступне покоління компілятора без C#/.NET як обов'язкової залежності |
++| 0.6 | Інструментарій: редактор, debugger, пакети, тестування, профілювання, документація | Єдиний дистрибутив з усіма основними інструментами, перевірений офлайн |
++| 0.7 | Bare-metal: UEFI, завантажувач, драйвери, експериментальне ядро | Завантаження тестового ядра у віртуальній машині без сторонньої мови в коді ядра |
++| 1.0 | Стабільний стандарт, сумісність, самодостатня екосистема | Стабільні специфікація та інтерфейси; відтворювані релізи, повний регресійний набір |
++
++Етапи позначають цілі, а не підтверджений стан реалізації. Ранні можливості наступних етапів допустимі. Команди run/build/debug/test/edit/new/docs/update/version/help — запропонований майбутній інтерфейс, не гарантія наявності зараз.
++
++## Поточна робота: 0.1
++- [ ] Відтворюване збирання з чистого checkout, без приватних ключів розробника.
++- [ ] Єдиний запуск регресій нативного компілятора, машинних блоків та інтерпретатора/редактора; зафіксувати результати на Windows. Перший патч розширює tests/RunNativeValidation.ps1.
++- [ ] Усунути причини непридатних до запуску PE та перевірити системні імпорти, ABI, помилки й граничні значення.
++- [ ] Звірити типізацію, арифметику, функції, масиви та потоки керування між режимами.
++- [ ] Зафіксувати специфікацію синтаксису й посібник для автора мови; приклади без обов'язкових ком і крапок з комою.
++- [ ] Почати перехід до самодостатнього дистрибутива; наразі STL/STL.csproj використовує .NET Framework 4.7.2, WinForms і Costura/Fody.
++
++Правило релізу: не позначати можливість завершеною без перевірки; не ламати чинний синтаксис без документованого рішення. Патчі не замінюють повний стан вихідних файлів у Git.
+diff --git a/tests/RunNativeValidation.ps1 b/tests/RunNativeValidation.ps1
+index dd64bdf..20f0c32 100644
+--- a/tests/RunNativeValidation.ps1
++++ b/tests/RunNativeValidation.ps1
+@@ -12,6 +12,7 @@ if ($PSVersionTable.PSEdition -ne 'Desktop' -or -not [Environment]::Is64BitProce
+ }
+ $assembly = (Resolve-Path -LiteralPath $AssemblyPath).Path
+ if (-not (Test-Path -LiteralPath $assembly -PathType Leaf)) { throw 'STL assembly not found.' }
++if ([IO.Path]::GetExtension($assembly) -ine '.exe') { throw 'Pass the built STL.exe; editor worker tests require an executable.' }
+ $logRoot = [IO.Path]::GetFullPath($LogDirectory)
+ [IO.Directory]::CreateDirectory($logRoot) | Out-Null
+ $run = Join-Path $logRoot (Get-Date -Format 'yyyyMMdd-HHmmss-fff')
+@@ -23,12 +24,12 @@ foreach ($flag in $guiFlags) {
+     $oldFlags[$flag] = [Environment]::GetEnvironmentVariable($flag, 'Process')
+     [Environment]::SetEnvironmentVariable($flag, $(if ($DesktopGui) { '1' } else { '0' }), 'Process')
+ }
+-function Invoke-Suite([string]$name,[string]$script,[string]$extra) {
++function Invoke-Suite([string]$name,[string]$script,[string]$extra,[ValidateSet('AssemblyPath','Exe')][string]$pathParameter = 'AssemblyPath') {
+     $stdout = Join-Path $run ($name + '.stdout.txt')
+     $stderr = Join-Path $run ($name + '.stderr.txt')
+     # Windows filenames cannot contain quotation marks. Quote every path for
+     # Start-Process, whose ArgumentList is passed as one command-line string.
+-    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $script + '" -AssemblyPath "' + $assembly + '"' + $extra
++    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $script + '" -' + $pathParameter + ' "' + $assembly + '"' + $extra
+     $process = Start-Process -FilePath $ps -ArgumentList $arguments -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+     $timedOut = $false
+     try {
+@@ -40,7 +41,7 @@ function Invoke-Suite([string]$name,[string]$script,[string]$extra) {
+         }
+         $code = if ($timedOut) { -1 } else { $process.ExitCode }
+     } finally { $process.Dispose() }
+-    $passes = @(Get-Content -LiteralPath $stdout | Where-Object { $_ -match '^PASS ' }).Count
++    $passes = @(Get-Content -LiteralPath $stdout | Where-Object { $_ -match '^PASS(?:\s|:)' }).Count
+     $state = if ($timedOut) { 'TIMEOUT' } elseif ($code -eq 0 -and $passes -gt 0) { 'PASS' } else { 'FAIL' }
+     $record = [PSCustomObject]@{ Suite=$name; Status=$state; PassLines=$passes; ExitCode=$code; Stdout=$stdout; Stderr=$stderr }
+     Write-Host "$name : $state ($passes PASS lines)"
+@@ -53,6 +54,9 @@ function Invoke-Suite([string]$name,[string]$script,[string]$extra) {
+ $results = @()
+ try {
+     $results += Invoke-Suite 'native' (Join-Path $PSScriptRoot 'NativeCompilerSmoke.ps1') ''
++    $results += Invoke-Suite 'machine' (Join-Path $PSScriptRoot 'NativeMachineSmoke.ps1') ''
++    $results += Invoke-Suite 'editor-worker' (Join-Path $PSScriptRoot 'EditorWorkerSmoke.ps1') '' 'Exe'
++    $results += Invoke-Suite 'no-emulated-lowlevel' (Join-Path $PSScriptRoot 'NoEmulatedLowLevelSmoke.ps1') '' 'Exe'
+     if ($Managed) {
+         $bridge = (Resolve-Path -LiteralPath $BridgeDirectory).Path
+         foreach ($dll in @('stlmanaged.dll','ManagedDemo.dll')) {

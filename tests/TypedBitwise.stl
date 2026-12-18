@@ -1,0 +1,61 @@
+// Existing names and operators: legacy values still have int32 semantics.
+writeln band(15 6)
+writeln bor(8 3)
+writeln bxor(15 6)
+writeln bnot(0)
+writeln bshl(1 32)
+writeln bshr(-8 2)
+writeln 7 & 3
+
+// A typed value must never be converted through binary64 or int32.
+a = uint64 18446744073709551615
+mask = uint64 9223372036854775808
+writeln band(a mask)
+writeln bor(uint64 1 mask)
+writeln bxor(a mask)
+writeln bnot(a)
+writeln bshl(uint64 1 63)
+writeln bshr(mask 63)
+writeln a & mask
+writeln uint64 1 | mask
+writeln a ^ mask
+writeln ~a
+writeln uint64 1 << 63
+writeln mask >> 63
+
+// Width, signedness, wrapping and promotion.
+writeln bnot(uint1 0)
+writeln bnot(uint8 0)
+writeln bshl(uint8 128 1)
+writeln bshr(uint8 128 7)
+writeln bshr(int8 -128 7)
+writeln bshl(int8 64 1)
+writeln bnot(int8 -128)
+writeln band(int8 -1 uint8 128)
+writeln bnot(uint16 0)
+writeln bnot(uint32 0)
+writeln bnot(int64 0)
+
+typed = uint8 0
+typed = bnot(uint8 0)
+writeln typed
+
+function typedMask(n) {
+    return band(n uint64 9223372036854775808)
+}
+writeln typedMask(a)
+
+if 1 {
+    runtimeValue = uint8 128
+} else {
+    runtimeValue = uint16 128
+}
+writeln bshr(runtimeValue 7)
+
+// Alignment helpers return uint64 and never dereference the address.
+writeln ptrAlignDown(4099 4096)
+writeln ptrAlignUp(4099 4096)
+writeln ptrAlignUp(4096 4096)
+writeln ptrAlignDown(a uint64 4096)
+writeln ptrAlignUp(uint64 1 mask)
+writeln ptrAlignDown(a 1)

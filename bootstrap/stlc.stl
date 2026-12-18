@@ -1,0 +1,423 @@
+extern("crtOpen" "msvcrt.dll" "fopen" "handle" "utf8" "utf8")
+extern("crtGet" "msvcrt.dll" "fgetc" "i32" "handle")
+extern("crtPut" "msvcrt.dll" "fputc" "i32" "i32" "handle")
+extern("crtClose" "msvcrt.dll" "fclose" "i32" "handle")
+extern("crtError" "msvcrt.dll" "ferror" "i32" "handle")
+extern("crtExit" "msvcrt.dll" "exit" "void" "i32")
+extern("installFile" "kernel32.dll" "MoveFileExA" "i32" "utf8" "utf8" "u32")
+
+// STL bootstrap compiler 0.1. Input program.stl  output program.exe.
+// State s: 0 cursor  1 token  2 start  3 number  4 symbol count
+// 5 next output byte  6 source length  7 nesting  8 loop target
+// 9 break chain. Symbol start/length pairs begin at 16.
+// Tokens 256 number  257 name  258..264 keywords  300..305 comparisons.
+function fail(s msg) {
+    write "STL bootstrap error at byte "
+    write s[2]
+    write " - "
+    writeln msg
+    crtExit(1)
+    return 0
+}
+
+function letter(ch) {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+}
+
+function digit(ch) {
+    return ch >= 48 && ch <= 57
+}
+
+function keyword(key) {
+    if (key == 13542) { return 258 }
+    if (key == 213596645) { return 259 }
+    if (key == 32163657317) { return 260 }
+    if (key == 527312975656558) { return 261 }
+    if (key == 32184629861) { return 262 }
+    if (key == 26547417323) { return 263 }
+    return 257
+}
+
+function scan(s t) {
+    p = s[0]
+    while (p < s[6]) {
+        ch = t[p]
+        if (ch == 47 && t[p+1] == 47) {
+            while (p < s[6] && t[p] != 10 && t[p] != 13) { p += 1 }
+        } else {
+            if (ch != 9 && ch != 10 && ch != 13 && ch != 32) { break }
+            p += 1
+        }
+    }
+    s[2] = p
+    ch = t[p]
+    if (ch == 0) { s[1] = 0 s[0] = p return 0 }
+    if (digit(ch)) {
+        v = 0
+        while (digit(t[p])) {
+            v = v * 10 + t[p] - 48
+            if (v > 2147483647) { return fail(s "integer literal exceeds INT32_MAX") }
+            p += 1
+        }
+        if (letter(t[p])) { return fail(s "separator required after a number") }
+        s[3] = v
+        s[1] = 256
+    } else {
+        if (letter(ch)) {
+            key = 0
+            while (letter(t[p]) || digit(t[p])) {
+                if (p - s[2] < 7) { key = key * 128 + t[p] }
+                p += 1
+            }
+            s[1] = keyword(key)
+            if (p - s[2] > 7) { s[1] = 257 }
+            if (p - s[2] == 8 && key == 439250308462453 && t[p-1] == 101) { s[1] = 264 }
+        } else {
+            p += 1
+            s[1] = ch
+            if (ch == 60) { s[1] = 302 }
+            if (ch == 62) { s[1] = 304 }
+            if (t[p] == 61 && (ch == 61 || ch == 33 || ch == 60 || ch == 62)) {
+                if (ch == 61) { s[1] = 300 }
+                if (ch == 33) { s[1] = 301 }
+                if (ch == 60) { s[1] = 303 }
+                if (ch == 62) { s[1] = 305 }
+                p += 1
+            }
+        }
+    }
+    s[0] = p
+    return 0
+}
+
+function need(s t k) {
+    if (s[1] != k) { return fail(s "unexpected token or missing delimiter") }
+    return scan(s t)
+}
+
+// Compare complete names. Variables are global and zero-initialized.
+function symbol(s t create) {
+    n = s[0] - s[2]
+    i = 0
+    while (i < s[4]) {
+        base = 16 + i * 2
+        if (s[base+1] == n) {
+            j = 0
+            while (j < n && t[s[base]+j] == t[s[2]+j]) { j += 1 }
+            if (j == n) { return 20736 + i * 4 }
+        }
+        i += 1
+    }
+    if (!create) { return fail(s "unknown variable") }
+    if (i >= 192) { return fail(s "too many variables") }
+    s[16+i*2] = s[2]
+    s[17+i*2] = n
+    s[4] = i + 1
+    return 20736 + i * 4
+}
+
+function put32(b p v) {
+    b[p] = band(v 255)
+    b[p+1] = band(bshr(v 8) 255)
+    b[p+2] = band(bshr(v 16) 255)
+    b[p+3] = band(bshr(v 24) 255)
+    return 0
+}
+
+function emit(s b v) {
+    if (s[5] >= 16896) { return fail(s "code exceeds 16 KiB") }
+    b[s[5]] = v
+    s[5] = s[5] + 1
+    return 0
+}
+
+function dword(s b v) {
+    if (s[5] > 16892) { return fail(s "code exceeds 16 KiB") }
+    put32(b s[5] v)
+    s[5] = s[5] + 4
+    return 0
+}
+
+// File offset 512 maps to RVA 4096. All references are RIP-relative.
+function relative(s b rva) {
+    return dword(s b rva - s[5] - 3588)
+}
+
+function jumpBack(s b target) {
+    emit(s b 233)
+    return dword(s b target - s[5] - 4)
+}
+
+function fix(s b at) {
+    return put32(b at s[5] - at - 4)
+}
+
+function precedence(k) {
+    if (k >= 300 && k <= 305) { return 1 }
+    if (k == 43 || k == 45) { return 2 }
+    if (k == 42) { return 3 }
+    return 0
+}
+
+function combine(s b k) {
+    emit(s b 89)
+    if (k == 43) { emit(s b 1) emit(s b 200) return 0 }
+    if (k == 45) { emit(s b 41) emit(s b 193) emit(s b 137) emit(s b 200) return 0 }
+    if (k == 42) { emit(s b 15) emit(s b 175) emit(s b 193) return 0 }
+    // cmp ecx eax then SETcc AL and MOVZX EAX AL
+    emit(s b 57) emit(s b 193)
+    cc = 148
+    if (k == 301) { cc = 149 }
+    if (k == 302) { cc = 156 }
+    if (k == 303) { cc = 158 }
+    if (k == 304) { cc = 159 }
+    if (k == 305) { cc = 157 }
+    emit(s b 15) emit(s b cc) emit(s b 192)
+    emit(s b 15) emit(s b 182) emit(s b 192)
+    return 0
+}
+
+function expr(s t b minimum) {
+    s[7] = s[7] + 1
+    if (s[7] > 64) { return fail(s "nesting limit") }
+    k = s[1]
+    if (k == 256) {
+        emit(s b 184) dword(s b s[3]) scan(s t)
+    } else if (k == 257) {
+        addr = symbol(s t 0)
+        emit(s b 139) emit(s b 5) relative(s b addr) scan(s t)
+    } else if (k == 40) {
+        scan(s t) expr(s t b 1) need(s t 41)
+    } else if (k == 45) {
+        scan(s t) expr(s t b 4) emit(s b 247) emit(s b 216)
+    } else { return fail(s "expected an integer expression") }
+    while (precedence(s[1]) >= minimum) {
+        k = s[1]
+        scan(s t)
+        emit(s b 80)
+        expr(s t b precedence(k)+1)
+        combine(s b k)
+    }
+    s[7] = s[7] - 1
+    return 0
+}
+
+function blockCode(s t b) {
+    need(s t 123)
+    s[7] = s[7] + 1
+    if (s[7] > 64) { return fail(s "nesting limit") }
+    while (s[1] != 125) {
+        if (s[1] == 0) { return fail(s "missing closing brace") }
+        statementCode(s t b)
+    }
+    s[7] = s[7] - 1
+    return scan(s t)
+}
+
+function control(s t b k) {
+    start = s[5]
+    expr(s t b 1)
+    emit(s b 133) emit(s b 192)
+    emit(s b 15) emit(s b 132)
+    pending = s[5]
+    dword(s b 0)
+    if (k == 260) {
+        outer = s[8] chain = s[9]
+        s[8] = start s[9] = 0
+        blockCode(s t b)
+        jumpBack(s b start)
+        while (s[9] != 0) {
+            site = s[9]
+            s[9] = b[site] + b[site+1] * 256
+            fix(s b site)
+        }
+        s[8] = outer s[9] = chain
+    } else {
+        blockCode(s t b)
+        if (s[1] == 259) {
+            scan(s t)
+            emit(s b 233)
+            skip = s[5]
+            dword(s b 0)
+            fix(s b pending)
+            pending = skip
+            blockCode(s t b)
+        }
+    }
+    return fix(s b pending)
+}
+
+function statementCode(s t b) {
+    k = s[1]
+    if (k == 257) {
+        addr = symbol(s t 1)
+        scan(s t) need(s t 61)
+        expr(s t b 1)
+        emit(s b 137) emit(s b 5)
+        return relative(s b addr)
+    }
+    if (k == 261 || k == 262) {
+        scan(s t) expr(s t b 1)
+        emit(s b 137) emit(s b 194)
+        emit(s b 72) emit(s b 141) emit(s b 13)
+        fmt = 20624
+        if (k == 262) { fmt = 20632 }
+        relative(s b fmt)
+        emit(s b 255) emit(s b 21)
+        return relative(s b 20552)
+    }
+    if (k == 258 || k == 260) {
+        scan(s t)
+        return control(s t b k)
+    }
+    if (k == 263 || k == 264) {
+        if (s[8] == 0) { return fail(s "break or continue outside loop") }
+        scan(s t)
+        if (k == 264) { return jumpBack(s b s[8]) }
+        emit(s b 233)
+        link = s[9] s[9] = s[5]
+        return dword(s b link)
+    }
+    return fail(s "expected assignment, write, writeln, if or while")
+}
+
+function put16(b p v) {
+    b[p] = band(v 255)
+    b[p+1] = band(bshr(v 8) 255)
+    return 0
+}
+
+// PE32+ at file offset 128  two sections  512-byte file alignment.
+function header(b used) {
+    put16(b 0 23117) put32(b 60 128) put32(b 128 17744)
+    put16(b 132 34404) put16(b 134 2)
+    put16(b 148 240) put16(b 150 35)
+    p = 152
+    put16(b p 523)
+    put32(b p+4 16384) put32(b p+8 1024)
+    put32(b p+16 4096) put32(b p+20 4096)
+    put32(b p+24 4194304)
+    put32(b p+32 4096) put32(b p+36 512)
+    put16(b p+40 6) put16(b p+48 6)
+    put32(b p+56 24576) put32(b p+60 512)
+    put16(b p+68 3) put16(b p+70 256)
+    put32(b p+72 1048576) put32(b p+80 4096)
+    put32(b p+88 1048576) put32(b p+96 4096)
+    put32(b p+108 16)
+    put32(b p+120 20480) put32(b p+124 40)
+    put32(b p+208 20552) put32(b p+212 24)
+    return sections(b used)
+}
+
+function sections(b used) {
+    p = 392
+    b[p] = 46 b[p+1] = 116 b[p+2] = 101 b[p+3] = 120 b[p+4] = 116
+    put32(b p+8 used) put32(b p+12 4096)
+    put32(b p+16 16384) put32(b p+20 512)
+    put32(b p+36 1610612768)
+    p = 432
+    b[p] = 46 b[p+1] = 100 b[p+2] = 97 b[p+3] = 116 b[p+4] = 97
+    put32(b p+8 1024) put32(b p+12 20480)
+    put32(b p+16 1024) put32(b p+20 16896)
+    flags = 0 - 1073741760
+    put32(b p+36 flags)
+    return 0
+}
+
+// Import lookup table at data+48  IAT at +72. Strings at +96 and above.
+function imports(b) {
+    p = 16896
+    put32(b p 20528) put32(b p+12 20576) put32(b p+16 20552)
+    put32(b p+48 20592) put32(b p+56 20608)
+    put32(b p+72 20592) put32(b p+80 20608)
+    b[p+96] = 109
+    b[p+97] = 115
+    b[p+98] = 118
+    b[p+99] = 99
+    b[p+100] = 114
+    b[p+101] = 116
+    b[p+102] = 46
+    b[p+103] = 100
+    b[p+104] = 108
+    b[p+105] = 108
+    b[p+114] = 112
+    b[p+115] = 114
+    b[p+116] = 105
+    b[p+117] = 110
+    b[p+118] = 116
+    b[p+119] = 102
+    b[p+130] = 101
+    b[p+131] = 120
+    b[p+132] = 105
+    b[p+133] = 116
+    b[p+144] = 37
+    b[p+145] = 100
+    b[p+146] = 10
+    b[p+152] = 37
+    b[p+153] = 100
+    return 0
+}
+
+function loadSource(s t) {
+    file = crtOpen("program.stl" "rb")
+    if (file == 0) { return fail(s "cannot open program.stl") }
+    n = 0
+    ch = crtGet(file)
+    while (ch >= 0) {
+        s[2] = n
+        if (n >= 32768) { return fail(s "source exceeds 32 KiB") }
+        if (ch == 0) { return fail(s "NUL in source") }
+        t[n] = ch n += 1
+        ch = crtGet(file)
+    }
+    bad = crtError(file)
+    if (crtClose(file) != 0 || bad != 0) { return fail(s "source read failed") }
+    t[n] = 0 t[n+1] = 0
+    s[6] = n
+    if (n >= 3) {
+        if (t[0] == 239 && t[1] == 187 && t[2] == 191) { s[0] = 3 }
+    }
+    return scan(s t)
+}
+
+function publish(s b) {
+    file = crtOpen("program.exe.tmp" "wb")
+    if (file == 0) { return fail(s "cannot open program.exe.tmp") }
+    i = 0
+    while (i < 17920) {
+        if (crtPut(b[i] file) < 0) {
+            crtClose(file)
+            return fail(s "output write failed")
+        }
+        i += 1
+    }
+    if (crtClose(file) != 0) { return fail(s "output close failed") }
+    if (installFile("program.exe.tmp" "program.exe" 1) == 0) {
+        return fail(s "cannot replace program.exe")
+    }
+    return 0
+}
+
+function buildProgram() {
+    s = newArray(400)
+    t = newArray(32770)
+    b = newArray(17920)
+    i = 0
+    while (i < 16) { s[i] = 0 i += 1 }
+    i = 0
+    while (i < 17920) { b[i] = 0 i += 1 }
+    s[5] = 512
+    loadSource(s t)
+    // Windows x64 shadow space and stack alignment.
+    emit(s b 72) emit(s b 131) emit(s b 236) emit(s b 40)
+    while (s[1] != 0) { statementCode(s t b) }
+    emit(s b 49) emit(s b 201)
+    emit(s b 255) emit(s b 21) relative(s b 20560)
+    header(b s[5] - 512)
+    imports(b)
+    publish(s b)
+    writeln "OK program.exe"
+    return 0
+}
+
+buildProgram()

@@ -1,0 +1,10 @@
+// Intentionally exit a worker without releasing its mutex.
+function abandon(m) {
+    return uint64 syncWait(m uint32 4294967295)
+}
+m = mutexCreate()
+t = threadStart("abandon" m)
+writeln threadJoin(t)
+writeln syncWait(m uint32 4294967295)
+writeln mutexRelease(m)
+writeln syncClose(m)

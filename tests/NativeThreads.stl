@@ -1,0 +1,81 @@
+// Shared words are allocated by the owner and live until every join.
+function increment(gate n delta tag) {
+    while atomicLoad64(gate) == uint64 0 {
+        cpuPause()
+    }
+    counter = gate + uint64 8
+    i = uint64 0
+    while i < n {
+        atomicFetchAdd64(counter delta)
+        i = i + uint64 1
+    }
+    return tag
+}
+
+function launch(gate n delta tag) {
+    return threadStart("increment" gate n delta tag)
+}
+
+function identify(gate) {
+    while atomicLoad64(gate) == uint64 0 {
+        cpuPause()
+    }
+    return uint64 threadId()
+}
+
+function zeroArgs() {
+    return uint64 18446744073709551615
+}
+
+function combine(a b c d) {
+    return a + b * c + d
+}
+
+writeln threadCount()
+p = memAlloc(16)
+q = ptrCheckedIndex(p 1 8)
+first = launch(p uint64 1000 uint64 2 uint64 18446744073709551615)
+second = threadStart("increment" p uint64 1000 uint64 3 uint64 9223372036854775808)
+writeln threadCount()
+writeln threadReady(first)
+writeln threadWait(second 1)
+
+// Run managed allocation / collection while the rootless workers exist.
+arr = newArray(1 2 3)
+gcCollect()
+writeln len(arr)
+atomicStore64(p 1)
+writeln threadWait(first uint32 4294967295)
+writeln threadReady(first)
+writeln threadJoin(first)
+writeln threadJoin(second)
+writeln atomicLoad64(q)
+writeln threadCount()
+writeln memLiveCount()
+
+// Dedicated native thread IDs differ from the owner's and from each other.
+atomicStore64(p 0)
+owner = threadId()
+t1 = threadStart("identify" p)
+t2 = threadStart("identify" p)
+atomicStore64(p 1)
+id1 = threadJoin(t1)
+id2 = threadJoin(t2)
+writeln id1 != id2
+writeln id1 != owner
+writeln id2 != owner
+memFree(p)
+writeln memLiveCount()
+
+// Exact payload, slot reuse without token reuse, four arguments and zero args.
+a = threadStart("zeroArgs")
+writeln threadJoin(a)
+b = threadStart("combine" 1 2 3 4)
+writeln b > a
+writeln threadJoin(b)
+c = threadStart("zeroArgs")
+d = threadStart("zeroArgs")
+writeln threadJoinAll()
+writeln threadCount()
+writeln threadJoinAll()
+writeln threadSleep(0)

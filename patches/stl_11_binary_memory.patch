@@ -1,0 +1,507 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 45355a8..58afce4 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -1391,14 +1391,36 @@ namespace STL.Compiler.Native
+ 
+         // These intrinsics have no interpreter fallback. Their integer payloads
+         // are exact ABI words and never converted to binary64 addresses.
++        // Recognize only documented memory access names, not arbitrary prefixes.
++        private static bool TryMemoryAccess(string name, out bool store, out ValueKind kind, out bool bigEndian)
++        {
++            store = name.StartsWith("memStore", StringComparison.Ordinal);
++            kind = ValueKind.Number;
++            bigEndian = false;
++            if (!store && !name.StartsWith("memLoad", StringComparison.Ordinal)) return false;
++            string suffix = name.Substring(store ? 8 : 7);
++            if (suffix.EndsWith("BE", StringComparison.Ordinal))
++            {
++                bigEndian = true;
++                suffix = suffix.Substring(0, suffix.Length - 2);
++            }
++            bool signed = suffix.StartsWith("I", StringComparison.Ordinal);
++            if (signed) suffix = suffix.Substring(1);
++            if (suffix != "8" && suffix != "16" && suffix != "32" && suffix != "64") return false;
++            if (bigEndian && suffix == "8") return false;
++            kind = IntegerKind((signed ? "int" : "uint") + suffix);
++            return true;
++        }
++
+         internal static bool IsMachineIntrinsic(string name)
+         {
+             if (name.StartsWith(":", StringComparison.Ordinal)) return true;
++            bool store, bigEndian; ValueKind kind;
++            if (TryMemoryAccess(name, out store, out kind, out bigEndian)) return true;
+             switch (name)
+             {
+                 case "memAlloc": case "memFree": case "memCopy": case "memFill": case "memCompare": case "memFind": case "memEqual":
+-                case "memLoad8": case "memLoad16": case "memLoad32": case "memLoad64":
+-                case "memStore8": case "memStore16": case "memStore32": case "memStore64":
++                case "memReverse": case "memCount": case "memFindLast":
+                 case "asm64": case "nativeRdtsc": return true;
+                 default: return false;
+             }
+@@ -1416,8 +1438,16 @@ namespace STL.Compiler.Native
+                 if (count != arity) throw BuiltinArity(name, arity);
+                 return IntegerKind("uint" + bits);
+             }
+-            int expected = name == "nativeRdtsc" ? 0 :
+-                (name == "memCopy" || name == "memFill" || name == "memCompare" || name == "memFind" || name == "memEqual") ? 3 : name.StartsWith("memStore", StringComparison.Ordinal) ? 2 : 1;
++            bool store, bigEndian; ValueKind accessKind;
++            if (TryMemoryAccess(name, out store, out accessKind, out bigEndian))
++            {
++                int arity = store ? 2 : 1;
++                if (count != arity) throw BuiltinArity(name, arity);
++                return accessKind;
++            }
++            int expected = name == "nativeRdtsc" ? 0 : name == "memReverse" ? 2 :
++                (name == "memCopy" || name == "memFill" || name == "memCompare" || name == "memFind" ||
++                 name == "memEqual" || name == "memCount" || name == "memFindLast") ? 3 : 1;
+             if (name == "asm64")
+             {
+                 if (count < 2 || count > 257)
+@@ -1428,10 +1458,6 @@ namespace STL.Compiler.Native
+             if (name == "memFree") return ValueKind.Number;
+             if (name == "memCompare") return ValueKind.int64;
+             if (name == "memEqual") return ValueKind.uint1;
+-            if (name.StartsWith("memLoad", StringComparison.Ordinal))
+-                return IntegerKind("uint" + name.Substring(7));
+-            if (name.StartsWith("memStore", StringComparison.Ordinal))
+-                return IntegerKind("uint" + name.Substring(8));
+             return ValueKind.uint64;
+         }
+ 
+@@ -1505,22 +1531,35 @@ namespace STL.Compiler.Native
+                 MachineArgument(args[2], ValueKind.uint64, name);
+                 emitter.MachineFill(destination, value);
+             }
+-            else if (name == "memCompare" || name == "memEqual" || name == "memFind")
++            else if (name == "memReverse")
++            {
++                int address = emitter.NewSlot(); emitter.StoreSlot(address);
++                MachineArgument(args[1], ValueKind.uint64, name);
++                emitter.MachineReverse(address);
++            }
++            else if (name == "memCompare" || name == "memEqual" || name == "memFind" ||
++                name == "memFindLast" || name == "memCount")
+             {
+                 int address = emitter.NewSlot(); emitter.StoreSlot(address);
+-                MachineArgument(args[1], name == "memFind" ? ValueKind.uint8 : ValueKind.uint64, name);
++                bool scan = name == "memFind" || name == "memFindLast" || name == "memCount";
++                MachineArgument(args[1], scan ? ValueKind.uint8 : ValueKind.uint64, name);
+                 int second = emitter.NewSlot(); emitter.StoreSlot(second);
+                 MachineArgument(args[2], ValueKind.uint64, name);
+-                if (name == "memFind") emitter.MachineFind(address, second);
++                if (scan) emitter.MachineScan(address, second, name);
+                 else emitter.MachineCompare(address, second, name == "memEqual");
+             }
+-            else if (name.StartsWith("memLoad", StringComparison.Ordinal))
+-                emitter.MachineLoad(IntegerBits(result));
+             else
+             {
+-                int address = emitter.NewSlot(); emitter.StoreSlot(address);
+-                MachineArgument(args[1], result, name);
+-                emitter.MachineStore(address, IntegerBits(result));
++                bool store, bigEndian; ValueKind accessKind;
++                if (!TryMemoryAccess(name, out store, out accessKind, out bigEndian))
++                    throw new CompilerException("Native: unsupported machine intrinsic " + name, 0);
++                if (!store) emitter.MachineLoad(IntegerBits(accessKind), !UnsignedInteger(accessKind), bigEndian);
++                else
++                {
++                    int address = emitter.NewSlot(); emitter.StoreSlot(address);
++                    MachineArgument(args[1], accessKind, name);
++                    emitter.MachineStore(address, IntegerBits(accessKind), bigEndian);
++                }
+             }
+             return result;
+         }
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 7bade97..cbe654b 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -384,7 +384,7 @@ namespace STL.Compiler.Native
+             LoadNumber(0);
+         }
+ 
+-        public void MachineLoad(int width)
++        public void MachineLoad(int width, bool signed, bool bigEndian)
+         {
+             ValueToRax();
+             Emit(0x48, 0x85, 0xC0); RuntimeCheck(0x85, "memLoad: null address");
+@@ -396,14 +396,40 @@ namespace STL.Compiler.Native
+                 case 64: Emit(0x48, 0x8B, 0x00); break;
+                 default: throw new InvalidOperationException("Invalid machine width.");
+             }
++            if (bigEndian) MachineByteSwap(width);
++            if (signed)
++            {
++                switch (width)
++                {
++                    case 8: Emit(0x48, 0x0F, 0xBE, 0xC0); break; // movsx rax,al
++                    case 16: Emit(0x48, 0x0F, 0xBF, 0xC0); break;
++                    case 32: Emit(0x48, 0x63, 0xC0); break; // movsxd rax,eax
++                }
++            }
+             RaxToValue();
+         }
+ 
+-        public void MachineStore(int addressSlot, int width)
++        private void MachineByteSwap(int width)
++        {
++            switch (width)
++            {
++                case 16: Emit(0x66, 0xC1, 0xC8, 0x08); break; // ror ax,8
++                case 32: Emit(0x0F, 0xC8); break; // bswap eax
++                case 64: Emit(0x48, 0x0F, 0xC8); break; // bswap rax
++                default: throw new InvalidOperationException("Invalid endian width.");
++            }
++        }
++
++        public void MachineStore(int addressSlot, int width, bool bigEndian)
+         {
+             ValueToRax();
+             LoadPointerRcx(addressSlot);
+             Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, "memStore: null address");
++            if (bigEndian)
++            {
++                Emit(0x48, 0x89, 0xC2); // preserve original (including sign extension)
++                MachineByteSwap(width);
++            }
+             switch (width)
+             {
+                 case 8: Emit(0x88, 0x01); break; // mov [rcx],al
+@@ -412,6 +438,7 @@ namespace STL.Compiler.Native
+                 case 64: Emit(0x48, 0x89, 0x01); break;
+                 default: throw new InvalidOperationException("Invalid machine width.");
+             }
++            if (bigEndian) Emit(0x48, 0x89, 0xD0); // restore original return value
+             RaxToValue();
+         }
+ 
+@@ -464,17 +491,75 @@ namespace STL.Compiler.Native
+             RaxToValue();
+         }
+ 
+-        public void MachineFind(int addressSlot, int valueSlot)
++        public void MachineScan(int addressSlot, int valueSlot, string operation)
+         {
+             ValueToRax();
+             CompareRaxConstant(64UL * 1024 * 1024);
+-            RuntimeCheck(0x86, "memFind: size exceeds 64 MiB");
+-            Emit(0x49, 0x89, 0xC0);
++            RuntimeCheck(0x86, operation + ": size exceeds 64 MiB");
++            Emit(0x49, 0x89, 0xC0); // mov r8,rax (length)
+             LoadPointerRcx(addressSlot);
+-            Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, "memFind: null address");
++            Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, operation + ": null address");
+             LoadPointerRdx(valueSlot);
+-            // Return first matching offset or UINT64_MAX.
+-            Emit(0x31, 0xC0, 0x4D, 0x85, 0xC0, 0x74, 0x0D, 0x38, 0x14, 0x01, 0x74, 0x0F, 0x48, 0xFF, 0xC0, 0x4C, 0x39, 0xC0, 0x72, 0xF3, 0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF);
++            var loop = new Label(); var end = new Label(); var miss = new Label();
++            bool last = operation == "memFindLast";
++            bool count = operation == "memCount";
++            Emit(0x31, 0xC0); // xor eax,eax (offset/count)
++            if (last) Emit(0x4C, 0x89, 0xC0); // mov rax,r8 (one past last)
++            Emit(0x4D, 0x85, 0xC0); JumpCondition(0x84, count ? end : miss);
++            Emit(0x4E, 0x8D, 0x5C, 0x01, 0xFF); // lea r11,[rcx+r8-1]
++            Emit(0x49, 0x39, 0xCB); RuntimeCheck(0x83, operation + ": address range overflow");
++            if (count) Emit(0x45, 0x31, 0xC9); // xor r9d,r9d (matches)
++            Mark(loop);
++            if (last) Emit(0x48, 0xFF, 0xC8); // dec rax
++            Emit(0x38, 0x14, 0x01); // cmp byte [rcx+rax],dl
++            if (count)
++            {
++                Emit(0x41, 0x0F, 0x94, 0xC2); // sete r10b
++                Emit(0x45, 0x0F, 0xB6, 0xD2); // movzx r10d,r10b
++                Emit(0x4D, 0x01, 0xD1); // add r9,r10
++            }
++            else JumpCondition(0x84, end);
++            if (last)
++            {
++                Emit(0x48, 0x85, 0xC0); JumpCondition(0x85, loop);
++            }
++            else
++            {
++                Emit(0x48, 0xFF, 0xC0); // inc rax
++                Emit(0x4C, 0x39, 0xC0); JumpCondition(0x82, loop);
++            }
++            if (count) Emit(0x4C, 0x89, 0xC8); // mov rax,r9
++            else
++            {
++                Mark(miss);
++                Emit(0x48, 0xC7, 0xC0, 0xFF, 0xFF, 0xFF, 0xFF);
++            }
++            Mark(end);
++            RaxToValue();
++        }
++
++        public void MachineReverse(int addressSlot)
++        {
++            ValueToRax();
++            CompareRaxConstant(64UL * 1024 * 1024);
++            RuntimeCheck(0x86, "memReverse: size exceeds 64 MiB");
++            Emit(0x49, 0x89, 0xC0); // mov r8,rax
++            LoadPointerRcx(addressSlot);
++            Emit(0x48, 0x85, 0xC9); RuntimeCheck(0x85, "memReverse: null address");
++            Emit(0x48, 0x89, 0xC8); // original address is the result
++            var loop = new Label(); var end = new Label();
++            Emit(0x49, 0x83, 0xF8, 0x01); JumpCondition(0x86, end); // count <= 1
++            Emit(0x4A, 0x8D, 0x54, 0x01, 0xFF); // lea rdx,[rcx+r8-1]
++            Emit(0x48, 0x39, 0xCA); RuntimeCheck(0x83, "memReverse: address range overflow");
++            Mark(loop);
++            Emit(0x44, 0x8A, 0x09); // mov r9b,[rcx]
++            Emit(0x44, 0x8A, 0x12); // mov r10b,[rdx]
++            Emit(0x44, 0x88, 0x11); // mov [rcx],r10b
++            Emit(0x44, 0x88, 0x0A); // mov [rdx],r9b
++            Emit(0x48, 0xFF, 0xC1); // inc rcx
++            Emit(0x48, 0xFF, 0xCA); // dec rdx
++            Emit(0x48, 0x39, 0xD1); JumpCondition(0x82, loop);
++            Mark(end);
+             RaxToValue();
+         }
+ 
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index 0a4cdf9..0f678b1 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -66,7 +66,7 @@ namespace STL.Editor
+         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+diff --git a/docs/STL-BINARY-MEMORY.md b/docs/STL-BINARY-MEMORY.md
+new file mode 100644
+index 0000000..56591bf
+--- /dev/null
++++ b/docs/STL-BINARY-MEMORY.md
+@@ -0,0 +1,69 @@
++# STL Native: binary memory operations (patch 11)
++
++This patch extends the existing Native machine intrinsics. No managed-memory
++emulation is added. The interpreter explicitly rejects these operations.
++
++## Signed and unsigned access
++
++Names are case-sensitive. All accesses operate on process-local virtual
++addresses carried as exact uint64. For each load/store pair:
++
++| Value type | Little endian | Big endian |
++| --- | --- | --- |
++| uint8 | memLoad8 / memStore8 | same (one byte) |
++| int8 | memLoadI8 / memStoreI8 | same (one byte) |
++| uint16 | memLoad16 / memStore16 | memLoad16BE / memStore16BE |
++| int16 | memLoadI16 / memStoreI16 | memLoadI16BE / memStoreI16BE |
++| uint32 | memLoad32 / memStore32 | memLoad32BE / memStore32BE |
++| int32 | memLoadI32 / memStoreI32 | memLoadI32BE / memStoreI32BE |
++| uint64 | memLoad64 / memStore64 | memLoad64BE / memStore64BE |
++| int64 | memLoadI64 / memStoreI64 | memLoadI64BE / memStoreI64BE |
++
++Loads read exactly the indicated width and return the indicated type. Signed
++loads sign-extend the value. Stores perform checked integer conversion before
++writing and return the original converted value, not the byte-swapped word.
++No intermediate conversion to binary64 is performed for typed integer values.
++Explicit floating-point operands are not accepted by these intrinsics.
++
++Example:
++
++```stl
++p = memAlloc(8)
++memStore32BE(p uint32 #12345678)
++writeln memLoad8(p)
++writeln memLoad32BE(p)
++memStoreI16BE(p int16 -2)
++writeln memLoadI16BE(p)
++memFree(p)
++```
++
++Outputs: 18, 305419896, -2 (one per line).
++
++## Byte operations
++
++- `memReverse(address count)`: reverses count bytes in place and returns the
++  original address as uint64. Counts zero and one leave memory unchanged.
++- `memCount(address value count)`: counts bytes equal to value (0..255),
++  returns uint64.
++- `memFindLast(address value count)`: returns the zero-based offset of the
++  last occurrence as uint64, or 18446744073709551615 if not found.
++- `memFind` keeps its existing first-match behavior; its loop now uses the
++  same label-based emitter as the new scans.
++
++Count must be in 0..64 MiB. A null address is rejected even for zero count
++(as in earlier memory-search functions). The scan/reverse functions check
++for unsigned address-range wraparound. They cannot validate whether a
++non-null pointer refers to an actual allocated region. The caller is
++responsible for allocation ownership, lifetime and bounds.
++
++## Testing
++
++After the normal STL development build, from the repository root:
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/NativeMachineSmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++```
++
++Use actual assembly path and 64-bit Windows PowerShell 5.1. The suite now also
++includes patch 08/09 memory regression programs and patch 11 binary-memory
++tests, including incorrect arity and runtime error cases.
+diff --git a/tests/NativeBinaryMemory.expected.txt b/tests/NativeBinaryMemory.expected.txt
+new file mode 100644
+index 0000000..44f550b
+--- /dev/null
++++ b/tests/NativeBinaryMemory.expected.txt
+@@ -0,0 +1,46 @@
++-128
++-128
++128
++-32768
++-32768
++32768
++-2147483648
++-2147483648
++2147483648
++-9223372036854775808
++-9223372036854775808
++9223372036854775808
++4660
++18
++52
++4660
++305419896
++305419896
++18
++18364758544493064720
++18364758544493064720
++254
++16
++-2
++-2
++65534
++-2147483648
++-2147483648
++-9223372036854775808
++-9223372036854775808
++9223372036854775808
++1
++6
++2
++6
++18446744073709551615
++0
++18446744073709551615
++1
++1
++1
++170
++0
++5
++2
++-1234
+diff --git a/tests/NativeBinaryMemory.stl b/tests/NativeBinaryMemory.stl
+new file mode 100644
+index 0000000..1058e33
+--- /dev/null
++++ b/tests/NativeBinaryMemory.stl
+@@ -0,0 +1,63 @@
++p = memAlloc(16)
++// Signed little-endian stores return the original signed value.
++writeln memStoreI8(p int8 -128)
++writeln memLoadI8(p)
++writeln memLoad8(p)
++writeln memStoreI16(p int16 -32768)
++writeln memLoadI16(p)
++writeln memLoad16(p)
++writeln memStoreI32(p int32 -2147483648)
++writeln memLoadI32(p)
++writeln memLoad32(p)
++writeln memStoreI64(p int64 -9223372036854775808)
++writeln memLoadI64(p)
++writeln memLoad64(p)
++
++// Big endian, including unaligned addresses and full uint64 precision.
++writeln memStore16BE(p uint16 #1234)
++writeln memLoad8(p)
++writeln memLoad8(p + uint64 1)
++writeln memLoad16BE(p)
++writeln memStore32BE(p + uint64 1 uint32 #12345678)
++writeln memLoad32BE(p + uint64 1)
++writeln memLoad8(p + uint64 1)
++writeln memStore64BE(p + uint64 3 uint64 #FEDCBA9876543210)
++writeln memLoad64BE(p + uint64 3)
++writeln memLoad8(p + uint64 3)
++writeln memLoad8(p + uint64 10)
++writeln memStoreI16BE(p int16 -2)
++writeln memLoadI16BE(p)
++writeln memLoad16BE(p)
++writeln memStoreI32BE(p int32 -2147483648)
++writeln memLoadI32BE(p)
++writeln memStoreI64BE(p int64 -9223372036854775808)
++writeln memLoadI64BE(p)
++writeln memLoad64BE(p)
++
++// In-place reverse and scans.
++memFill(p 170 8)
++memStore8(p + uint64 1 1)
++memStore8(p + uint64 6 1)
++writeln memFind(p 1 8)
++writeln memFindLast(p 1 8)
++writeln memCount(p 1 8)
++writeln memCount(p 170 8)
++writeln memFindLast(p 0 8)
++writeln memCount(p 1 0)
++writeln memFindLast(p 1 0)
++writeln memReverse(p 7) == p
++writeln memLoad8(p)
++writeln memLoad8(p + uint64 5)
++writeln memLoad8(p + uint64 6)
++writeln memFind(p 1 8)
++writeln memFindLast(p 1 8)
++memReverse(p 0)
++memReverse(p 1)
++writeln memCount(p 1 8)
++
++function signedRead(a) {
++    return memLoadI16BE(a)
++}
++memStoreI16BE(p int16 -1234)
++writeln signedRead(p)
++memFree(p)
+diff --git a/tests/NativeMachineSmoke.ps1 b/tests/NativeMachineSmoke.ps1
+index eb68361..3e4e646 100644
+--- a/tests/NativeMachineSmoke.ps1
++++ b/tests/NativeMachineSmoke.ps1
+@@ -49,6 +49,19 @@ try {
+     $expected = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'NativeDirectRegisters.expected.txt')).Trim() -replace "`r`n","`n"
+     Test-Run $source $expected
+     Write-Host 'PASS direct registers, aliases, arithmetic, calls, loops and expressions'
++    foreach ($name in @('NativeMemoryFill','NativeMemorySearch','NativeBinaryMemory')) {
++        $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot ($name + '.stl'))
++        $expected = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot ($name + '.expected.txt'))).Trim() -replace "`r`n","`n"
++        Test-Run $source $expected
++        Write-Host "PASS $name"
++    }
++    Test-Run 'p=memAlloc(8) memStoreI8(p 128)' 'integer overflow' 2
++    Test-Run 'p=memAlloc(8) memStore16BE(p 65536)' 'integer overflow' 2
++    Test-Run 'writeln memLoadI32BE(0)' 'null address' 2
++    Test-Run 'writeln memReverse(0 0)' 'null address' 2
++    Test-Run 'writeln memCount(1 1 67108865)' 'size exceeds' 2
++    Test-Run 'writeln memFindLast(0 1 0)' 'null address' 2
++    Test-Run 'writeln memReverse(uint64 18446744073709551615 2)' 'address range overflow' 2
+     Test-Run ':al = uint16 256' 'integer overflow' 2
+     Test-Run 'writeln memLoad8(0)' 'null address' 2
+     Test-Run 'writeln memAlloc(0)' 'zero size' 2
+@@ -58,7 +71,10 @@ try {
+     if ($null -eq $result.GetType().GetProperty('Error').GetValue($result, $null)) { throw 'Interpreter incorrectly accepted native-only code.' }
+     $result = $service.GetType().GetMethod('Execute').Invoke($service, [object[]]@(':eax = 1 writeln :eax', $root, '<main>', $false))
+     if ($null -eq $result.GetType().GetProperty('Error').GetValue($result, $null)) { throw 'Interpreter accepted direct registers.' }
+-    foreach ($bad in @(':rsp = 1','writeln :rbp',':ah = 1',':xmm0 = 1',':bad = 2',
++    $result = $service.GetType().GetMethod('Execute').Invoke($service, [object[]]@('writeln memLoadI16BE(1)', $root, '<main>', $false))
++    if ($null -eq $result.GetType().GetProperty('Error').GetValue($result, $null)) { throw 'Interpreter accepted native-only memory access.' }
++    foreach ($bad in @('writeln memLoadI16BE()','writeln memStore64BE(1)','writeln memReverse(1)',
++        'writeln memFindLast(1 2)','writeln memCount(1 2)','writeln memLoad8BE(1)',':rsp = 1','writeln :rbp',':ah = 1',':xmm0 = 1',':bad = 2',
+         'writeln asm64 { :al = 256 }','writeln asm64 { :ax + :bl }',
+         'writeln asm64(0 ":rsp = 1")','writeln asm64(0 ":rbp = 1")',
+         'writeln asm64 { jmp missing }','writeln asm64 { label again label again }',
