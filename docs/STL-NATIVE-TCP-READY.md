@@ -178,7 +178,8 @@ remains TCP-only.
 Patch 24 adds [IPv6 and dual-stack sockets](STL-NATIVE-IPV6.md); readiness
 records may include IPv4 and IPv6 tokens.
 
-Still pending: TLS, asynchronous DNS, cross-thread socket access,
+Patch 25 provides HTTPS through WinHTTP (see STL-NATIVE-HTTPS.md).
+Still pending: raw TLS sockets, asynchronous DNS, cross-thread socket access,
 IOCP and full Windows integrated verification.
 
 Microsoft API references:

@@ -1,0 +1,54 @@
+// Requires first-class function values, including the native closures patch.
+// Expected output: PASS STL functional library
+import stl stlfunctional
+
+function stdlibSquare(value) { return value * value }
+function stdlibAdd(accumulator value) { return accumulator + value }
+function stdlibPredicateFactory(limit) { return x => x > limit }
+
+function stdlibFunctionalTest() {
+    stlFnTestFailures = 0
+    stlFnTestInput = newArray(1 2 3 4 5)
+    stlFnTestMap = map(stlFnTestInput stdlibSquare)
+    if len(stlFnTestMap) != 5 { stlFnTestFailures++ }
+    if stlFnTestMap[4] != 25 { stlFnTestFailures++ }
+    stlFnTestInline = map(stlFnTestInput x => x + 1)
+    if stlFnTestInline[0] != 2 { stlFnTestFailures++ }
+
+    stlFnTestLimit = stdlibPredicateFactory(2)
+    stlFnTestFiltered = filter(stlFnTestInput stlFnTestLimit)
+    if len(stlFnTestFiltered) != 3 { stlFnTestFailures++ }
+    if stlFnTestFiltered[0] != 3 { stlFnTestFailures++ }
+    if stlFnTestFiltered[2] != 5 { stlFnTestFailures++ }
+    if reduce(stlFnTestInput stdlibAdd 0) != 15 { stlFnTestFailures++ }
+
+    stlFnTestLambda = (accumulator item) => accumulator + item
+    if reduce(stlFnTestInput stlFnTestLambda 10) != 25 { stlFnTestFailures++ }
+    stlFnTestEmpty = newArray(0)
+    if len(map(stlFnTestEmpty stdlibSquare)) != 0 { stlFnTestFailures++ }
+    if len(filter(stlFnTestEmpty stlFnTestLimit)) != 0 { stlFnTestFailures++ }
+    if reduce(stlFnTestEmpty stdlibAdd 123) != 123 { stlFnTestFailures++ }
+    if stlFnTestInput[0] != 1 { stlFnTestFailures++ }
+
+    stlFnTestCalls = 0
+    stlFnTestCounted = x => {
+        stlFnTestCalls++
+        return x > 3
+    }
+    stlFnTestResult = filter(stlFnTestInput stlFnTestCounted)
+    if len(stlFnTestResult) != 2 { stlFnTestFailures++ }
+    if stlFnTestCalls != 5 { stlFnTestFailures++ }
+
+    each(stlFnTestInput stlFnTestCounted)
+    if stlFnTestCalls != 10 { stlFnTestFailures++ }
+    if len(filter(stlFnTestEmpty stlFnTestCounted)) != 0 { stlFnTestFailures++ }
+    if stlFnTestCalls != 10 { stlFnTestFailures++ }
+    return stlFnTestFailures
+}
+
+stdlibFunctionalFailures = stdlibFunctionalTest()
+if stdlibFunctionalFailures == 0 {
+    writeln "PASS STL functional library"
+} else {
+    writeln "FAILURES " + stdlibFunctionalFailures
+}

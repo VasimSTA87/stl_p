@@ -1,0 +1,197 @@
+// STL standard library: one-dimensional numeric array algorithms.
+// Import with: import stl stlcollections
+// Numeric search and in-place operations support ordinary numeric arrays
+// and packed numeric arrays. For typed arrays, pass a compatible value.
+// Names beginning with stlCol identify module-local working variables.
+
+// Reverse the original array, preserving its representation and aliases.
+public function collectionsReverse(array) {
+    stlColRevSize = uint64 len(array)
+    if stlColRevSize < uint64 2 { return array }
+    stlColRevLeft = uint64 0
+    stlColRevRight = stlColRevSize - uint64 1
+    stlColRevSaved = array[stlColRevLeft]
+    while stlColRevLeft < stlColRevRight {
+        stlColRevSaved = array[stlColRevLeft]
+        array[stlColRevLeft] = array[stlColRevRight]
+        array[stlColRevRight] = stlColRevSaved
+        stlColRevLeft += uint64 1
+        stlColRevRight -= uint64 1
+    }
+    return array
+}
+
+// In-place ascending heapsort: O(n log n) time, O(1) auxiliary space.
+// No recursion, additional arrays, or conversion of element values.
+public function collectionsSort(array) {
+    stlColSortSize = uint64 len(array)
+    if stlColSortSize < uint64 2 { return array }
+    stlColSortStart = stlColSortSize / uint64 2
+    stlColSortEnd = stlColSortSize
+    stlColSortRoot = uint64 0
+    stlColSortChild = uint64 0
+    stlColSortNext = uint64 0
+    stlColSortSaved = array[uint64 0]
+    while stlColSortEnd > uint64 1 {
+        if stlColSortStart > uint64 0 {
+            stlColSortStart -= uint64 1
+            stlColSortRoot = stlColSortStart
+        } else {
+            stlColSortEnd -= uint64 1
+            stlColSortSaved = array[uint64 0]
+            array[uint64 0] = array[stlColSortEnd]
+            array[stlColSortEnd] = stlColSortSaved
+            stlColSortRoot = uint64 0
+        }
+        // Sift down in the half-open heap [0,end).
+        while stlColSortRoot < stlColSortEnd / uint64 2 {
+            stlColSortChild = stlColSortRoot * uint64 2 + uint64 1
+            stlColSortNext = stlColSortChild + uint64 1
+            if stlColSortNext < stlColSortEnd {
+                if array[stlColSortChild] < array[stlColSortNext] {
+                    stlColSortChild = stlColSortNext
+                }
+            }
+            if array[stlColSortRoot] >= array[stlColSortChild] { break }
+            stlColSortSaved = array[stlColSortRoot]
+            array[stlColSortRoot] = array[stlColSortChild]
+            array[stlColSortChild] = stlColSortSaved
+            stlColSortRoot = stlColSortChild
+        }
+    }
+    return array
+}
+
+// First matching index or -1; exact int64 index.
+public function collectionsIndexOf(array value) {
+    stlColFindIndex = uint64 0
+    stlColFindEnd = uint64 len(array)
+    while stlColFindIndex < stlColFindEnd {
+        if array[stlColFindIndex] == value { return int64 stlColFindIndex }
+        stlColFindIndex += uint64 1
+    }
+    return int64 -1
+}
+
+// First matching index in an ascending sorted array, or -1.
+public function collectionsBinarySearch(array value) {
+    stlColBinaryLow = uint64 0
+    stlColBinaryHigh = uint64 len(array)
+    stlColBinaryEnd = stlColBinaryHigh
+    while stlColBinaryLow < stlColBinaryHigh {
+        stlColBinaryMiddle = stlColBinaryLow + (stlColBinaryHigh - stlColBinaryLow) / uint64 2
+        if array[stlColBinaryMiddle] < value {
+            stlColBinaryLow = stlColBinaryMiddle + uint64 1
+        } else {
+            stlColBinaryHigh = stlColBinaryMiddle
+        }
+    }
+    if stlColBinaryLow < stlColBinaryEnd {
+        if array[stlColBinaryLow] == value { return int64 stlColBinaryLow }
+    }
+    return int64 -1
+}
+
+public function collectionsContains(array value) {
+    if collectionsIndexOf(array value) >= int64 0 { return uint1 1 }
+    return uint1 0
+}
+
+public function collectionsCount(array value) {
+    stlColCountIndex = uint64 0
+    stlColCountEnd = uint64 len(array)
+    stlColCountResult = uint64 0
+    while stlColCountIndex < stlColCountEnd {
+        if array[stlColCountIndex] == value { stlColCountResult += uint64 1 }
+        stlColCountIndex += uint64 1
+    }
+    return stlColCountResult
+}
+
+// Fill in place. The caller must provide a compatible element value.
+public function collectionsFill(array value) {
+    stlColFillIndex = uint64 0
+    stlColFillEnd = uint64 len(array)
+    while stlColFillIndex < stlColFillEnd {
+        array[stlColFillIndex] = value
+        stlColFillIndex += uint64 1
+    }
+    return array
+}
+
+// Sum as float64. Very large integer values can round in this conversion.
+public function collectionsSum(array) {
+    stlColSumIndex = uint64 0
+    stlColSumEnd = uint64 len(array)
+    stlColSumResult = float64 0
+    while stlColSumIndex < stlColSumEnd {
+        stlColSumResult += float64 array[stlColSumIndex]
+        stlColSumIndex += uint64 1
+    }
+    return stlColSumResult
+}
+
+// Exact unsigned sum; rejects overflow by the normal STL rules.
+public function collectionsSumUInt64(array) {
+    stlColSumUIndex = uint64 0
+    stlColSumUEnd = uint64 len(array)
+    stlColSumUResult = uint64 0
+    stlColSumUElement = uint64 0
+    while stlColSumUIndex < stlColSumUEnd {
+        stlColSumUElement = array[stlColSumUIndex]
+        stlColSumUResult += stlColSumUElement
+        stlColSumUIndex += uint64 1
+    }
+    return stlColSumUResult
+}
+
+// Mean of a nonempty numeric array; empty input is a division-by-zero error.
+public function collectionsMean(array) {
+    return collectionsSum(array) / float64 len(array)
+}
+
+// Copy the half-open interval [start,stop) of an ordinary numeric array.
+// Bounds are clamped to the array; a reversed interval returns an empty array.
+// Packed numeric arrays should use the type-preserving in-place functions.
+public function collectionsSlice(array start stop) {
+    stlColSliceStartChecked = uint64 0
+    stlColSliceStopChecked = uint64 0
+    stlColSliceStartChecked = start
+    stlColSliceStopChecked = stop
+    start = uint64 stlColSliceStartChecked
+    stop = uint64 stlColSliceStopChecked
+    stlColSliceEnd = uint64 len(array)
+    if start > stlColSliceEnd { start = stlColSliceEnd }
+    if stop > stlColSliceEnd { stop = stlColSliceEnd }
+    if stop < start { stop = start }
+    stlColSliceSize = stop - start
+    stlColSliceResult = newArray(stlColSliceSize)
+    stlColSliceIndex = uint64 0
+    while stlColSliceIndex < stlColSliceSize {
+        stlColSliceResult[stlColSliceIndex] = array[start + stlColSliceIndex]
+        stlColSliceIndex += uint64 1
+    }
+    return stlColSliceResult
+}
+
+public function collectionsCopy(array) {
+    return collectionsSlice(array uint64 0 uint64 len(array))
+}
+
+// Concatenate ordinary numeric arrays without changing either input.
+public function collectionsConcat(left right) {
+    stlColConcatLeft = uint64 len(left)
+    stlColConcatRight = uint64 len(right)
+    stlColConcatResult = newArray(stlColConcatLeft + stlColConcatRight)
+    stlColConcatIndex = uint64 0
+    while stlColConcatIndex < stlColConcatLeft {
+        stlColConcatResult[stlColConcatIndex] = left[stlColConcatIndex]
+        stlColConcatIndex += uint64 1
+    }
+    stlColConcatIndex = uint64 0
+    while stlColConcatIndex < stlColConcatRight {
+        stlColConcatResult[stlColConcatLeft + stlColConcatIndex] = right[stlColConcatIndex]
+        stlColConcatIndex += uint64 1
+    }
+    return stlColConcatResult
+}

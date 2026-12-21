@@ -137,6 +137,7 @@ int main(void) {
     for(unsigned i=0;i<64;i++) {
         slots[i].token=TOKEN|(i+1); slots[i].kind=i%2+1; slots[i].family=i%3?23:2;
         assert(mirror_find6(slots[i].token,0,0)==slots+i);
+        assert(!mirror_find6(slots[i].token | UINT64_C(0x2000000000000000),0,0));
         assert(mirror_find6(slots[i].token,slots[i].kind,slots[i].family)==slots+i);
         assert(!mirror_find6(slots[i].token,3-slots[i].kind,0));
         assert(!mirror_find6(slots[i].token,0,slots[i].family==2?23:2));

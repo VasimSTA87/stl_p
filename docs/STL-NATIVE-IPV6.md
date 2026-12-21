@@ -168,8 +168,9 @@ sockets, full-width and zero-valued handles, Windows sockaddr_in6
 layout and fifth/sixth arguments; it tests 64-slot registry indexing.
 Neither test runs the C# compiler or emitted Windows PE.
 
-Still pending: TLS/DTLS, asynchronous DNS, multicast join/leave and
-IOCP/thread-safe sockets. IPv6 networking alone is not encrypted or
+Patch 25 provides separate HTTPS requests via WinHTTP (see STL-NATIVE-HTTPS.md).
+Patch 26 adds multicast membership, source filters and options (see STL-NATIVE-MULTICAST.md).
+Still pending: raw TLS/DTLS sockets, asynchronous DNS and IOCP/thread-safe sockets. IPv6 networking alone is not encrypted or
 authenticated.
 
 Microsoft API references:

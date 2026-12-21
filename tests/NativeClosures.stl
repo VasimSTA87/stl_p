@@ -1,0 +1,70 @@
+function apply(callback value) {
+    return callback(value)
+}
+function squareNamed(value) return value * value
+function newAdder(offset) return x => x + offset
+function newCounter(start) {
+    count = start
+    return () => {
+        count++
+        return count
+    }
+}
+function sharedCells(start) {
+    state = start
+    increment = () => {
+        state++
+        return state
+    }
+    get = () => state
+    return which => which == 0 ? increment() ; get()
+}
+function choose(flag) {
+    if flag {
+        return v => v + 1
+    } else {
+        return v => v * 2
+    }
+}
+
+writeln apply(squareNamed 6)
+writeln apply(x => x + 1 8)
+f = newAdder(5)
+g = newAdder(20)
+writeln f(10)
+writeln g(10)
+c = newCounter(0)
+d = newCounter(10)
+writeln c()
+writeln c()
+writeln d()
+writeln c()
+shared = sharedCells(40)
+writeln shared(0)
+writeln shared(1)
+writeln shared(0)
+writeln shared(1)
+base = 2
+scale = x => x * base
+base = 3
+writeln scale(4)
+alias = scale
+scale = x => x + 1
+writeln alias(4)
+writeln scale(4)
+selected = choose(1)
+writeln selected(5)
+selected = choose(0)
+writeln selected(5)
+curried = x => y => x + y
+plusTwo = curried(2)
+writeln plusTwo(7)
+function exactCapture(n) return () => n
+big = exactCapture(uint64 9007199254740993)
+writeln big()
+function privateRecursive() {
+    fact = n => n <= 1 ? 1 ; n * fact(n - 1)
+    return fact
+}
+factorial = privateRecursive()
+writeln factorial(5)

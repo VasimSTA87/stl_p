@@ -1,0 +1,187 @@
+// STL standard library: mathematics, implemented entirely in STL.
+// Import with: import stl stlmath
+// Real-valued functions use float64. Integer functions use uint64 or int64.
+// Names beginning with stlMath identify module-local working variables.
+
+public function mathAbs(x) {
+    x = float64 x
+    if x < float64 0 { return -x }
+    return x
+}
+
+public function mathMin(a b) {
+    a = float64 a
+    b = float64 b
+    if a < b { return a }
+    return b
+}
+
+public function mathMax(a b) {
+    a = float64 a
+    b = float64 b
+    if a > b { return a }
+    return b
+}
+
+// Reversed bounds are accepted and normalized.
+public function mathClamp(x low high) {
+    x = float64 x
+    low = float64 low
+    high = float64 high
+    if low > high {
+        stlMathClampSwap = low
+        low = high
+        high = stlMathClampSwap
+    }
+    if x < low { return low }
+    if x > high { return high }
+    return x
+}
+
+// Linear interpolation; t outside [0,1] extrapolates.
+public function mathLerp(a b t) {
+    a = float64 a
+    b = float64 b
+    t = float64 t
+    return a * (float64 1 - t) + b * t
+}
+
+// Rounding to a signed 64-bit integer; input and result must fit int64.
+public function mathTrunc(x) {
+    return int64 x
+}
+
+public function mathFloor(x) {
+    stlMathFloorWhole = int64 x
+    x = float64 x
+    if x < float64 stlMathFloorWhole {
+        stlMathFloorWhole -= int64 1
+    }
+    return stlMathFloorWhole
+}
+
+public function mathCeil(x) {
+    stlMathCeilWhole = int64 x
+    x = float64 x
+    if x > float64 stlMathCeilWhole {
+        stlMathCeilWhole += int64 1
+    }
+    return stlMathCeilWhole
+}
+
+// Round nearest; ties go away from zero.
+public function mathRound(x) {
+    stlMathRoundWhole = int64 x
+    x = float64 x
+    stlMathRoundPart = x - float64 stlMathRoundWhole
+    if stlMathRoundPart >= float64 0.5 {
+        stlMathRoundWhole += int64 1
+    }
+    if stlMathRoundPart <= float64 -0.5 {
+        stlMathRoundWhole -= int64 1
+    }
+    return stlMathRoundWhole
+}
+
+// Square root by normalized Newton iteration.
+// Negative real inputs return -1. Zero returns zero.
+// Scaling into [1,4) keeps iteration stable for tiny and large inputs.
+public function mathSqrt(x) {
+    x = float64 x
+    if x < float64 0 { return float64 -1 }
+    if x == float64 0 { return float64 0 }
+    stlMathSqrtScale = float64 1
+    while x >= float64 4 {
+        x = x / float64 4
+        stlMathSqrtScale = stlMathSqrtScale * float64 2
+    }
+    while x < float64 1 {
+        x = x * float64 4
+        stlMathSqrtScale = stlMathSqrtScale / float64 2
+    }
+    stlMathSqrtGuess = float64 2
+    stlMathSqrtStep = 0
+    while stlMathSqrtStep < 16 {
+        stlMathSqrtGuess = (stlMathSqrtGuess + x / stlMathSqrtGuess) / float64 2
+        stlMathSqrtStep++
+    }
+    return stlMathSqrtGuess * stlMathSqrtScale
+}
+
+// An implicit assignment to a uint64 cell checks nonnegativity, integrality
+// and range without converting exact integers through binary64.
+public function mathCheckedUInt64(value) {
+    stlMathCheckedResult = uint64 0
+    stlMathCheckedResult = value
+    return stlMathCheckedResult
+}
+
+// Integer exponent >= 0. Exponentiation by squaring: O(log exponent).
+// 0^0 is defined as 1. Float overflow follows STL numeric rules.
+public function mathPowInt(base exponent) {
+    base = float64 base
+    exponent = uint64 mathCheckedUInt64(exponent)
+    stlMathPowResult = float64 1
+    while exponent > uint64 0 {
+        stlMathPowHalf = exponent / uint64 2
+        if exponent - stlMathPowHalf * uint64 2 != uint64 0 {
+            stlMathPowResult = stlMathPowResult * base
+        }
+        exponent = stlMathPowHalf
+        if exponent > uint64 0 { base = base * base }
+    }
+    return stlMathPowResult
+}
+
+// Unsigned integer functions require nonnegative integral inputs.
+// Fractional, negative or out-of-range inputs fail checked conversion.
+// Division by zero and uint64 overflow follow STL's checked arithmetic.
+public function mathMod(a b) {
+    a = uint64 mathCheckedUInt64(a)
+    b = uint64 mathCheckedUInt64(b)
+    return a - (a / b) * b
+}
+
+public function mathGcd(a b) {
+    a = uint64 mathCheckedUInt64(a)
+    b = uint64 mathCheckedUInt64(b)
+    while b != uint64 0 {
+        stlMathGcdRemainder = a - (a / b) * b
+        a = b
+        b = stlMathGcdRemainder
+    }
+    return a
+}
+
+public function mathLcm(a b) {
+    a = uint64 mathCheckedUInt64(a)
+    b = uint64 mathCheckedUInt64(b)
+    if a == uint64 0 { return uint64 0 }
+    if b == uint64 0 { return uint64 0 }
+    return (a / mathGcd(a b)) * b
+}
+
+// Exact result for 0..20; larger results overflow uint64.
+public function mathFactorial(n) {
+    n = uint64 mathCheckedUInt64(n)
+    stlMathFactResult = uint64 1
+    while n > uint64 1 {
+        stlMathFactResult = stlMathFactResult * n
+        n -= uint64 1
+    }
+    return stlMathFactResult
+}
+
+// Trial division. Uses n/d rather than d*d to avoid uint64 overflow.
+public function mathIsPrime(n) {
+    n = uint64 mathCheckedUInt64(n)
+    if n < uint64 2 { return uint1 0 }
+    if n == uint64 2 { return uint1 1 }
+    if n - (n / uint64 2) * uint64 2 == uint64 0 { return uint1 0 }
+    stlMathPrimeDivisor = uint64 3
+    while stlMathPrimeDivisor <= n / stlMathPrimeDivisor {
+        if n - (n / stlMathPrimeDivisor) * stlMathPrimeDivisor == uint64 0 { return uint1 0 }
+        stlMathPrimeDivisor += uint64 2
+    }
+    return uint1 1
+}

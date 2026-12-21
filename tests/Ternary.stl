@@ -1,0 +1,42 @@
+// String selection, precedence and nested expressions.
+a = 10 > 4 ? "true" ; "false"
+writeln a
+a = 10 < 4 ? "true" ; "false"
+writeln a
+writeln 1 + 2 * 3 == 7 ? 101 ; 0
+writeln false ? 1 ; true ? 2 ; 3
+writeln true ? false ? 0 ; 4 ; 5
+writeln (false ? 10 ; 20) + 1
+writeln len(10 > 4 ? "abc" ; "x")
+writeln true ? uint64 9007199254740993 ; uint64 9007199254740994
+writeln false ? uint64 9007199254740993 ; uint64 9007199254740994
+
+array = true ? newArray(1 2) ; newArray(3 4)
+writeln array[1]
+
+function predicate() {
+    writeln "condition"
+    return 1
+}
+function yes() {
+    writeln "yes"
+    return 21
+}
+function no() {
+    writeln "no"
+    return 42
+}
+
+writeln predicate() ? yes() ; no()
+writeln false ? yes() ; no()
+writeln true ? int8 7 ; (int8 1 / int8 0)
+
+function factorial(n) {
+    return n == 0 ? 1 ; n * factorial(n - 1)
+}
+writeln factorial(5)
+writeln uint1 0 ? "bad" ; "ok"
+
+if (1 == 1 ? 1 ; 0) {
+    writeln 8
+}

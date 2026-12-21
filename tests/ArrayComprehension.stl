@@ -1,0 +1,56 @@
+a = i = 0 i < 10 i++ i
+writeln len(a)
+writeln a[0]
+writeln a[9]
+
+squares = i = 0 i < 25 i++ i * i
+writeln len(squares)
+writeln squares[8]
+writeln squares[24]
+
+odd = k = 1 k < 10 k += 2 k
+writeln len(odd)
+writeln odd[4]
+
+reverse = j = 4 j >= 0 j-- j
+writeln len(reverse)
+writeln reverse[0]
+writeln reverse[4]
+
+empty = i = 10 i < 10 i++ i
+writeln len(empty)
+
+i = 77
+shadow = i = 0 i < 2 i++ i
+writeln i
+writeln shadow[1]
+
+typed = u = uint64 0 u < uint64 20 u += uint64 1 u + uint64 9007199254740993
+writeln len(typed)
+writeln typed[0]
+writeln typed[19]
+
+text = j = 0 j < 33 j++ "item" + j
+writeln len(text)
+writeln text[32]
+
+grid = i = 0 i < 3 i++ (j = 0 j < 2 j++ i * 10 + j)
+writeln len(grid)
+writeln arrGet(grid 2 1)
+
+function countTest(n) {
+    writeln n
+    return n < 3
+}
+function selectTest(n) {
+    writeln "value" + n
+    return n + 5
+}
+calls = i = 0 countTest(i) i++ selectTest(i)
+writeln len(calls)
+writeln calls[2]
+
+function range(n) {
+    return i = 0 i < n i++ i
+}
+writeln len(range(17))

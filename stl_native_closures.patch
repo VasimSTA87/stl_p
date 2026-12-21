@@ -1,0 +1,1017 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.Closures.cs b/STL/Compiler/Native/NativeCompiler.Closures.cs
+new file mode 100644
+index 0000000..7e41543
+--- /dev/null
++++ b/STL/Compiler/Native/NativeCompiler.Closures.cs
+@@ -0,0 +1,451 @@
++using System;
++using System.Collections.Generic;
++using STL.Expressions;
++using STL.LIb;
++using STL.Statements;
++
++namespace STL.Compiler.Native
++{
++    internal sealed partial class NativeCompiler
++    {
++        // A closure is a traced record containing a descriptor ID followed by
++        // references to shared, heap-allocated cells. A kind describes the
++        // possible descriptors; the record itself selects the actual target.
++        private const int FirstClosureKind = 2000;
++        private sealed class ClosureShape
++        {
++            internal ValueKind Kind;
++            internal FunctionDefineStatement Definition;
++            internal LambdaExpression Expression;
++            internal bool Named;
++            internal string SelfName;
++            internal string[] Names;
++            internal ValueKind[] Captures;
++        }
++        private sealed class ClosureBox
++        {
++            internal int Slot;
++            internal ValueKind Kind;
++        }
++        private readonly List<ClosureShape> closureShapes = new List<ClosureShape>();
++        private readonly Dictionary<ValueKind, List<ClosureShape>> closureTypes =
++            new Dictionary<ValueKind, List<ClosureShape>>();
++        private readonly Dictionary<string, ValueKind> closureUnions =
++            new Dictionary<string, ValueKind>(StringComparer.Ordinal);
++        private int nextClosureKind = FirstClosureKind;
++        private readonly Dictionary<string, ValueKind> mainBoxes =
++            new Dictionary<string, ValueKind>(StringComparer.Ordinal);
++        private Dictionary<string, ValueKind> inferringBoxes;
++        private FunctionInfo inferringFunction;
++        private Dictionary<string, ValueKind?> mainKinds;
++        private readonly Dictionary<string, int> globalClosureData = new Dictionary<string, int>(StringComparer.Ordinal);
++        private readonly Dictionary<string, ClosureBox> boxes = new Dictionary<string, ClosureBox>(StringComparer.Ordinal);
++        private readonly HashSet<string> comprehensionCounters = new HashSet<string>(StringComparer.Ordinal);
++        private bool emittingFunction, rootlessClosureFrame;
++
++        private static bool IsClosureKind(ValueKind kind) { return (int)kind >= FirstClosureKind; }
++        private static bool IsClosureKind(ValueKind? kind) { return kind.HasValue && IsClosureKind(kind.Value); }
++
++        private static CompilerException ClosureError(string message)
++        { return new CompilerException("Native closure: " + message, 0); }
++
++        // Only names referenced by the body (including nested lambdas) can
++        // become captures. A nested parameter or comprehension counter hides
++        // the name in its own lexical region.
++        private static void ClosureNames(object node, HashSet<string> names)
++        {
++            if (node == null) return;
++            if (node is VariableExpression variable) { names.Add(variable.NativeName); return; }
++            if (node is FunctionalExpression call)
++            {
++                names.Add(call.NativeName);
++                foreach (var arg in call.NativeArguments) ClosureNames(arg, names);
++                return;
++            }
++            if (node is LambdaExpression lambda)
++            {
++                var inner = new HashSet<string>(StringComparer.Ordinal);
++                ClosureNames(lambda.Body, inner);
++                inner.ExceptWith(lambda.Parameters);
++                names.UnionWith(inner); return;
++            }
++            if (node is ArrayComprehensionExpression comprehension)
++            {
++                ClosureNames(comprehension.Initial, names);
++                var inner = new HashSet<string>(StringComparer.Ordinal);
++                ClosureNames(comprehension.Condition, inner);
++                ClosureNames(comprehension.Increment, inner);
++                ClosureNames(comprehension.Selector, inner);
++                inner.Remove(comprehension.Variable);
++                names.UnionWith(inner); return;
++            }
++            if (node is BinaryExpression binary) { ClosureNames(binary.NativeLeft, names); ClosureNames(binary.NativeRight, names); return; }
++            if (node is ConditionalExpression comparison) { ClosureNames(comparison.NativeLeft, names); ClosureNames(comparison.NativeRight, names); return; }
++            if (node is UnaryExpression unary) { ClosureNames(unary.NativeOperand, names); return; }
++            if (node is ExplicitTypeExpression explicitType) { ClosureNames(explicitType.NativeOperand, names); return; }
++            if (node is TernaryExpression ternary)
++            {
++                ClosureNames(ternary.Condition, names); ClosureNames(ternary.WhenTrue, names); ClosureNames(ternary.WhenFalse, names); return;
++            }
++            if (node is ArrayAccesExpression index) { names.Add(index.NativeVariable); ClosureNames(index.NativeIndex, names); return; }
++            if (node is AssigmentStatement assignment) { names.Add(assignment.NativeVariable); ClosureNames(assignment.NativeExpression, names); return; }
++            if (node is ArrayAssigmentStatement element)
++            {
++                names.Add(element.NativeVariable); ClosureNames(element.NativeIndex, names); ClosureNames(element.NativeExpression, names); return;
++            }
++            if (node is BlockStatement block) { foreach (var child in block.NativeStatements) ClosureNames(child, names); return; }
++            if (node is ReturnStatement returned) { ClosureNames(returned.NativeExpression, names); return; }
++            if (node is FunctionalStatement statement) { ClosureNames(statement.NativeFunction, names); return; }
++            if (node is WriteStatement write) { ClosureNames(write.NativeExpression, names); return; }
++            if (node is WriteLineStatement line) { ClosureNames(line.NativeExpression, names); return; }
++            if (node is IfStatement conditional)
++            {
++                ClosureNames(conditional.NativeCondition, names); ClosureNames(conditional.NativeThen, names); ClosureNames(conditional.NativeElse, names); return;
++            }
++            if (node is WhileStatement loop) { ClosureNames(loop.NativeCondition, names); ClosureNames(loop.NativeBody, names); return; }
++            if (node is DoWhileStatement doLoop) { ClosureNames(doLoop.NativeCondition, names); ClosureNames(doLoop.NativeBody, names); return; }
++            if (node is ForStatement forLoop)
++            {
++                ClosureNames(forLoop.NativeInitialization, names); ClosureNames(forLoop.NativeCondition, names);
++                ClosureNames(forLoop.NativeIncrement, names); ClosureNames(forLoop.NativeBody, names);
++            }
++        }
++
++        private static void RequireFixedCapture(Dictionary<string, ValueKind> plan, string name, ValueKind kind)
++        {
++            ValueKind previous;
++            if (kind == ValueKind.RuntimeNumeric || (plan.TryGetValue(name, out previous) && previous != kind))
++                throw ClosureError("captured variable '" + name + "' must retain a single concrete type.");
++            plan[name] = kind;
++        }
++
++        private ValueKind? DescribeLambda(LambdaExpression lambda, Dictionary<string, ValueKind?> locals, bool infer, string self = null)
++        {
++            var referenced = new HashSet<string>(StringComparer.Ordinal);
++            ClosureNames(lambda, referenced);
++            var names = new List<string>();
++            foreach (string parameter in lambda.Parameters)
++                if (parameter == "pi" || parameter == "e" || parameter == "zero" || staticLambdaNames.Contains(parameter))
++                    throw ClosureError("invalid parameter '" + parameter + "'.");
++            foreach (string name in referenced)
++            {
++                if (name == "pi" || name == "e" || name == "zero") continue;
++                if (locals.ContainsKey(name) || name == self) names.Add(name);
++            }
++            names.Sort(StringComparer.Ordinal);
++            var captures = new ValueKind[names.Count];
++            for (int i = 0; i < names.Count; i++)
++            {
++                string name = names[i];
++                if (name == self) continue; // descriptor is its own recursive capture type
++                if (!locals[name].HasValue) return null;
++                if (comprehensionCounters.Contains(name))
++                    throw ClosureError("capturing an array-comprehension counter is not supported yet.");
++                captures[i] = locals[name].Value;
++                if (infer) RequireFixedCapture(inferringBoxes, name, captures[i]);
++            }
++
++            foreach (ClosureShape shape in closureShapes)
++            {
++                if (!ReferenceEquals(shape.Expression, lambda) || shape.Names.Length != names.Count || shape.SelfName != self) continue;
++                bool same = true;
++                for (int i = 0; i < names.Count; i++)
++                    same &= shape.Names[i] == names[i] && (names[i] == self || shape.Captures[i] == captures[i]);
++                if (same)
++                {
++                    if (infer && self != null) RequireFixedCapture(inferringBoxes, self, shape.Kind);
++                    return shape.Kind;
++                }
++            }
++            if (!infer) throw ClosureError("unresolved lambda descriptor.");
++            if (closureShapes.Count >= 128) throw ClosureError("lambda descriptor limit (128) exceeded.");
++            var created = new ClosureShape
++            {
++                Kind = (ValueKind)nextClosureKind++, Expression = lambda, SelfName = self,
++                Definition = new FunctionDefineStatement("$lambda" + closureShapes.Count,
++                    new List<string>(lambda.Parameters), lambda.Body),
++                Names = names.ToArray(), Captures = captures
++            };
++            if (self != null)
++            {
++                created.Captures[names.IndexOf(self)] = created.Kind;
++                RequireFixedCapture(inferringBoxes, self, created.Kind);
++            }
++            closureShapes.Add(created);
++            closureTypes.Add(created.Kind, new List<ClosureShape> { created });
++            inferenceChanged = true;
++            return created.Kind;
++        }
++
++        private ValueKind? InferLambdaBinding(AssigmentStatement binding, Dictionary<string, ValueKind?> locals)
++        {
++            var lambda = binding.NativeExpression as LambdaExpression;
++            if (lambda == null || locals.ContainsKey(binding.NativeVariable))
++                return InferExpression(binding.NativeExpression, locals);
++            var referenced = new HashSet<string>(StringComparer.Ordinal);
++            ClosureNames(lambda, referenced);
++            return DescribeLambda(lambda, locals, true, referenced.Contains(binding.NativeVariable) ? binding.NativeVariable : null);
++        }
++
++        private ValueKind NamedFunctionClosure(FunctionDefineStatement definition, bool infer)
++        {
++            foreach (var shape in closureShapes)
++                if (shape.Named && ReferenceEquals(shape.Definition, definition)) return shape.Kind;
++            if (!infer) throw ClosureError("unresolved named function value.");
++            if (closureShapes.Count >= 128) throw ClosureError("lambda descriptor limit (128) exceeded.");
++            var created = new ClosureShape
++            {
++                Named = true, Kind = (ValueKind)nextClosureKind++, Definition = definition,
++                Names = new string[0], Captures = new ValueKind[0]
++            };
++            closureShapes.Add(created);
++            closureTypes.Add(created.Kind, new List<ClosureShape> { created });
++            inferenceChanged = true;
++            return created.Kind;
++        }
++
++        private ValueKind UnionClosures(ValueKind left, ValueKind right)
++        {
++            if (left == right) return left;
++            var members = new List<ClosureShape>(closureTypes[left]);
++            foreach (ClosureShape shape in closureTypes[right])
++                if (!members.Contains(shape)) members.Add(shape);
++            members.Sort((a, b) => ((int)a.Kind).CompareTo((int)b.Kind));
++            if (members.Count == 1) return members[0].Kind;
++            var key = new System.Text.StringBuilder();
++            foreach (var shape in members) key.Append((int)shape.Kind).Append(',');
++            ValueKind kind;
++            if (!closureUnions.TryGetValue(key.ToString(), out kind))
++            {
++                kind = (ValueKind)nextClosureKind++;
++                closureUnions.Add(key.ToString(), kind);
++                closureTypes.Add(kind, members);
++            }
++            return kind;
++        }
++
++        private bool FitsClosure(ValueKind actual, ValueKind expected)
++        {
++            if (actual == expected) return true;
++            if (!IsClosureKind(actual) || !IsClosureKind(expected)) return false;
++            foreach (var shape in closureTypes[actual])
++                if (!closureTypes[expected].Contains(shape)) return false;
++            return true;
++        }
++
++        private ValueKind? MergeClosureResult(ValueKind? a, ValueKind? b)
++        {
++            if (!a.HasValue || !b.HasValue) return a ?? b;
++            if (a == b) return a;
++            if (IsClosureKind(a) && IsClosureKind(b)) return UnionClosures(a.Value, b.Value);
++            throw ClosureError("possible call targets return incompatible types.");
++        }
++
++        private FunctionInfo ClosureSpecialization(ClosureShape shape, ValueKind[] args, bool infer)
++        {
++            if (args.Length != shape.Definition.NativeParameters.Count)
++                throw ClosureError("incorrect argument count (expected " + shape.Definition.NativeParameters.Count + ").");
++            if (Array.IndexOf(args, ValueKind.RuntimeNumeric) >= 0)
++                throw ClosureError("explicitly convert runtime-typed numeric arguments.");
++            FunctionInfo info;
++            if (infer)
++            {
++                info = GetSpecialization(shape.Definition, args);
++                if (!shape.Named) info.Closure = shape;
++            }
++            else if (!specializations.TryGetValue(Signature(shape.Definition.NativeName, args), out info) ||
++                     !info.ReturnKind.HasValue)
++                throw ClosureError("unresolved call specialization.");
++            return info;
++        }
++
++        private bool InferCallable(string name, Dictionary<string, ValueKind?> locals, out ValueKind? type)
++        {
++            if (foreignFunctions.ContainsKey(name) || IsMachineIntrinsic(name)) { type = null; return false; }
++            if (locals.TryGetValue(name, out type)) return !type.HasValue || IsClosureKind(type);
++            // Main lives until program exit. Named functions may access a
++            // global callable through its rooted main-frame cell.
++            if (inferringFunction != null && mainKinds != null &&
++                mainKinds.TryGetValue(name, out type) && (!type.HasValue || IsClosureKind(type)))
++            {
++                if (type.HasValue) RequireFixedCapture(mainBoxes, name, type.Value);
++                return true;
++            }
++            type = null; return false;
++        }
++
++        private ValueKind? InferClosureCall(FunctionalExpression call, ValueKind? callable, Dictionary<string, ValueKind?> locals)
++        {
++            var types = new ValueKind[call.NativeArguments.Count];
++            bool known = callable.HasValue;
++            for (int i = 0; i < types.Length; i++)
++            {
++                ValueKind? arg = InferExpression(call.NativeArguments[i], locals);
++                if (arg.HasValue) types[i] = arg.Value;
++                else known = false;
++            }
++            if (!known) return null;
++            ValueKind? result = null;
++            foreach (var shape in closureTypes[callable.Value])
++                result = MergeClosureResult(result, ClosureSpecialization(shape, types, true).ReturnKind);
++            return result;
++        }
++
++        private void InitializeClosureBoxes(Dictionary<string, ValueKind> plan, ClosureShape incoming, int environment)
++        {
++            boxes.Clear();
++            if (incoming != null)
++            {
++                for (int i = 0; i < incoming.Names.Length; i++)
++                {
++                    string name = incoming.Names[i];
++                    int slot = emitter.NewVariableSlot();
++                    emitter.LoadClosureField(environment, i + 1);
++                    emitter.StoreSlot(slot);
++                    boxes.Add(name, new ClosureBox { Kind = incoming.Captures[i], Slot = slot });
++                    variables.Add(name, slot); kinds.Add(name, incoming.Captures[i]); assigned.Add(name);
++                }
++            }
++            var ordered = new List<string>(plan.Keys);
++            ordered.Sort(StringComparer.Ordinal);
++            foreach (string name in ordered)
++            {
++                if (boxes.ContainsKey(name)) continue;
++                ValueKind kind = plan[name];
++                int cell = emitter.NewVariableSlot();
++                emitter.LoadNumber(1); emitter.NewArray(); emitter.StoreSlot(cell);
++                if (assigned.Contains(name))
++                {
++                    if (kinds[name] != kind) throw ClosureError("captured variable '" + name + "' changes type.");
++                    emitter.LoadSlot(variables[name]);
++                    emitter.StoreClosureField(cell, 0);
++                    emitter.ClearNamedRoot(variables[name]);
++                }
++                boxes.Add(name, new ClosureBox { Kind = kind, Slot = cell });
++                if (!emittingFunction)
++                {
++                    int data = emitter.NewClosureGlobal();
++                    globalClosureData.Add(name, data);
++                    emitter.LoadSlot(cell); emitter.StoreClosureGlobal(data);
++                }
++            }
++        }
++
++        private void LoadNamedValue(string name, int ordinarySlot)
++        {
++            ClosureBox box;
++            if (boxes.TryGetValue(name, out box)) emitter.LoadClosureField(box.Slot, 0);
++            else emitter.LoadSlot(ordinarySlot);
++        }
++
++        private bool StoreBoxedValue(string name, ValueKind kind)
++        {
++            ClosureBox box;
++            if (!boxes.TryGetValue(name, out box)) return false;
++            if (kind != box.Kind)
++                throw ClosureError("captured variable '" + name + "' must retain a single concrete type.");
++            emitter.StoreClosureField(box.Slot, 0);
++            variables[name] = box.Slot; kinds[name] = box.Kind;
++            assigned.Add(name); uncertain.Remove(name);
++            return true;
++        }
++
++        private ValueKind EmitLambda(LambdaExpression lambda)
++        {
++            if (rootlessClosureFrame) throw ClosureError("closures require a GC-rooted frame.");
++            var locals = new Dictionary<string, ValueKind?>(StringComparer.Ordinal);
++            foreach (string name in assigned)
++                if (kinds.ContainsKey(name)) locals[name] = kinds[name];
++            string self = null;
++            foreach (var shape in closureShapes)
++            {
++                ClosureBox cell;
++                if (ReferenceEquals(shape.Expression, lambda) && shape.SelfName != null &&
++                    boxes.TryGetValue(shape.SelfName, out cell) && cell.Kind == shape.Kind &&
++                    !locals.ContainsKey(shape.SelfName)) { self = shape.SelfName; break; }
++            }
++            ValueKind? kind = DescribeLambda(lambda, locals, false, self);
++            if (!kind.HasValue) throw ClosureError("cannot infer lambda descriptor.");
++            return EmitClosureRecord(closureTypes[kind.Value][0]);
++        }
++
++        private ValueKind EmitNamedFunctionClosure(FunctionDefineStatement definition)
++        {
++            return EmitClosureRecord(closureTypes[NamedFunctionClosure(definition, false)][0]);
++        }
++
++        private ValueKind EmitClosureRecord(ClosureShape shape)
++        {
++            if (rootlessClosureFrame) throw ClosureError("closures require a GC-rooted frame.");
++            int record = emitter.NewSlot();
++            emitter.LoadNumber(shape.Names.Length + 1); emitter.NewArray(); emitter.StoreSlot(record);
++            emitter.LoadInteger((ulong)shape.Kind); emitter.StoreClosureField(record, 0);
++            for (int i = 0; i < shape.Names.Length; i++)
++            {
++                ClosureBox box;
++                if (!boxes.TryGetValue(shape.Names[i], out box))
++                    throw ClosureError("missing shared capture cell '" + shape.Names[i] + "'.");
++                emitter.LoadSlot(box.Slot); emitter.StoreClosureField(record, i + 1);
++            }
++            emitter.LoadSlot(record);
++            return shape.Kind;
++        }
++
++        private bool EmittedCallable(string name, out ValueKind kind)
++        {
++            if (foreignFunctions.ContainsKey(name) || IsMachineIntrinsic(name)) { kind = ValueKind.Number; return false; }
++            if (uncertain.Contains(name)) throw ClosureError("call target '" + name + "' has no definite type.");
++            if (assigned.Contains(name) && kinds.TryGetValue(name, out kind)) return IsClosureKind(kind);
++            int data;
++            if (emittingFunction && globalClosureData.TryGetValue(name, out data) && mainBoxes.TryGetValue(name, out kind))
++                return IsClosureKind(kind);
++            kind = ValueKind.Number; return false;
++        }
++
++        private void LoadCallable(string name)
++        {
++            if (rootlessClosureFrame) throw ClosureError("closure values require a GC-rooted frame.");
++            int slot;
++            if (assigned.Contains(name) && variables.TryGetValue(name, out slot)) LoadNamedValue(name, slot);
++            else
++            {
++                emitter.LoadClosureGlobal(globalClosureData[name]);
++                int globalCell = emitter.NewSlot(); emitter.StoreSlot(globalCell);
++                emitter.LoadClosureField(globalCell, 0);
++            }
++        }
++
++        private ValueKind EmitClosureCall(FunctionalExpression call, ValueKind callable)
++        {
++            if (rootlessClosureFrame) throw ClosureError("closure calls require a GC-rooted frame.");
++            // Hidden first argument carries the environment. Explicit
++            // arguments are evaluated left-to-right exactly once.
++            int first = emitter.NewSlot();
++            var types = new ValueKind[call.NativeArguments.Count];
++            for (int i = 0; i < types.Length; i++) emitter.NewSlot();
++            for (int i = 0; i < types.Length; i++)
++            {
++                types[i] = EmitExpression(call.NativeArguments[i]);
++                emitter.StoreSlot(first + (i + 1) * 8);
++            }
++            LoadCallable(call.NativeName); emitter.StoreSlot(first);
++            emitter.LoadClosureField(first, 0);
++            int tag = emitter.NewSlot(); emitter.StoreSlot(tag);
++            var end = new X64Emitter.Label();
++            ValueKind? result = null;
++            foreach (ClosureShape shape in closureTypes[callable])
++            {
++                FunctionInfo info = ClosureSpecialization(shape, types, false);
++                var next = new X64Emitter.Label();
++                emitter.JumpIfTagDiffers(tag, (ulong)shape.Kind, next);
++                emitter.Call(info.Entry, shape.Named ? (types.Length == 0 ? -1 : first + 8) : first);
++                emitter.Jump(end);
++                emitter.Mark(next);
++                result = MergeClosureResult(result, info.ReturnKind);
++            }
++            emitter.RuntimeFailure("invalid closure descriptor");
++            emitter.Mark(end);
++            return result.Value;
++        }
++    }
++}
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index ec02478..ee31a74 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -12,3 +12,3 @@ namespace STL.Compiler.Native
+     // Unsupported nodes fail before any executable is written.
+-    internal sealed class NativeCompiler
++    internal sealed partial class NativeCompiler
+     {
+@@ -669,2 +669,4 @@ namespace STL.Compiler.Native
+             internal ValueKind? ReturnKind;
++            internal ClosureShape Closure;
++            internal readonly Dictionary<string, ValueKind> Boxes = new Dictionary<string, ValueKind>(StringComparer.Ordinal);
+             internal X64Emitter.Label Entry = new X64Emitter.Label();
+@@ -820,3 +822,3 @@ namespace STL.Compiler.Native
+                     var lambda = binding == null ? null : binding.NativeExpression as LambdaExpression;
+-                    if (lambda != null)
++                    if (lambda != null && isModule)
+                     {
+@@ -914,2 +916,3 @@ namespace STL.Compiler.Native
+             InferSignatures(root);
++            InitializeClosureBoxes(mainBoxes, null, -1);
+             PrepareParallelImports();
+@@ -978,2 +981,3 @@ namespace STL.Compiler.Native
+             variables.Clear(); kinds.Clear(); assigned.Clear(); uncertain.Clear(); namedSlots.Clear(); runtimeCells.Clear();
++            emittingFunction = true; boxes.Clear();
+             controlDepth = 0;
+@@ -988,3 +992,12 @@ namespace STL.Compiler.Native
+                 info.ParameterKinds[0] == ValueKind.Number && parallelEntries.ContainsKey(info.Definition.NativeName));
++            rootlessClosureFrame = worker;
++            if (worker && (info.Closure != null || info.Boxes.Count != 0))
++                throw ClosureError("closures are not available in rootless numeric/native-thread workers.");
+             emitter.BeginFrame(!worker, nativeThread);
++            int environment = -1;
++            if (info.Closure != null)
++            {
++                environment = emitter.NewVariableSlot();
++                emitter.StoreIncomingArgument(0, environment);
++            }
+             var parameters = info.Definition.NativeParameters;
+@@ -997,3 +1010,3 @@ namespace STL.Compiler.Native
+                 assigned.Add(parameters[i]);
+-                emitter.StoreIncomingArgument(i, slot);
++                emitter.StoreIncomingArgument(i + (info.Closure == null ? 0 : 1), slot);
+             }
+@@ -1002,2 +1015,3 @@ namespace STL.Compiler.Native
+             InitializeNumber("zero", 0);
++            InitializeClosureBoxes(info.Boxes, info.Closure, environment);
+             EmitStatement(info.Definition.NativeBody);
+@@ -1059,4 +1073,6 @@ namespace STL.Compiler.Native
+                 var main = InitialKinds();
++                inferringFunction = null; inferringBoxes = mainBoxes;
+                 foreach (Statement child in root.NativeStatements)
+                     if (!(child is FunctionDefineStatement)) InferStatement(child, main, null);
++                mainKinds = main;
+                 for (int i = 0; i < functionOrder.Count; i++)
+@@ -1064,3 +1080,7 @@ namespace STL.Compiler.Native
+                     FunctionInfo info = functionOrder[i];
++                    inferringFunction = info; inferringBoxes = info.Boxes;
+                     var locals = InitialKinds();
++                    if (info.Closure != null)
++                        for (int c = 0; c < info.Closure.Names.Length; c++)
++                            locals.Add(info.Closure.Names[c], info.Closure.Captures[c]);
+                     for (int j = 0; j < info.ParameterKinds.Length; j++)
+@@ -1233,2 +1253,8 @@ namespace STL.Compiler.Native
+             if (!kind.HasValue) return;
++            if (IsClosureKind(info.ReturnKind) && IsClosureKind(kind))
++            {
++                ValueKind merged = UnionClosures(info.ReturnKind.Value, kind.Value);
++                if (merged != info.ReturnKind.Value) { info.ReturnKind = merged; inferenceChanged = true; }
++                return;
++            }
+             if (info.ReturnKind.HasValue && info.ReturnKind.Value != kind.Value)
+@@ -1340,3 +1366,3 @@ namespace STL.Compiler.Native
+                     throw new CompilerException("Native: static lambda '" + assignment.NativeVariable + "' cannot be reassigned.", 0);
+-                ValueKind? next = InferExpression(assignment.NativeExpression, locals);
++                ValueKind? next = InferLambdaBinding(assignment, locals);
+                 ValueKind? previous;
+@@ -1393,2 +1419,4 @@ namespace STL.Compiler.Native
+                             locals.Add(pair.Key, pair.Value == other ? pair.Value :
++                                IsClosureKind(pair.Value) && IsClosureKind(other) ?
++                                    (ValueKind?)UnionClosures(pair.Value.Value, other.Value) :
+                                 pair.Value.HasValue && other.HasValue && IsRuntimeNumericKind(pair.Value.Value) && IsRuntimeNumericKind(other.Value)
+@@ -1430,4 +1458,4 @@ namespace STL.Compiler.Native
+         {
+-            if (expression is LambdaExpression)
+-                throw new CompilerException("Native: only top-level named lambda bindings are supported; runtime lambdas and closures require the interpreter.", 0);
++            var lambda = expression as LambdaExpression;
++            if (lambda != null) return DescribeLambda(lambda, locals, true);
+             var explicitInteger = expression as ExplicitTypeExpression;
+@@ -1450,2 +1478,4 @@ namespace STL.Compiler.Native
+                     throw new CompilerException("Native: explicitly convert runtime-typed ternary results.", 0);
++                if (IsClosureKind(whenTrue) && IsClosureKind(whenFalse))
++                    return UnionClosures(whenTrue.Value, whenFalse.Value);
+                 if (whenTrue.HasValue && whenFalse.HasValue && whenTrue.Value != whenFalse.Value)
+@@ -1474,10 +1504,15 @@ namespace STL.Compiler.Native
+                 inner[comprehension.Variable] = initial;
+-                ValueKind? test = InferExpression(comprehension.Condition, inner);
+-                if (test.HasValue && !IsNumericKind(test.Value) && !IsSizedNumeric(test.Value) && test.Value != ValueKind.RuntimeNumeric)
+-                    throw new CompilerException("Native: array comprehension condition must be numeric.", 0);
+-                ValueKind? update = InferExpression(comprehension.Increment.NativeExpression, inner);
+-                if (initial.HasValue && update.HasValue)
+-                    ValidateComprehensionUpdate(initial.Value, update.Value, comprehension.Increment.NativeExpression);
+-                ValueKind? selected = InferExpression(comprehension.Selector, inner);
+-                return selected.HasValue ? (ValueKind?)ComprehensionArrayKind(selected.Value) : null;
++                bool addedCounter = comprehensionCounters.Add(comprehension.Variable);
++                try
++                {
++                    ValueKind? test = InferExpression(comprehension.Condition, inner);
++                    if (test.HasValue && !IsNumericKind(test.Value) && !IsSizedNumeric(test.Value) && test.Value != ValueKind.RuntimeNumeric)
++                        throw new CompilerException("Native: array comprehension condition must be numeric.", 0);
++                    ValueKind? update = InferExpression(comprehension.Increment.NativeExpression, inner);
++                    if (initial.HasValue && update.HasValue)
++                        ValidateComprehensionUpdate(initial.Value, update.Value, comprehension.Increment.NativeExpression);
++                    ValueKind? selected = InferExpression(comprehension.Selector, inner);
++                    return selected.HasValue ? (ValueKind?)ComprehensionArrayKind(selected.Value) : null;
++                }
++                finally { if (addedCounter) comprehensionCounters.Remove(comprehension.Variable); }
+             }
+@@ -1496,6 +1531,10 @@ namespace STL.Compiler.Native
+                 ValueKind? kind;
+-                if (staticLambdaNames.Contains(variable.NativeName))
+-                    throw new CompilerException("Native: static lambda '" + variable.NativeName + "' is callable only by name; function values require the interpreter.", 0);
+                 if (!locals.TryGetValue(variable.NativeName, out kind))
++                {
++                    if (InferCallable(variable.NativeName, locals, out kind)) return kind;
++                    FunctionDefineStatement reference;
++                    if (functions.TryGetValue(variable.NativeName, out reference))
++                        return NamedFunctionClosure(reference, true);
+                     throw new CompilerException("Native: variable '" + variable.NativeName + "' is not definitely assigned.", 0);
++                }
+                 return kind;
+@@ -1518,2 +1557,4 @@ namespace STL.Compiler.Native
+                 ValueKind? right = InferExpression(binary.NativeRight, locals);
++                if (IsClosureKind(left) || IsClosureKind(right))
++                    throw ClosureError("a callable is not a numeric or string operand.");
+                 if (binary.NativeOperator == "+" && (left == ValueKind.String || right == ValueKind.String)) return ValueKind.String;
+@@ -1532,2 +1573,4 @@ namespace STL.Compiler.Native
+                 ValueKind? right = InferExpression(comparison.NativeRight, locals);
++                if (IsClosureKind(left) || IsClosureKind(right))
++                    throw ClosureError("a callable is not a comparison operand.");
+                 if (!left.HasValue || !right.HasValue) return null;
+@@ -1540,2 +1583,3 @@ namespace STL.Compiler.Native
+                 ValueKind? operand = InferExpression(unary.NativeOperand, locals);
++                if (IsClosureKind(operand)) throw ClosureError("a callable is not a numeric operand.");
+                 if (!operand.HasValue) return null;
+@@ -1548,2 +1592,5 @@ namespace STL.Compiler.Native
+             {
++                ValueKind? callable;
++                if (InferCallable(call.NativeName, locals, out callable))
++                    return InferClosureCall(call, callable, locals);
+                 var bitwiseCall = BitwiseBuiltinExpression(call);
+@@ -1866,2 +1913,4 @@ namespace STL.Compiler.Native
+             }
++            ValueKind callable;
++            if (EmittedCallable(call.NativeName, out callable)) return EmitClosureCall(call, callable);
+             if (!functions.TryGetValue(call.NativeName, out definition))
+@@ -3305,2 +3354,4 @@ namespace STL.Compiler.Native
+         {
++            if (IsClosureKind(kind))
++                throw ClosureError("storing functions in ordinary STL arrays is not supported yet.");
+             if (kind == ValueKind.Null || IsSizedNumeric(kind) || IsTypedArray(kind))
+@@ -3450,2 +3501,5 @@ namespace STL.Compiler.Native
+             FlowState outer = CaptureFlow();
++            ClosureBox shadowedBox;
++            boxes.TryGetValue(expression.Variable, out shadowedBox);
++            boxes.Remove(expression.Variable);
+             variables[expression.Variable] = counter;
+@@ -3528,3 +3582,7 @@ namespace STL.Compiler.Native
+             }
+-            finally { RestoreFlow(outer); }
++            finally
++            {
++                RestoreFlow(outer);
++                if (shadowedBox != null) boxes[expression.Variable] = shadowedBox;
++            }
+         }
+@@ -3543,3 +3601,3 @@ namespace STL.Compiler.Native
+                 throw new CompilerException("Native: '" + name + "' is not an array.", 0);
+-            emitter.LoadSlot(offset);
++            LoadNamedValue(name, offset);
+         }
+@@ -3576,2 +3634,3 @@ namespace STL.Compiler.Native
+         {
++            if (IsClosureKind(kind)) { emitter.LoadString("<lambda>"); emitter.Write(newline, true); return; }
+             if (IsArrayKind(kind))
+@@ -3630,2 +3689,3 @@ namespace STL.Compiler.Native
+             }
++            if (StoreBoxedValue(name, kind)) return;
+             int slot = NamedSlot(name, kind);
+@@ -3957,2 +4017,4 @@ namespace STL.Compiler.Native
+             {
++                if (boxes.ContainsKey(name))
++                    throw ClosureError("explicitly convert runtime-typed numeric assignments to captured variable '" + name + "'.");
+                 if (uncertain.Contains(name) && !explicitChange)
+@@ -4064,3 +4126,3 @@ namespace STL.Compiler.Native
+                     throw new CompilerException("Native: return outside a function.", 0);
+-                if (EmitExpression(returned.NativeExpression) != activeReturnKind)
++                if (!FitsClosure(EmitExpression(returned.NativeExpression), activeReturnKind))
+                     throw new CompilerException("Native: inconsistent function return type.", 0);
+@@ -4186,3 +4248,3 @@ namespace STL.Compiler.Native
+             return state.Uncertain.Contains(name) || (state.Assigned.Contains(name) &&
+-                state.Kinds.TryGetValue(name, out kind) && IsProtectedKind(kind));
++                state.Kinds.TryGetValue(name, out kind) && (IsProtectedKind(kind) || IsClosureKind(kind)));
+         }
+@@ -4198,3 +4260,4 @@ namespace STL.Compiler.Native
+                 bool firstKind = paths[0].Kinds.TryGetValue(name, out first);
+-                bool allAssigned = true, allSame = true, allNumeric = true, mayProtect = false;
++                bool allAssigned = true, allSame = true, allNumeric = true, allCallable = true, mayProtect = false;
++                ValueKind? callableKind = null;
+                 foreach (FlowState path in paths)
+@@ -4206,2 +4269,5 @@ namespace STL.Compiler.Native
+                     allNumeric &= hasKind && IsRuntimeNumericKind(kind);
++                    allCallable &= hasKind && IsClosureKind(kind);
++                    if (hasKind && IsClosureKind(kind))
++                        callableKind = callableKind.HasValue ? UnionClosures(callableKind.Value, kind) : kind;
+                     mayProtect |= MayBeProtected(path, name);
+@@ -4213,2 +4279,6 @@ namespace STL.Compiler.Native
+                 }
++                else if (allAssigned && allCallable)
++                {
++                    assigned.Add(name); kinds.Add(name, callableKind.Value); variables.Add(name, paths[0].Slots[name]);
++                }
+                 else if (allAssigned && allNumeric)
+@@ -4431,3 +4501,3 @@ namespace STL.Compiler.Native
+             string name = variable.NativeName;
+-            return assigned.Contains(name) && variables.TryGetValue(name, out slot) && kinds[name] == ValueKind.Number;
++            return !boxes.ContainsKey(name) && assigned.Contains(name) && variables.TryGetValue(name, out slot) && kinds[name] == ValueKind.Number;
+         }
+@@ -4462,2 +4532,6 @@ namespace STL.Compiler.Native
+             emitter.ClearTemporariesSince(falseSlots);
++            if (IsClosureKind(trueKind) && IsClosureKind(falseKind))
++            {
++                emitter.Mark(end); return UnionClosures(trueKind, falseKind);
++            }
+             if (trueKind != falseKind)
+@@ -4471,2 +4545,4 @@ namespace STL.Compiler.Native
+         {
++            var lambda = expression as LambdaExpression;
++            if (lambda != null) return EmitLambda(lambda);
+             var ternary = expression as TernaryExpression;
+@@ -4503,5 +4579,6 @@ namespace STL.Compiler.Native
+                 ValueKind kind = kinds[name];
++                if (IsClosureKind(kind)) throw ClosureError("a function value cannot be indexed.");
+                 if (IsNumericKind(kind) || IsSizedNumeric(kind) || kind == ValueKind.RuntimeNumeric)
+                     throw new CompilerException("Native: numeric/null indexing is not supported.", 0);
+-                emitter.LoadSlot(offset);
++                LoadNamedValue(name, offset);
+                 int arraySlot = emitter.NewSlot();
+@@ -4571,6 +4648,12 @@ namespace STL.Compiler.Native
+                 if (!assigned.Contains(name) || !variables.TryGetValue(name, out offset))
++                {
++                    ValueKind callable;
++                    if (EmittedCallable(name, out callable)) { LoadCallable(name); return callable; }
++                    FunctionDefineStatement reference;
++                    if (functions.TryGetValue(name, out reference)) return EmitNamedFunctionClosure(reference);
+                     throw new CompilerException("Native MVP: variable '" + name + "' is not definitely assigned.", 0);
++                }
+                 if (kinds[name] == ValueKind.RuntimeNumeric)
+                     throw new CompilerException("Native: use an explicit numeric conversion for runtime-typed '" + name + "' in this expression.", 0);
+-                emitter.LoadSlot(offset);
++                LoadNamedValue(name, offset);
+                 return kinds[name];
+@@ -4595,2 +4678,3 @@ namespace STL.Compiler.Native
+                 ValueKind left = EmitExpression(binary.NativeLeft);
++                if (IsClosureKind(left)) throw ClosureError("a callable is not a numeric or string operand.");
+                 if (!bitwise && left == ValueKind.Number)
+@@ -4613,2 +4697,3 @@ namespace STL.Compiler.Native
+                 ValueKind right = EmitExpression(binary.NativeRight);
++                if (IsClosureKind(right)) throw ClosureError("a callable is not a numeric or string operand.");
+                 if (bitwise) return EmitBitwise(operation, left, right, temporary);
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 8a8f896..2c8e6ee 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -4305,2 +4305,33 @@ namespace STL.Compiler.Native
+ 
++        // Closure records/cells are private legacy arrays, not STL arrays.
++        // Trace payload words conservatively, including exact integer payloads.
++        public void LoadClosureField(int record, int index)
++        {
++            LoadPointerRdx(record);
++            int offset = checked(8 + index * 16);
++            Emit(0x48, 0x83, 0xBA); Int32(offset + 8); Emit(0x00);
++            RuntimeCheck(0x85, "uninitialized closure cell");
++            Emit(0xF2, 0x0F, 0x10, 0x82); Int32(offset);
++        }
++
++        public void StoreClosureField(int record, int index)
++        {
++            LoadPointerRdx(record);
++            int offset = checked(8 + index * 16);
++            Emit(0xF2, 0x0F, 0x11, 0x82); Int32(offset);
++            Emit(0x48, 0xC7, 0x82); Int32(offset + 8); Int32(3);
++        }
++
++        public int NewClosureGlobal() { return ReserveData(new byte[8], 8); }
++        public void StoreClosureGlobal(int data)
++        {
++            ValueToRax();
++            Emit(0x48, 0x89, 0x05); DataReference(data);
++        }
++        public void LoadClosureGlobal(int data)
++        {
++            Emit(0x48, 0x8B, 0x05); DataReference(data);
++            RaxToValue();
++        }
++
+         public void ArrayLength()
+diff --git a/STL/Expressions/VariableExpression.cs b/STL/Expressions/VariableExpression.cs
+index 2938258..c421214 100644
+--- a/STL/Expressions/VariableExpression.cs
++++ b/STL/Expressions/VariableExpression.cs
+@@ -17,2 +17,6 @@ namespace STL.Expressions
+         {
++            if (Variables.IsExists(name) || Variables.InNumericWorker || !Functions.IsExists(name))
++                return Variables.Get(name);
++            var named = Functions.Get(name) as UserDefineFunction;
++            if (named != null) return named.AsLambda();
+             return Variables.Get(name);
+diff --git a/STL/LIb/UserDefineFunction.cs b/STL/LIb/UserDefineFunction.cs
+index 70619c7..b18811b 100644
+--- a/STL/LIb/UserDefineFunction.cs
++++ b/STL/LIb/UserDefineFunction.cs
+@@ -9,2 +9,3 @@ namespace STL.LIb
+         private readonly Statement body;
++        private readonly string sourceFile;
+ 
+@@ -14,2 +15,3 @@ namespace STL.LIb
+             this.body = body;
++            sourceFile = AccessControl.CurrentFile;
+         }
+@@ -28,2 +30,9 @@ namespace STL.LIb
+ 
++        internal LambdaValue AsLambda()
++        {
++            // A named function reference has no caller-specific lexical scope.
++            return new LambdaValue(argNames, body,
++                new Dictionary<string, Value>[0], sourceFile);
++        }
++
+         internal DoubleValue ExecuteNumericWorker(DoubleValue input)
+diff --git a/STL/STL.csproj b/STL/STL.csproj
+index 7e4dab4..d8a5f61 100644
+--- a/STL/STL.csproj
++++ b/STL/STL.csproj
+@@ -160,2 +160,3 @@
+     <Compile Include="Compiler\Native\NativeCompiler.cs" />
++    <Compile Include="Compiler\Native\NativeCompiler.Closures.cs" />
+     <Compile Include="Compiler\Native\X64Emitter.cs" />
+diff --git a/docs/lambda-expressions.md b/docs/lambda-expressions.md
+index 8daaf83..4336031 100644
+--- a/docs/lambda-expressions.md
++++ b/docs/lambda-expressions.md
+@@ -64,14 +64,55 @@ writeln addFive(7)
+ 
+-## Нативний компілятор x64: перший етап
++## Нативний компілятор x64: замикання та значення-функції
+ 
+-Підтримується статичне оголошення `name = (params) => expression`
+-або блочний варіант на верхньому рівні. Воно компілюється як звичайна
+-іменована функція без виділення об'єкта замикання. Для імпорту з іншого
+-модуля потрібний `public`.
++Нативний режим зберігає лямбди у відстежуваних збирачем сміття об’єктах.
++Захоплені змінні мають спільні комірки: зміни видно усім замиканням
++цього виклику, а різні виклики мають незалежні оточення.
+ 
+-Нативне оголошення не можна перевизначити, передати як звичайне
+-значення чи присвоїти іншій змінній. Доступ до довільних локальних
+-змінних зовнішнього оточення, анонімні функції в аргументах, повернення
+-лямбд та динамічні виклики за значенням потребують інтерпретатора.
+-Інші обмеження нативних функцій діють без змін.
++```stl
++function makeCounter(start) {
++    n = start
++    return () => {
++        n++
++        return n
++    }
++}
++
++a = makeCounter(0)
++b = makeCounter(100)
++writeln a()
++writeln a()
++writeln b()
++```
++
++Очікуваний результат: 1, 2, 101. Можна також передавати звичайну
++іменовану функцію або лямбду, повертати їх із функції, повторно
++присвоювати незахоплену змінну-функцію, створювати вкладені та рекурсивні
++замикання. Для вибору функції на умовній гілці компілятор визначає
++скінченну множину можливих цілей і вибирає фактичну ціль під час виконання.
++
++```stl
++function apply(f x) return f(x)
++function twice(x) return x * 2
++writeln apply(twice 10)
++writeln apply(x => x + 1 10)
++```
++
++Нативний режим все ще використовує статичну спеціалізацію типів:
++
++- Захоплена змінна повинна бути визначена до створення лямбди (або бути
++  її власним рекурсивним іменем) і зберігати один конкретний тип.
++- Можливі цілі одного виклику повинні мати відповідну кількість
++  аргументів та сумісні типи результату.
++- Глобальна функція-значення, яку викликає інша функція, повинна мати
++  сталий конкретний тип; звичайні нативні функції не отримують доступ
++  до всього глобального оточення.
++- Масиви функцій, замикання над змінною-лічильником циклу-виразу,
++  взаємна рекурсія з локальними іменами, оголошеними пізніше,
++  захоплення довільних типів під час виконання та передавання замикання
++  до FFI/потоків ще не підтримуються.
++- Імпортовані публічні лямбди наразі зберігають попередню схему
++  статичного виклику. Захоплення окремого оточення імпортованого
++  модуля не реалізоване.
++- Як і для решти нативних функцій, діють межі спеціалізацій та розміру
++  кадру стека. Ліміт описів функцій-значень — 128.
+ 
+@@ -85,4 +126,4 @@ powershell -ExecutionPolicy Bypass -File tests/LambdaSmoke.ps1 -AssemblyPath STL
+ 
+-Тест охоплює обидва режими, точне передавання uint64, замикання,
+-затінення параметрів, передачу лямбди іншій функції та діагностику
+-непідтримуваних конструкцій.
++Тест охоплює обидва режими, точне захоплення uint64, спільні
++та незалежні оточення, передачу звичайних функцій і лямбд,
++вибір цілі під час виконання, рекурсію, GC та діагностику обмежень.
+diff --git a/tests/LambdaSmoke.ps1 b/tests/LambdaSmoke.ps1
+index b1bfb04..84019cb 100644
+--- a/tests/LambdaSmoke.ps1
++++ b/tests/LambdaSmoke.ps1
+@@ -100,9 +100,19 @@ try {
+ 
+-    Reject-Native 'f = (x) => x f = (a) => a writeln f(1)' 'duplicate lambda binding'
+-    Reject-Native 'f = (x) => x f = 1 writeln f(1)' 'cannot be reassigned'
+-    Reject-Native 'f = (x) => x alias = f' 'callable only by name'
+-    Reject-Native 'function make(x) return y => x + y writeln make(1)' 'runtime lambdas and closures'
+-    Reject-Native 'n = 2 f = (x) => n + x writeln f(1)' "variable 'n' is not definitely assigned"
++    $nativeClosures = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'NativeClosures.stl')
++    $nativeExpected = Normalize (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'NativeClosures.expected.txt'))
++    Test-Interpreter $nativeClosures $nativeExpected
++    Test-Native $nativeClosures $nativeExpected
++
++    # The original factory, aliases and scope tests also exercise the native
++    # implementation, except for the interpreter-only callable array section.
++    $nativeCompatible = $closures.Substring(0, $closures.IndexOf('functions = newArray'))
++    $compatibleExpected = ($closuresExpected -split "`n")[0..(($closuresExpected -split "`n").Length - 2)] -join "`n"
++    Test-Native $nativeCompatible $compatibleExpected
++
++    Test-Native 'function make(n) return () => n old = make(42) i = 0 while i < 150 { temp = make(i) i++ } gcCollect() writeln old()' '42'
+     Reject-Native 'f = (x) => x writeln f()' 'incorrect argument count'
+-    Write-Host 'PASS: lambda syntax, native static calls, first-class values, lexical closures and diagnostics.'
++    Reject-Native 'n = 2 f = () => n n = uint64 3 writeln f()' 'must retain a single concrete type'
++    Reject-Native 'f = () => 1 a = newArray(f f)' 'storing functions in ordinary STL arrays'
++    Reject-Native 'f = () => 1 writeln f + 2' 'a callable is not a numeric'
++    Write-Host 'PASS: native closures, shared mutable captures, escaped environments, function values, dispatch and GC diagnostics.'
+ }
+diff --git a/tests/NativeClosures.expected.txt b/tests/NativeClosures.expected.txt
+new file mode 100644
+index 0000000..fbb9519
+--- /dev/null
++++ b/tests/NativeClosures.expected.txt
+@@ -0,0 +1,20 @@
++36
++9
++15
++30
++1
++2
++11
++3
++41
++41
++42
++42
++12
++12
++5
++6
++10
++9
++9007199254740993
++120
+diff --git a/tests/NativeClosures.stl b/tests/NativeClosures.stl
+new file mode 100644
+index 0000000..f370acc
+--- /dev/null
++++ b/tests/NativeClosures.stl
+@@ -0,0 +1,70 @@
++function apply(callback value) {
++    return callback(value)
++}
++function squareNamed(value) return value * value
++function newAdder(offset) return x => x + offset
++function newCounter(start) {
++    count = start
++    return () => {
++        count++
++        return count
++    }
++}
++function sharedCells(start) {
++    state = start
++    increment = () => {
++        state++
++        return state
++    }
++    get = () => state
++    return which => which == 0 ? increment() ; get()
++}
++function choose(flag) {
++    if flag {
++        return v => v + 1
++    } else {
++        return v => v * 2
++    }
++}
++
++writeln apply(squareNamed 6)
++writeln apply(x => x + 1 8)
++f = newAdder(5)
++g = newAdder(20)
++writeln f(10)
++writeln g(10)
++c = newCounter(0)
++d = newCounter(10)
++writeln c()
++writeln c()
++writeln d()
++writeln c()
++shared = sharedCells(40)
++writeln shared(0)
++writeln shared(1)
++writeln shared(0)
++writeln shared(1)
++base = 2
++scale = x => x * base
++base = 3
++writeln scale(4)
++alias = scale
++scale = x => x + 1
++writeln alias(4)
++writeln scale(4)
++selected = choose(1)
++writeln selected(5)
++selected = choose(0)
++writeln selected(5)
++curried = x => y => x + y
++plusTwo = curried(2)
++writeln plusTwo(7)
++function exactCapture(n) return () => n
++big = exactCapture(uint64 9007199254740993)
++writeln big()
++function privateRecursive() {
++    fact = n => n <= 1 ? 1 ; n * fact(n - 1)
++    return fact
++}
++factorial = privateRecursive()
++writeln factorial(5)

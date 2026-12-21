@@ -1,0 +1,818 @@
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index a03bbd0ac2ae7e8ded52bf9befa5813a99af38cd..f5c63dcffb3c90af4aa7423a5278cd6a8fb55feb 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -58,7 +58,9 @@ namespace STL.Editor
+         private readonly SplitContainer mainSplit = new SplitContainer { Dock = DockStyle.Fill };
+         private readonly SplitContainer editorSplit = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal };
+         private string projectDirectory, language;
+-        private bool darkTheme, busy, stopRequested;
++        private bool busy, stopRequested;
++        private EditorTheme currentTheme;
++        private ToolStripMenuItem themeChoices, editThemeCommand, deleteThemeCommand;
+         private Process activeProcess;
+ 
+         private Document Active { get { return tabs.SelectedTab == null ? null : tabs.SelectedTab.Tag as Document; } }
+@@ -82,7 +84,7 @@ namespace STL.Editor
+             AutoScaleMode = AutoScaleMode.Dpi;
+             settings.Load();
+             language = Languages.Contains(settings.Language) ? settings.Language : "uk";
+-            darkTheme = settings.DarkTheme;
++            currentTheme = settings.SelectedTheme();
+             Text = "STL Editor";
+             Icon = Resource.stl_black_pic;
+             MinimumSize = new Size(700, 430);
+@@ -129,7 +131,7 @@ namespace STL.Editor
+             results.TabPages.AddRange(new[] { outputPage, errorsPage });
+             tabs.ShowToolTips = true;
+             tabs.Padding = new Point(18, 4);
+-            tabs.DrawMode = System.Windows.Forms.TabDrawMode.OwnerDrawFixed;
++            tabs.DrawMode = results.DrawMode = System.Windows.Forms.TabDrawMode.OwnerDrawFixed;
+             tabs.DrawItem += DrawTab; results.DrawItem += DrawTab;
+             tabs.SelectedIndexChanged += (s, e) => UpdateTitle();
+             tabs.MouseUp += (s, e) =>
+@@ -154,7 +156,7 @@ namespace STL.Editor
+             Load += (s, e) => { RestoreSplitters(); LoadDefault(); };
+             FormClosing += ClosingEditor;
+             ApplyLanguage();
+-            SetTheme(darkTheme);
++            SetTheme(currentTheme, false);
+             SetBusy(false);
+         }
+ 
+@@ -235,8 +237,14 @@ namespace STL.Editor
+             Command(r, "Зібрати й запустити EXE…|Build and run EXE…|Собрать и запустить EXE…|EXE erstellen und starten…|Compilar y ejecutar EXE…|Compiler et lancer EXE…", () => Build(true, true), Keys.Shift | Keys.F5, true);
+             Command(r, "Зупинити|Stop|Остановить|Stopp|Detener|Arrêter", StopExecution, Keys.Control | Keys.Shift | Keys.F5, stop: true);
+             var v = AddMenu("Вигляд|View|Вид|Ansicht|Vista|Affichage", menu.Items).DropDownItems;
+-            Command(v, "Світла тема|Light theme|Светлая тема|Helles Design|Tema claro|Thème clair", () => SetTheme(false));
+-            Command(v, "Темна тема|Dark theme|Тёмная тема|Dunkles Design|Tema oscuro|Thème sombre", () => SetTheme(true));
++            var themes = AddMenu("Теми|Themes|Темы|Designs|Temas|Thèmes", v).DropDownItems;
++            themeChoices = AddMenu("Обрати тему|Select theme|Выбрать тему|Design auswählen|Elegir tema|Choisir un thème", themes);
++            Sep(themes);
++            Command(themes, "Створити власну…|Create custom…|Создать свою…|Eigenes erstellen…|Crear personalizado…|Créer un thème…", () => CustomizeTheme(false));
++            editThemeCommand = AddMenu("Редагувати поточну…|Edit current…|Редактировать текущую…|Aktuelles bearbeiten…|Editar actual…|Modifier le thème…", themes);
++            editThemeCommand.Click += (s, a) => Guard(() => CustomizeTheme(true));
++            deleteThemeCommand = AddMenu("Видалити поточну|Delete current|Удалить текущую|Aktuelles löschen|Eliminar actual|Supprimer le thème", themes);
++            deleteThemeCommand.Click += (s, a) => Guard(DeleteCustomTheme);
+             Command(v, "Дерево проєкту|Project tree|Дерево проекта|Projektbaum|Árbol del proyecto|Arbre du projet", () => mainSplit.Panel1Collapsed = !mainSplit.Panel1Collapsed);
+             Command(v, "Панель результатів|Results panel|Панель результатов|Ergebnisfenster|Panel de resultados|Panneau des résultats", () => editorSplit.Panel2Collapsed = !editorSplit.Panel2Collapsed);
+             var lang = AddMenu("Мова|Language|Язык|Sprache|Idioma|Langue", v).DropDownItems;
+@@ -260,6 +268,7 @@ namespace STL.Editor
+         private void ApplyLanguage()
+         {
+             foreach (var pair in labels) pair.Key.Text = L(pair.Value);
++            RefreshThemeMenu();
+             projectHeader.Text = L("ПРОЄКТ|PROJECT|ПРОЕКТ|PROJEKT|PROYECTO|PROJET");
+             outputPage.Text = L("Вивід / введення|Output / input|Вывод / ввод|Ausgabe / Eingabe|Salida / entrada|Sortie / entrée");
+             errorsPage.Text = L("Помилки|Errors|Ошибки|Fehler|Errores|Erreurs");
+@@ -295,12 +304,7 @@ namespace STL.Editor
+             if (busy) { e.Cancel = true; MessageBox.Show(this, T("Спочатку зупини виконання або дочекайся завершення збірки.", "Stop execution or wait for the build to finish.")); return; }
+             try { if (!ConfirmDocuments(documents.ToArray())) { e.Cancel = true; return; } }
+             catch (Exception ex) { e.Cancel = true; MessageBox.Show(this, ex.Message); return; }
+-            Rectangle bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+-            settings.WindowWidth = bounds.Width; settings.WindowHeight = bounds.Height;
+-            if (!mainSplit.Panel1Collapsed) settings.ProjectWidth = mainSplit.SplitterDistance;
+-            if (!editorSplit.Panel2Collapsed) settings.EditorHeight = editorSplit.SplitterDistance;
+-            settings.DarkTheme = darkTheme; settings.Language = language;
+-            settings.Save();
++            SaveEditorSettings();
+         }
+ 
+         private void NewDocument() { AddDocument(null, ""); }
+@@ -313,7 +317,8 @@ namespace STL.Editor
+             d.Code.AutoCIgnoreCase = false; d.Code.AutoCMaxHeight = 12;
+             d.Page.Tag = d; d.Page.Controls.Add(d.Code);
+             documents.Add(d); tabs.TabPages.Add(d.Page);
+-            ConfigureStyles(d.Code); Highlight(d.Code);
++            d.Page.BackColor = currentTheme[ThemeColor.Panel]; d.Page.ForeColor = currentTheme[ThemeColor.Foreground];
++            ConfigureStyles(d.Code, currentTheme); Highlight(d.Code);
+             d.HighlightTimer = new Timer { Interval = 120 };
+             d.HighlightTimer.Tick += (s, e) => { d.HighlightTimer.Stop(); if (!d.Code.IsDisposed) Highlight(d.Code); };
+             d.Code.TextChanged += (s, e) => { d.HighlightTimer.Stop(); d.HighlightTimer.Start(); UpdateDocument(d); };
+@@ -845,32 +850,211 @@ namespace STL.Editor
+                 if (style != 0) { c.StartStyling(m.Index); c.SetStyling(m.Length, style); }
+             }
+         }
+-        private void SetTheme(bool dark)
++        private void SaveEditorSettings(bool showWarning = false)
+         {
+-            darkTheme = dark;
+-            Color bg = dark ? Color.FromArgb(31, 34, 41) : Color.White;
+-            Color panel = dark ? Color.FromArgb(42, 46, 55) : Color.FromArgb(242, 245, 249);
+-            Color fg = dark ? Color.Gainsboro : Color.FromArgb(25, 34, 46);
++            Rectangle bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
++            settings.WindowWidth = bounds.Width; settings.WindowHeight = bounds.Height;
++            if (!mainSplit.Panel1Collapsed) settings.ProjectWidth = mainSplit.SplitterDistance;
++            if (!editorSplit.Panel2Collapsed) settings.EditorHeight = editorSplit.SplitterDistance;
++            settings.ThemeId = currentTheme.Id;
++            settings.DarkTheme = currentTheme.IsDark;
++            settings.Language = language;
++            if (!settings.Save() && showWarning)
++                MessageBox.Show(this, T("Не вдалося зберегти налаштування. Зміни діють лише в поточному сеансі, якщо зберегти їх пізніше не вдасться.",
++                    "Could not save settings. Changes apply to this session unless a later save succeeds."), "STL", MessageBoxButtons.OK, MessageBoxIcon.Warning);
++        }
++
++        private string ThemeName(EditorTheme theme)
++        {
++            if (theme.Id == "light") return L("Світла|Light|Светлая|Hell|Claro|Clair");
++            if (theme.Id == "dark") return L("Темна|Dark|Тёмная|Dunkel|Oscuro|Sombre");
++            return theme.Name;
++        }
++
++        private void RefreshThemeMenu()
++        {
++            // Dynamic names are not part of the translated command dictionary.
++            while (themeChoices.DropDownItems.Count > 0)
++            {
++                ToolStripItem item = themeChoices.DropDownItems[0];
++                themeChoices.DropDownItems.RemoveAt(0);
++                item.Dispose();
++            }
++            foreach (EditorTheme theme in settings.AllThemes())
++            {
++                var item = new ToolStripMenuItem(ThemeName(theme).Replace("&", "&&"))
++                { Checked = theme.Id == currentTheme.Id, Tag = theme.Id, CheckOnClick = false };
++                item.Click += (sender, args) => Guard(() => SetTheme(theme));
++                themeChoices.DropDownItems.Add(item);
++            }
++            UpdateThemeMenu();
++            PaintStrip(themeChoices.DropDown);
++        }
++
++        private void UpdateThemeMenu()
++        {
++            foreach (ToolStripMenuItem item in themeChoices.DropDownItems)
++                item.Checked = (string)item.Tag == currentTheme.Id;
++            editThemeCommand.Enabled = deleteThemeCommand.Enabled = currentTheme.IsCustom;
++        }
++
++        private void SetTheme(EditorTheme theme, bool persist = true)
++        {
++            currentTheme = theme;
++            Color bg = theme[ThemeColor.Background], panel = theme[ThemeColor.Panel], fg = theme[ThemeColor.Foreground];
+             BackColor = panel;
+-            foreach (Control c in new Control[] { projectTree, outputBox, errors, input, send, projectHeader, tabs, results, outputPage, errorsPage, mainSplit, editorSplit })
++            foreach (Control c in new Control[] { projectTree, outputBox, errors, input, send, projectHeader, tabs, results, outputPage, errorsPage, mainSplit, mainSplit.Panel1, mainSplit.Panel2, editorSplit, editorSplit.Panel1, editorSplit.Panel2 })
+             { c.BackColor = c == projectTree || c == outputBox || c == errors || c == input ? bg : panel; c.ForeColor = fg; }
+             PaintStrip(menu); PaintStrip(toolbar); PaintStrip(status);
+             outputBox.BorderStyle = input.BorderStyle = errors.BorderStyle = BorderStyle.None;
+             send.FlatStyle = FlatStyle.Flat;
+-            send.FlatAppearance.BorderColor = panel;
++            send.FlatAppearance.BorderColor = theme[ThemeColor.Border];
++            send.FlatAppearance.MouseOverBackColor = theme[ThemeColor.Hover];
+             ApplyNativeTheme(projectTree); ApplyNativeTheme(outputBox); ApplyNativeTheme(input);
+             ApplyNativeTheme(errors); ApplyNativeTheme(tabs); ApplyNativeTheme(results);
+             ApplyNativeTheme(compiler.ComboBox);
+-            foreach (Document d in documents) { d.Page.BackColor = panel; d.Page.ForeColor = fg; ConfigureStyles(d.Code); Highlight(d.Code); }
++            foreach (Document d in documents) { d.Page.BackColor = panel; d.Page.ForeColor = fg; ConfigureStyles(d.Code, theme); Highlight(d.Code); }
+             tabs.Invalidate(); results.Invalidate();
++            UpdateThemeMenu();
++            if (persist) SaveEditorSettings(true);
++        }
++
++        private void CustomizeTheme(bool edit)
++        {
++            if (edit && !currentTheme.IsCustom) return;
++            EditorTheme draft = edit ? currentTheme.Clone() :
++                currentTheme.CopyAsCustom(T("Моя тема", "My theme", "Моя тема"));
++            // Generate an available initial name.
++            string initialName = draft.Name;
++            for (int n = 2; !edit && ThemeNameTaken(draft.Name, draft.Id); n++) draft.Name = initialName + " " + n;
++            if (!ShowThemeEditor(draft)) return;
++            if (edit)
++            {
++                int index = settings.CustomThemes.FindIndex(t => t.Id == draft.Id);
++                if (index < 0) return;
++                settings.CustomThemes[index] = draft;
++            }
++            else settings.CustomThemes.Add(draft);
++            SetTheme(draft);
++            RefreshThemeMenu();
++        }
++
++        private bool ThemeNameTaken(string name, string id)
++        {
++            return settings.AllThemes().Any(t => t.Id != id &&
++                (string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase) ||
++                 string.Equals(ThemeName(t), name, StringComparison.OrdinalIgnoreCase)));
++        }
++
++        private void DeleteCustomTheme()
++        {
++            if (!currentTheme.IsCustom) return;
++            if (MessageBox.Show(this, T("Видалити тему: ", "Delete theme: ", "Удалить тему: ") + currentTheme.Name + "?",
++                "STL", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
++            string id = currentTheme.Id;
++            string fallback = currentTheme.IsDark ? "dark" : "light";
++            settings.CustomThemes.RemoveAll(t => t.Id == id);
++            SetTheme(settings.AllThemes().First(t => t.Id == fallback));
++            RefreshThemeMenu();
++        }
++
++        private bool ShowThemeEditor(EditorTheme draft)
++        {
++            using (var form = new Form { Text = T("Редактор теми", "Theme editor", "Редактор темы"), ClientSize = new Size(760, 490),
++                MinimumSize = new Size(600, 420), StartPosition = FormStartPosition.CenterParent,
++                AutoScaleDimensions = new SizeF(96F, 96F), AutoScaleMode = AutoScaleMode.Dpi, ShowInTaskbar = false,
++                MinimizeBox = false, MaximizeBox = false })
++            {
++                var name = new TextBox { Text = draft.Name, MaxLength = 60, Dock = DockStyle.Fill };
++                var nameLabel = new Label { Text = T("Назва", "Name", "Название"), AutoSize = true, Anchor = AnchorStyles.Left };
++                var roles = (ThemeColor[])Enum.GetValues(typeof(ThemeColor));
++                var colors = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false };
++                string[] names = {
++                    T("Фон редактора", "Editor background"), T("Основний текст", "Text"), T("Панелі", "Panels"),
++                    T("Неактивна вкладка", "Inactive tab"), T("Акцент", "Accent"), T("Виділення", "Selection"),
++                    T("Фон номерів рядків", "Line number background"), T("Номери рядків", "Line number text"),
++                    T("Наведення", "Hover"), T("Межі", "Borders"), T("Ключові слова", "Keywords"),
++                    T("Числа", "Numbers"), T("Рядки", "Strings"), T("Коментарі", "Comments"),
++                    T("Оператори", "Operators"), T("Типи та регістри", "Types and registers"), T("Вбудовані функції", "Built-in functions")
++                };
++                colors.Items.AddRange(names);
++                var choose = new Button { Dock = DockStyle.Fill, Height = 34, TextAlign = ContentAlignment.MiddleCenter, FlatStyle = FlatStyle.Flat };
++                var preview = new Scintilla { Dock = DockStyle.Fill, Lexer = ScintillaNET.Lexer.Null, TabWidth = 4,
++                    Text = "// STL\r\nfunction sum(a b) {\r\n    n = int32 42\r\n    writeln \"Hello STL\"\r\n    writeln len(\"text\")\r\n    :eax = n + 5\r\n    return a + b\r\n}\r\n", ReadOnly = true };
++                preview.Margins[0].Type = MarginType.Number;
++                preview.Margins[0].Width = 40;
++                var previewHeader = new Label { Text = T("Попередній перегляд", "Preview", "Предпросмотр"), TextAlign = ContentAlignment.MiddleCenter, Dock = DockStyle.Fill };
++                var ok = new Button { Text = T("Зберегти", "Save", "Сохранить"), AutoSize = true };
++                var cancel = new Button { Text = T("Скасувати", "Cancel", "Отмена"), AutoSize = true, DialogResult = DialogResult.Cancel };
++                var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.RightToLeft, WrapContents = false };
++                buttons.Controls.Add(cancel); buttons.Controls.Add(ok);
++                var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 5, Padding = new Padding(12) };
++                layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38));
++                layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 62));
++                layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
++                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
++                layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
++                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
++                layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
++                layout.Controls.Add(nameLabel, 0, 0); layout.Controls.Add(name, 1, 0);
++                var colorLabel = new Label { Text = T("Кольори", "Colors", "Цвета"), Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
++                layout.Controls.Add(colorLabel, 0, 1); layout.Controls.Add(previewHeader, 1, 1);
++                layout.Controls.Add(colors, 0, 2); layout.Controls.Add(preview, 1, 2); layout.SetRowSpan(preview, 2);
++                layout.Controls.Add(choose, 0, 3); layout.Controls.Add(buttons, 0, 4); layout.SetColumnSpan(buttons, 2);
++                form.Controls.Add(layout);
++                form.AcceptButton = ok; form.CancelButton = cancel;
++
++                Action refresh = () =>
++                {
++                    if (colors.SelectedIndex >= 0)
++                    {
++                        Color c = draft[roles[colors.SelectedIndex]];
++                        choose.BackColor = c;
++                        choose.ForeColor = c.GetBrightness() < .5f ? Color.White : Color.Black;
++                        choose.FlatAppearance.BorderColor = draft[ThemeColor.Border];
++                        choose.Text = T("Змінити: ", "Change: ", "Изменить: ") + EditorTheme.ToHex(c);
++                    }
++                    previewHeader.BackColor = draft[ThemeColor.Panel];
++                    previewHeader.ForeColor = draft[ThemeColor.Foreground];
++                    ConfigureStyles(preview, draft);
++                    Highlight(preview);
++                    preview.Invalidate();
++                };
++                colors.SelectedIndexChanged += (sender, args) => refresh();
++                choose.Click += (sender, args) =>
++                {
++                    if (colors.SelectedIndex < 0) return;
++                    ThemeColor role = roles[colors.SelectedIndex];
++                    using (var picker = new ColorDialog { Color = draft[role], FullOpen = true })
++                        if (picker.ShowDialog(form) == DialogResult.OK) { draft[role] = picker.Color; refresh(); }
++                };
++                ok.Click += (sender, args) =>
++                {
++                    string proposed = name.Text.Trim();
++                    if (!EditorTheme.ValidName(proposed) || ThemeNameTaken(proposed, draft.Id))
++                    {
++                        MessageBox.Show(form, T("Введіть унікальну назву теми (1–60 символів).", "Enter a unique theme name (1–60 characters)."),
++                            "STL", MessageBoxButtons.OK, MessageBoxIcon.Warning);
++                        name.Focus();
++                        return;
++                    }
++                    draft.Name = proposed;
++                    form.DialogResult = DialogResult.OK;
++                };
++                colors.SelectedIndex = 0;
++                return form.ShowDialog(this) == DialogResult.OK;
++            }
+         }
+         [System.Runtime.InteropServices.DllImport("uxtheme.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+         private static extern int SetWindowTheme(IntPtr hwnd, string appName, string idList);
+ 
+         private void ApplyNativeTheme(Control control)
++        { ApplyNativeTheme(control, currentTheme); }
++
++        private void ApplyNativeTheme(Control control, EditorTheme theme)
+         {
+             // Windows may ignore the dark theme class on older versions.
+-            SetWindowTheme(control.Handle, darkTheme ? "DarkMode_Explorer" : null, null);
++            SetWindowTheme(control.Handle, theme.IsDark ? "DarkMode_Explorer" : null, null);
+         }
+ 
+         private void DrawTab(object sender, DrawItemEventArgs e)
+@@ -878,27 +1062,46 @@ namespace STL.Editor
+             var control = (TabControl)sender;
+             if (e.Index < 0 || e.Index >= control.TabCount) return;
+             bool selected = e.Index == control.SelectedIndex;
+-            Color background = darkTheme ? (selected ? Color.FromArgb(31, 34, 41) : Color.FromArgb(42, 46, 55)) :
+-                (selected ? Color.White : Color.FromArgb(231, 236, 243));
++            Color background = currentTheme[selected ? ThemeColor.Background : ThemeColor.InactiveTab];
+             using (var brush = new SolidBrush(background)) e.Graphics.FillRectangle(brush, e.Bounds);
+             if (selected)
+-                using (var brush = new SolidBrush(Color.FromArgb(39, 135, 190))) e.Graphics.FillRectangle(brush, e.Bounds.X, e.Bounds.Y, e.Bounds.Width, 2);
++                using (var brush = new SolidBrush(currentTheme[ThemeColor.Accent])) e.Graphics.FillRectangle(brush, e.Bounds.X, e.Bounds.Y, e.Bounds.Width, 2);
+             Rectangle textBounds = e.Bounds;
+             if (control == tabs)
+             {
+                 textBounds.Width = Math.Max(1, textBounds.Width - 20);
+                 var closeBounds = new Rectangle(e.Bounds.Right - 20, e.Bounds.Y, 20, e.Bounds.Height);
+-                TextRenderer.DrawText(e.Graphics, "×", control.Font, closeBounds, darkTheme ? Color.Gainsboro : Color.FromArgb(70, 80, 95),
++                TextRenderer.DrawText(e.Graphics, "×", control.Font, closeBounds, currentTheme[ThemeColor.Foreground],
+                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+             }
+             TextRenderer.DrawText(e.Graphics, control.TabPages[e.Index].Text, control.Font, textBounds,
+-                darkTheme ? Color.Gainsboro : Color.FromArgb(25, 34, 46),
++                currentTheme[ThemeColor.Foreground],
+                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+         }
+ 
+-        private sealed class DarkColors : ProfessionalColorTable
++        private sealed class ThemeColors : ProfessionalColorTable
+         {
+-            private static readonly Color bg = Color.FromArgb(42, 46, 55), hover = Color.FromArgb(60, 73, 94), edge = Color.FromArgb(78, 89, 105);
++            private readonly Color bg, hover, edge, accent;
++            public ThemeColors(EditorTheme theme)
++            {
++                UseSystemColors = false;
++                bg = theme[ThemeColor.Panel];
++                hover = theme[ThemeColor.Hover];
++                edge = theme[ThemeColor.Border];
++                accent = theme[ThemeColor.Accent];
++            }
++            public override Color ToolStripBorder { get { return edge; } }
++            public override Color SeparatorDark { get { return edge; } }
++            public override Color SeparatorLight { get { return bg; } }
++            public override Color ButtonCheckedGradientBegin { get { return hover; } }
++            public override Color ButtonCheckedGradientMiddle { get { return hover; } }
++            public override Color ButtonCheckedGradientEnd { get { return hover; } }
++            public override Color ButtonPressedGradientBegin { get { return hover; } }
++            public override Color ButtonPressedGradientMiddle { get { return hover; } }
++            public override Color ButtonPressedGradientEnd { get { return hover; } }
++            public override Color CheckBackground { get { return hover; } }
++            public override Color CheckSelectedBackground { get { return hover; } }
++            public override Color ButtonPressedBorder { get { return accent; } }
+             public override Color ToolStripDropDownBackground { get { return bg; } }
+             public override Color MenuStripGradientBegin { get { return bg; } }
+             public override Color MenuStripGradientEnd { get { return bg; } }
+@@ -926,10 +1129,9 @@ namespace STL.Editor
+ 
+         private void PaintStrip(ToolStrip strip)
+         {
+-            if (darkTheme) strip.Renderer = new ToolStripProfessionalRenderer(new DarkColors()) { RoundedEdges = false };
+-            else strip.RenderMode = ToolStripRenderMode.System;
+-            strip.BackColor = darkTheme ? Color.FromArgb(42, 46, 55) : SystemColors.Control;
+-            strip.ForeColor = darkTheme ? Color.Gainsboro : SystemColors.ControlText;
++            strip.Renderer = new ToolStripProfessionalRenderer(new ThemeColors(currentTheme)) { RoundedEdges = false };
++            strip.BackColor = currentTheme[ThemeColor.Panel];
++            strip.ForeColor = currentTheme[ThemeColor.Foreground];
+             foreach (ToolStripItem item in strip.Items)
+             {
+                 item.BackColor = strip.BackColor; item.ForeColor = strip.ForeColor;
+@@ -939,21 +1141,20 @@ namespace STL.Editor
+                 if (combo != null) { combo.ComboBox.BackColor = strip.BackColor; combo.ComboBox.ForeColor = strip.ForeColor; }
+             }
+         }
+-        private void ConfigureStyles(Scintilla c)
++        private void ConfigureStyles(Scintilla c, EditorTheme theme)
+         {
+-            Color bg = darkTheme ? Color.FromArgb(31, 34, 41) : Color.White;
+-            Color fg = darkTheme ? Color.Gainsboro : Color.FromArgb(25, 34, 46);
++            Color bg = theme[ThemeColor.Background], fg = theme[ThemeColor.Foreground];
+             c.Styles[Style.Default].BackColor = bg; c.Styles[Style.Default].ForeColor = fg;
+             c.Styles[Style.Default].Font = "Consolas"; c.Styles[Style.Default].Size = 11; c.StyleClearAll();
+-            Color[] colors = darkTheme ? new[] { fg, Color.LightSkyBlue, Color.PaleGreen, Color.Khaki, Color.LightGreen, Color.SandyBrown, Color.Turquoise, Color.Plum, Color.Orange } :
+-                new[] { fg, Color.Navy, Color.DarkCyan, Color.Brown, Color.ForestGreen, Color.Maroon, Color.Teal, Color.DarkMagenta, Color.DarkOrange };
+-            for (int i = 0; i < colors.Length; i++) { c.Styles[i].ForeColor = colors[i]; c.Styles[i].BackColor = bg; }
++            ThemeColor[] tokenColors = { ThemeColor.Foreground, ThemeColor.Keyword, ThemeColor.Number, ThemeColor.String,
++                ThemeColor.Comment, ThemeColor.Operator, ThemeColor.Type, ThemeColor.Builtin };
++            for (int i = 0; i < tokenColors.Length; i++) { c.Styles[i].ForeColor = theme[tokenColors[i]]; c.Styles[i].BackColor = bg; }
+             c.BorderStyle = BorderStyle.None;
+-            ApplyNativeTheme(c);
++            ApplyNativeTheme(c, theme);
+             c.CaretForeColor = fg;
+-            c.SetSelectionBackColor(true, darkTheme ? Color.FromArgb(62, 78, 104) : Color.LightBlue);
+-            c.Styles[Style.LineNumber].BackColor = darkTheme ? Color.FromArgb(42, 46, 55) : Color.WhiteSmoke;
+-            c.Styles[Style.LineNumber].ForeColor = darkTheme ? Color.Gainsboro : Color.Gray;
++            c.SetSelectionBackColor(true, theme[ThemeColor.Selection]);
++            c.Styles[Style.LineNumber].BackColor = theme[ThemeColor.LineNumberBackground];
++            c.Styles[Style.LineNumber].ForeColor = theme[ThemeColor.LineNumberText];
+         }
+     }
+ }
+diff --git a/STL/Editor/EditorSettings.cs b/STL/Editor/EditorSettings.cs
+index fa67694269955c2beb43d957fc82b5dce3ca9a58..cbac6096f5071b80847a89fa5f686c852650ad22 100644
+--- a/STL/Editor/EditorSettings.cs
++++ b/STL/Editor/EditorSettings.cs
+@@ -1,4 +1,6 @@
+ using System;
++using System.Collections.Generic;
++using System.Linq;
+ using System.IO;
+ using System.Xml.Linq;
+ 
+@@ -12,14 +14,32 @@ namespace STL.Editor
+         public int WindowHeight { get; set; } = 700;
+         public int ProjectWidth { get; set; } = 180;
+         public int EditorHeight { get; set; } = 470;
+-        public bool DarkTheme { get; set; }
++        public bool DarkTheme { get; set; } // Legacy settings compatibility.
++        public string ThemeId { get; set; } = "light";
++        public List<EditorTheme> CustomThemes { get; } = new List<EditorTheme>();
+         public string Language { get; set; } = "uk";
+ 
+-        public EditorSettings()
++        public EditorSettings() : this(Path.Combine(
++            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
++            "STL", "editor-settings.xml")) { }
++
++        internal EditorSettings(string path)
+         {
+-            filePath = Path.Combine(
+-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+-                "STL", "editor-settings.xml");
++            filePath = path;
++        }
++
++        public List<EditorTheme> AllThemes()
++        {
++            var themes = EditorTheme.BuiltInThemes();
++            themes.AddRange(CustomThemes);
++            return themes;
++        }
++
++        public EditorTheme SelectedTheme()
++        {
++            var themes = AllThemes();
++            return themes.FirstOrDefault(theme => theme.Id == ThemeId) ??
++                   themes.First(theme => theme.Id == (DarkTheme ? "dark" : "light"));
+         }
+ 
+         public void Load()
+@@ -36,6 +56,26 @@ namespace STL.Editor
+                 ProjectWidth = ReadInt(root, "projectWidth", ProjectWidth);
+                 EditorHeight = ReadInt(root, "editorHeight", EditorHeight);
+                 DarkTheme = ReadBool(root, "darkTheme", DarkTheme);
++                ThemeId = (string)root.Element("themeId") ?? (DarkTheme ? "dark" : "light");
++                CustomThemes.Clear();
++                var usedIds = new HashSet<string>(StringComparer.Ordinal);
++                var usedNames = new HashSet<string>(EditorTheme.BuiltInThemes().Select(t => t.Name), StringComparer.OrdinalIgnoreCase);
++                var themeList = root.Element("customThemes");
++                if (themeList != null)
++                {
++                    foreach (XElement node in themeList.Elements("theme"))
++                    {
++                        try
++                        {
++                            EditorTheme theme = EditorTheme.FromXml(node);
++                            if (usedIds.Contains(theme.Id) || usedNames.Contains(theme.Name)) continue;
++                            usedIds.Add(theme.Id);
++                            usedNames.Add(theme.Name);
++                            CustomThemes.Add(theme);
++                        }
++                        catch (FormatException) { /* Ignore only the malformed theme. */ }
++                    }
++                }
+                 Language = (string)root.Element("language") ?? Language;
+ 
+                 Normalize();
+@@ -46,12 +86,14 @@ namespace STL.Editor
+             }
+         }
+ 
+-        public void Save()
++        public bool Save()
+         {
++            string temporary = null;
+             try
+             {
+                 Normalize();
+                 Directory.CreateDirectory(Path.GetDirectoryName(filePath));
++                temporary = filePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                 new XDocument(
+                     new XElement("settings",
+                         new XElement("width", WindowWidth),
+@@ -59,12 +101,23 @@ namespace STL.Editor
+                         new XElement("projectWidth", ProjectWidth),
+                         new XElement("editorHeight", EditorHeight),
+                         new XElement("darkTheme", DarkTheme),
++                        new XElement("themeId", ThemeId),
++                        new XElement("customThemes", CustomThemes.Select(theme => theme.ToXml())),
+                         new XElement("language", Language)))
+-                    .Save(filePath);
++                    .Save(temporary);
++                if (File.Exists(filePath)) File.Replace(temporary, filePath, null);
++                else File.Move(temporary, filePath);
++                return true;
+             }
+             catch
+             {
+                 // Налаштування не повинні зупиняти редактор.
++                return false;
++            }
++            finally
++            {
++                if (temporary != null)
++                    try { File.Delete(temporary); } catch { }
+             }
+         }
+ 
+@@ -75,6 +128,9 @@ namespace STL.Editor
+             if (ProjectWidth < 120) ProjectWidth = 180;
+             if (EditorHeight < 150) EditorHeight = 470;
+             if (string.IsNullOrEmpty(Language)) Language = "uk";
++            EditorTheme theme = SelectedTheme();
++            ThemeId = theme.Id;
++            DarkTheme = theme.IsDark;
+         }
+ 
+         private void Reset()
+@@ -84,6 +140,8 @@ namespace STL.Editor
+             ProjectWidth = 180;
+             EditorHeight = 470;
+             DarkTheme = false;
++            ThemeId = "light";
++            CustomThemes.Clear();
+             Language = "uk";
+         }
+ 
+diff --git a/STL/Editor/EditorTheme.cs b/STL/Editor/EditorTheme.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..785123436c89fb340d3e827a904aaf4ee5150c0d
+--- /dev/null
++++ b/STL/Editor/EditorTheme.cs
+@@ -0,0 +1,116 @@
++using System;
++using System.Collections.Generic;
++using System.Drawing;
++using System.Globalization;
++using System.Linq;
++using System.Xml.Linq;
++
++namespace STL.Editor
++{
++    // Keep this order stable: the XML representation uses the enum names.
++    internal enum ThemeColor
++    {
++        Background, Foreground, Panel, InactiveTab, Accent, Selection, LineNumberBackground,
++        LineNumberText, Hover, Border, Keyword, Number, String, Comment, Operator, Type, Builtin
++    }
++
++    internal sealed class EditorTheme
++    {
++        private static readonly ThemeColor[] Roles = (ThemeColor[])Enum.GetValues(typeof(ThemeColor));
++        private readonly Color[] colors;
++
++        public string Id { get; private set; }
++        public string Name { get; set; }
++        public bool IsCustom { get { return Id.StartsWith("custom-", StringComparison.Ordinal); } }
++        public bool IsDark { get { return this[ThemeColor.Background].GetBrightness() < 0.5f; } }
++
++        public Color this[ThemeColor role]
++        {
++            get { return colors[(int)role]; }
++            set { colors[(int)role] = Color.FromArgb(value.R, value.G, value.B); }
++        }
++
++        private EditorTheme(string id, string name, Color[] palette)
++        {
++            Id = id;
++            Name = name;
++            colors = (Color[])palette.Clone();
++        }
++
++        private static EditorTheme Preset(string id, string name, params string[] hex)
++        {
++            if (hex.Length != Roles.Length) throw new ArgumentException("Incomplete theme palette.");
++            return new EditorTheme(id, name, hex.Select(ParseColor).ToArray());
++        }
++
++        // Original themes plus five distinct palettes. Return independent objects so
++        // editing a custom copy can never mutate a built-in preset.
++        public static List<EditorTheme> BuiltInThemes()
++        {
++            return new List<EditorTheme>
++            {
++                Preset("light", "Light", "#FFFFFF", "#19222E", "#F2F5F9", "#E7ECF3", "#2787BE", "#ADD8E6",
++                    "#F5F5F5", "#808080", "#DCE9F4", "#9EACBB", "#000080", "#008B8B", "#A52A2A",
++                    "#228B22", "#800000", "#008080", "#8B008B"),
++                Preset("dark", "Dark", "#1F2229", "#DCDCDC", "#2A2E37", "#2A2E37", "#2787BE", "#3E4E68",
++                    "#2A2E37", "#DCDCDC", "#3C495E", "#4E5969", "#87CEFA", "#98FB98", "#F0E68C",
++                    "#90EE90", "#F4A460", "#40E0D0", "#DDA0DD"),
++                Preset("midnight", "Midnight", "#101929", "#D6E5FA", "#18263D", "#1D2D45", "#66A8FF", "#294B78",
++                    "#18263D", "#94A9C6", "#2A4165", "#3B577E", "#9EBBFF", "#E5B7FF", "#A9E4C2",
++                    "#91A9C3", "#F8C47E", "#7DDDDC", "#F2A9C8"),
++                Preset("forest", "Forest", "#17231D", "#E0EADF", "#203229", "#2A3C31", "#79C99A", "#38583F",
++                    "#203229", "#A1B9A2", "#354D3D", "#577660", "#A2D88A", "#F1C98A", "#D9EBA1",
++                    "#91B19A", "#EAB39C", "#7CD4CB", "#C9B7F1"),
++                Preset("amber", "Amber Terminal", "#211A10", "#FFE6AC", "#32271A", "#3D3020", "#FFBD55", "#60431D",
++                    "#32271A", "#BFA471", "#58411F", "#8B6838", "#FFD077", "#FFE6AC", "#BFE08F",
++                    "#BBA47A", "#F6A55D", "#9FD7D1", "#E8B5D9"),
++                Preset("violet", "Violet", "#211B30", "#EAE3FC", "#302641", "#382D4C", "#B69BFF", "#503B73",
++                    "#302641", "#ADA0C8", "#4E3C67", "#725895", "#C4A7FF", "#FFCE9F", "#BEE5A7",
++                    "#A89FBB", "#F7AFCC", "#8FE1E6", "#E4C4FF"),
++                Preset("paper", "Warm Paper", "#F9F3E6", "#372C23", "#EEE4D1", "#E8DBC4", "#9C592C", "#E6CEA6",
++                    "#EEE4D1", "#786753", "#E1D0B3", "#B8A184", "#654097", "#98501D", "#386A42",
++                    "#6F725C", "#9B4332", "#245C71", "#875482")
++            };
++        }
++
++        public EditorTheme CopyAsCustom(string name)
++        { return new EditorTheme("custom-" + Guid.NewGuid().ToString("N"), name, colors); }
++
++        public EditorTheme Clone()
++        { return new EditorTheme(Id, Name, colors); }
++
++        public static bool ValidName(string name)
++        {
++            return !string.IsNullOrWhiteSpace(name) && name.Length <= 60 && !name.Any(char.IsControl);
++        }
++
++        public static string ToHex(Color color)
++        { return string.Format(CultureInfo.InvariantCulture, "#{0:X2}{1:X2}{2:X2}", color.R, color.G, color.B); }
++
++        public static Color ParseColor(string value)
++        {
++            int rgb;
++            if (value == null || value.Length != 7 || value[0] != '#' ||
++                !int.TryParse(value.Substring(1), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out rgb))
++                throw new FormatException("Expected #RRGGBB.");
++            return Color.FromArgb(255, (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
++        }
++
++        public XElement ToXml()
++        {
++            return new XElement("theme", new XAttribute("id", Id), new XAttribute("name", Name),
++                Roles.Select(role => new XElement(role.ToString(), ToHex(this[role]))));
++        }
++
++        public static EditorTheme FromXml(XElement node)
++        {
++            string id = (string)node.Attribute("id"), name = ((string)node.Attribute("name") ?? "").Trim();
++            Guid guid;
++            if (id == null || !id.StartsWith("custom-", StringComparison.Ordinal) ||
++                !Guid.TryParseExact(id.Substring(7), "N", out guid) || !ValidName(name))
++                throw new FormatException("Invalid custom theme identity.");
++            return new EditorTheme("custom-" + guid.ToString("N"), name,
++                Roles.Select(role => ParseColor((string)node.Element(role.ToString()))).ToArray());
++        }
++    }
++}
+diff --git a/STL/STL.csproj b/STL/STL.csproj
+index 218014c0cee0b66e4bd1bc3f10155fb07d0a36af..ea57888791ee151012f5a1e935b0f178b0855159 100644
+--- a/STL/STL.csproj
++++ b/STL/STL.csproj
+@@ -142,6 +142,7 @@
+       <DependentUpon>Editor.cs</DependentUpon>
+     </Compile>
+     <Compile Include="Editor\EditorSettings.cs" />
++    <Compile Include="Editor\EditorTheme.cs" />
+     <Compile Include="Editor\LocalizationService.cs" />
+     <Compile Include="Editor\ProjectService.cs" />
+     <Compile Include="Editor\SourceFileService.cs" />
+diff --git a/docs/STL-EDITOR-THEMES.md b/docs/STL-EDITOR-THEMES.md
+new file mode 100644
+index 0000000000000000000000000000000000000000..51a51890ecea74d79b81dfb55e48407aa038ae57
+--- /dev/null
++++ b/docs/STL-EDITOR-THEMES.md
+@@ -0,0 +1,42 @@
++# Editor themes
++
++Open **View > Themes > Select theme**. The original Light and Dark palettes are
++available alongside Midnight, Forest, Amber Terminal, Violet and Warm Paper.
++
++**Create custom…** starts from a copy of the active theme. Choose a name,
++select a palette role, then click the color button to open the Windows color
++picker. The code sample updates immediately. Save applies the palette to all
++open and future document tabs; Cancel leaves the original theme unchanged.
++
++To update or delete a saved custom theme, select it first and then choose
++**Edit current…** or **Delete current**. Built-in themes cannot be overwritten.
++Deleting the active custom theme returns to Light or Dark.
++
++The selected theme and custom palettes are saved automatically in
++%APPDATA%\STL\editor-settings.xml. Older settings with only darkTheme are
++migrated on load. Invalid custom palette records are ignored individually.
++No new NuGet packages are needed. Native Windows window chrome, scrollbars
++and system dialogs may still follow the Windows appearance.
++
++## Windows verification
++
++Build STL in Visual Studio (existing .NET Framework 4.7.2 project).
++In a Visual Studio Developer Command Prompt from the repository root, run:
++
++    csc /nologo /target:exe /out:"%TEMP%\STLThemeSmoke.exe" /r:System.Drawing.dll /r:System.Xml.Linq.dll STL\Editor\EditorTheme.cs STL\Editor\EditorSettings.cs tests\EditorThemeSettingsSmoke.cs
++    "%TEMP%\STLThemeSmoke.exe"
++
++Manual checks:
++
++1. Open two source tabs and switch between every built-in theme. Inspect
++   syntax colors, margins, tabs, menus, project tree, output and input.
++2. Create a new theme; change the foreground, background, strings, numbers
++   and keyword colors. Verify the preview and both open tabs after Save.
++   Open a new tab and verify the same colors.
++3. Create a second theme based on the first. Switch between them and edit
++   only one. Cancel an edit and confirm the active theme does not change.
++4. Try to save a blank or duplicate theme name. Confirm it is rejected.
++5. Restart and check the selected theme and both custom themes are retained.
++   Delete the active custom theme, restart and confirm it is gone.
++6. Check the theme dialog and editor at 100%, 125%, 150% and 200% display
++   scaling. Change the UI language and check the theme menu labels.
+diff --git a/tests/EditorThemeSettingsSmoke.cs b/tests/EditorThemeSettingsSmoke.cs
+new file mode 100644
+index 0000000000000000000000000000000000000000..89b8e5dbbd5e346115dbcf507f749fd9270da930
+--- /dev/null
++++ b/tests/EditorThemeSettingsSmoke.cs
+@@ -0,0 +1,83 @@
++using System;
++using System.Drawing;
++using System.IO;
++using System.Linq;
++using System.Xml.Linq;
++using STL.Editor;
++
++internal static class EditorThemeSettingsSmoke
++{
++    private static void Check(bool condition, string message)
++    {
++        if (!condition) throw new InvalidOperationException(message);
++    }
++
++    private static void Main()
++    {
++        string directory = Path.Combine(Path.GetTempPath(), "STL-theme-test-" + Guid.NewGuid().ToString("N"));
++        Directory.CreateDirectory(directory);
++        string path = Path.Combine(directory, "settings.xml");
++        try
++        {
++            var builtIns = EditorTheme.BuiltInThemes();
++            Check(builtIns.Count == 7 && builtIns.Select(t => t.Id).Distinct().Count() == 7, "Built-in theme count/IDs");
++            foreach (bool dark in new[] { false, true })
++            {
++                new XElement("settings", new XElement("darkTheme", dark)).Save(path);
++                var legacy = new EditorSettings(path);
++                legacy.Load();
++                Check(legacy.SelectedTheme().Id == (dark ? "dark" : "light"), "Legacy theme migration");
++            }
++
++            var settings = new EditorSettings(path);
++            settings.Load();
++            var custom = builtIns[1].CopyAsCustom("Test palette");
++            var second = builtIns[0].CopyAsCustom("Another palette");
++            var copy = custom.Clone();
++            copy[ThemeColor.Background] = Color.Red;
++            Check(custom[ThemeColor.Background].ToArgb() != copy[ThemeColor.Background].ToArgb(), "Clone isolation");
++
++            foreach (ThemeColor role in Enum.GetValues(typeof(ThemeColor)))
++                custom[role] = Color.FromArgb(20 + (int)role, 90, 150);
++            settings.CustomThemes.Add(custom);
++            settings.CustomThemes.Add(second);
++            settings.ThemeId = custom.Id;
++            settings.WindowWidth = 1200;
++            settings.Language = "en";
++            Check(settings.Save(), "Save");
++
++            var loaded = new EditorSettings(path);
++            loaded.Load();
++            Check(loaded.CustomThemes.Count == 2, "Multiple custom themes");
++            Check(loaded.SelectedTheme().Id == custom.Id && loaded.SelectedTheme().Name == custom.Name, "Selected theme");
++            foreach (ThemeColor role in Enum.GetValues(typeof(ThemeColor)))
++                Check(loaded.SelectedTheme()[role].ToArgb() == custom[role].ToArgb(), "Color round trip: " + role);
++            Check(loaded.WindowWidth == 1200 && loaded.Language == "en", "Existing settings retained");
++
++            loaded.ThemeId = second.Id;
++            Check(loaded.Save(), "Resave");
++            loaded.Load();
++            Check(loaded.CustomThemes.Count == 2 && loaded.SelectedTheme().Id == second.Id, "Resave/reload");
++
++            var xml = XDocument.Load(path);
++            xml.Root.Element("customThemes").Elements("theme").First().Element("Background").Value = "invalid";
++            xml.Root.Element("themeId").Value = custom.Id;
++            xml.Root.Element("darkTheme").Value = "true";
++            xml.Save(path);
++            loaded.Load();
++            Check(loaded.CustomThemes.Count == 1, "Invalid palette ignored independently");
++            Check(loaded.SelectedTheme().Id == "dark", "Missing selected palette fallback");
++
++            loaded.CustomThemes.Clear();
++            loaded.ThemeId = "light";
++            Check(loaded.Save(), "Delete custom themes");
++            loaded.Load();
++            Check(loaded.CustomThemes.Count == 0 && loaded.SelectedTheme().Id == "light", "Delete persisted");
++            Console.WriteLine("PASS: editor theme settings");
++        }
++        finally
++        {
++            Directory.Delete(directory, true);
++        }
++    }
++}

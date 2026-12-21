@@ -1,0 +1,23 @@
+// WinHttpOpen/Connect/OpenRequest do not send a network request.
+a = httpsOpen("localhost" 443 "GET" "/")
+b = httpsOpen("localhost" 443 "POST" "/api")
+writeln a != uint64 0
+writeln b != uint64 0
+writeln a != b
+writeln httpsCount()
+writeln httpsError()
+writeln httpsStatus(a)
+writeln httpsSetTimeouts(a 1000 1000 1000 1000)
+writeln httpsAddHeader(a "Accept: text/plain")
+writeln httpsAddHeader(b "Content-Type: application/octet-stream")
+writeln httpsAddHeader(b "X-STL-Demo: native")
+writeln httpsClose(a)
+writeln httpsCount()
+writeln httpsError()
+writeln httpsCloseAll()
+writeln httpsCount()
+c = httpsOpen("localhost" 443 "GET" "/")
+writeln c != a && c != b
+writeln httpsCount()
+writeln httpsClose(c)
+writeln httpsCount()

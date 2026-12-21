@@ -1,0 +1,57 @@
+function apply(callback value) {
+    return callback(value)
+}
+function makeAdder(offset) {
+    return x => x + offset
+}
+function makeCounter(start) {
+    counter = start
+    return () => {
+        counter++
+        return counter
+    }
+}
+
+doubleIt = (x) => x + x
+alias = doubleIt
+writeln apply(alias 6)
+writeln apply((x) => x * x 5)
+
+addFive = makeAdder(5)
+addTen = makeAdder(10)
+writeln addFive(3)
+writeln addTen(3)
+function caller(offset) {
+    return addFive(2)
+}
+writeln caller(100)
+
+first = makeCounter(0)
+second = makeCounter(10)
+writeln first()
+writeln first()
+writeln second()
+writeln first()
+
+base = 2
+scale = x => x * base
+base = 3
+writeln scale(4)
+
+curried = x => y => x + y
+plusTwo = curried(2)
+writeln plusTwo(7)
+
+function shadowTest(value) {
+    callback = value => value + 1
+    result = callback(4)
+    return value + result
+}
+writeln shadowTest(100)
+doubleIt = (x) => x * 3
+writeln doubleIt(4)
+writeln alias(4)
+
+functions = newArray(alias doubleIt)
+selected = arrGet(functions 1)
+writeln selected(3)

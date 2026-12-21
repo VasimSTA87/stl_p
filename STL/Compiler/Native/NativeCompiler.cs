@@ -10,7 +10,7 @@ namespace STL.Compiler.Native
 {
     // Uses the existing interpreter parser and its statement/expression tree.
     // Unsupported nodes fail before any executable is written.
-    internal sealed class NativeCompiler
+    internal sealed partial class NativeCompiler
     {
         private readonly X64Emitter emitter = new X64Emitter();
         private readonly Dictionary<string, int> variables = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -236,6 +236,26 @@ namespace STL.Compiler.Native
         { return IsSizedNumeric(kind) || kind == ValueKind.String || kind == ValueKind.RuntimeNumeric; }
         private static bool IsRuntimeNumericKind(ValueKind kind)
         { return kind == ValueKind.Number || IsSizedNumeric(kind) || kind == ValueKind.RuntimeNumeric; }
+
+        private static bool IsComprehensionCounter(ValueKind kind)
+        { return kind == ValueKind.Number || IsSizedNumeric(kind); }
+
+        private static ValueKind ComprehensionArrayKind(ValueKind element)
+        {
+            if (IsSizedNumeric(element)) return TypedArrayKind(element);
+            if (element == ValueKind.String) return ValueKind.StringArray;
+            if (element == ValueKind.Number || element == ValueKind.Array || element == ValueKind.StringArray)
+                return ValueKind.Array;
+            throw new CompilerException("Native: unsupported array comprehension element type " + element +
+                "; select a fixed number, string, or legacy array.", 0);
+        }
+
+        private static void ValidateComprehensionUpdate(ValueKind counter, ValueKind update, Expression expression)
+        {
+            if (!IsComprehensionCounter(counter) || !IsComprehensionCounter(update) ||
+                (counter != update && (counter == ValueKind.Number || SizedTypes.AllowsTypeChange(expression))))
+                throw new CompilerException("Native: array comprehension update must preserve the loop variable type.", 0);
+        }
         private ValueKind PreserveAssignedKind(string name, ValueKind next, Expression expression)
         {
             if (uncertain.Contains(name) && !SizedTypes.AllowsTypeChange(expression))
@@ -313,6 +333,7 @@ namespace STL.Compiler.Native
         private readonly Stack<X64Emitter.Label> continueTargets = new Stack<X64Emitter.Label>();
         private int controlDepth;
         private readonly Dictionary<string, FunctionDefineStatement> functions = new Dictionary<string, FunctionDefineStatement>(StringComparer.Ordinal);
+        private readonly HashSet<string> staticLambdaNames = new HashSet<string>(StringComparer.Ordinal);
         private readonly Dictionary<string, FunctionInfo> specializations = new Dictionary<string, FunctionInfo>(StringComparer.Ordinal);
         private bool inferenceChanged;
         private ValueKind activeReturnKind;
@@ -339,8 +360,51 @@ namespace STL.Compiler.Native
 
         private readonly Dictionary<string, X64Emitter.Label> threadEntries =
             new Dictionary<string, X64Emitter.Label>(StringComparer.Ordinal);
-        private bool threadApiUsed, threadLifecycleUsed, syncApiUsed, clockApiUsed, tcpApiUsed, tcpPollUsed, tcpResolveUsed, udpApiUsed, ipv6TextUsed, ipv6ResolveUsed;
+        private bool threadApiUsed, threadLifecycleUsed, syncApiUsed, clockApiUsed, tcpApiUsed, tcpPollUsed, tcpResolveUsed, udpApiUsed, ipv6TextUsed, ipv6ResolveUsed, httpsUsed;
         private readonly Dictionary<string, ForeignSignature> tcpImports = new Dictionary<string, ForeignSignature>(StringComparer.Ordinal);
+
+        private readonly Dictionary<string, ForeignSignature> httpsImports = new Dictionary<string, ForeignSignature>(StringComparer.Ordinal);
+
+        private static bool IsHttpsIntrinsic(string name)
+        {
+            switch (name)
+            {
+                case "httpsOpen": case "httpsSetTimeouts": case "httpsAddHeader":
+                case "httpsSend": case "httpsStatus": case "httpsRead": case "httpsAvailable":
+                case "httpsHeadersSize": case "httpsHeaderSize": case "httpsHeaders": case "httpsHeader":
+                case "httpsClose": case "httpsCount": case "httpsCloseAll": case "httpsError": return true;
+                default: return false;
+            }
+        }
+
+        private static ValueKind HttpsResultKind(string name, int count)
+        {
+            int arity = name == "httpsSetTimeouts" ? 5 :
+                name == "httpsOpen" || name == "httpsHeader" ? 4 :
+                name == "httpsSend" || name == "httpsRead" || name == "httpsHeaders" ? 3 :
+                name == "httpsAddHeader" || name == "httpsHeaderSize" ? 2 :
+                name == "httpsCount" || name == "httpsCloseAll" || name == "httpsError" ? 0 : 1;
+            if (count != arity) throw BuiltinArity(name, arity);
+            switch (name)
+            {
+                case "httpsOpen": case "httpsCount": case "httpsCloseAll": return ValueKind.uint64;
+                case "httpsStatus": return ValueKind.int32;
+                case "httpsError": return ValueKind.uint32;
+                case "httpsRead": case "httpsAvailable": case "httpsHeadersSize": case "httpsHeaderSize":
+                case "httpsHeaders": case "httpsHeader": return ValueKind.int64;
+                default: return ValueKind.uint1;
+            }
+        }
+
+        private void PrepareHttpsImports()
+        {
+            if (!httpsUsed) return;
+            foreach (string export in new[] { "WinHttpOpen", "WinHttpConnect", "WinHttpOpenRequest",
+                "WinHttpSetOption", "WinHttpSetTimeouts", "WinHttpAddRequestHeaders",
+                "WinHttpSendRequest", "WinHttpWriteData", "WinHttpReceiveResponse", "WinHttpQueryHeaders",
+                "WinHttpQueryDataAvailable", "WinHttpReadData", "WinHttpCloseHandle" })
+                httpsImports.Add(export, ThreadImport("winhttp.dll", export));
+        }
 
         private static bool IsTcpIntrinsic(string name)
         {
@@ -370,6 +434,69 @@ namespace STL.Compiler.Native
                 case "udpCount": case "udpClose": case "udpCloseAll": case "udpError": return true;
                 default: return false;
             }
+        }
+
+        // Membership option numbers are Windows ws2ipdef.h constants.
+        private static int MulticastMembershipOption(string name)
+        {
+            switch (name)
+            {
+                case "udpJoin4": case "udpJoin6": return 12;
+                case "udpLeave4": case "udpLeave6": return 13;
+                case "udpJoinSource4": return 15;
+                case "udpLeaveSource4": return 16;
+                case "udpBlockSource4": return 17;
+                case "udpUnblockSource4": return 18;
+                case "udpBlockSource6": return 43;
+                case "udpUnblockSource6": return 44;
+                case "udpJoinSource6": return 45;
+                case "udpLeaveSource6": return 46;
+                default: return 0;
+            }
+        }
+
+        private static bool TryMulticastOption(string name, out int family, out int level,
+            out int option, out ValueKind argument)
+        {
+            family = name.EndsWith("6", StringComparison.Ordinal) ? 23 : 2;
+            level = family == 23 ? 41 : 0;
+            argument = ValueKind.uint1;
+            switch (name)
+            {
+                case "udpSetMulticastInterface4": case "udpMulticastInterface4":
+                case "udpSetMulticastInterface6": case "udpMulticastInterface6":
+                    option = 9; argument = ValueKind.uint32; return true;
+                case "udpSetMulticastTtl4": case "udpMulticastTtl4":
+                case "udpSetMulticastHops6": case "udpMulticastHops6":
+                    option = 10; argument = ValueKind.uint8; return true;
+                case "udpSetMulticastLoop4": case "udpMulticastLoop4":
+                case "udpSetMulticastLoop6": case "udpMulticastLoop6":
+                    option = 11; return true;
+                case "udpSetReuseAddress": case "udpReuseAddress":
+                    family = 0; level = 0xFFFF; option = 4; return true;
+                case "udpSetExclusiveAddressUse": case "udpExclusiveAddressUse":
+                    family = 0; level = 0xFFFF; option = ~4; return true;
+                default: option = 0; return false;
+            }
+        }
+
+        private static bool IsMulticastIntrinsic(string name)
+        {
+            int family, level, option; ValueKind argument;
+            return MulticastMembershipOption(name) != 0 ||
+                TryMulticastOption(name, out family, out level, out option, out argument);
+        }
+
+        private static ValueKind MulticastResultKind(string name, int count)
+        {
+            int membership = MulticastMembershipOption(name);
+            bool ipv6 = name.EndsWith("6", StringComparison.Ordinal);
+            bool setter = name.StartsWith("udpSet", StringComparison.Ordinal);
+            int arity = membership == 0 ? (setter ? 2 : 1) :
+                ipv6 ? (membership <= 13 ? 2 : 3) : (membership <= 13 ? 3 : 4);
+            if (count != arity) throw BuiltinArity(name, arity);
+            // Getters preserve all DWORD values and reserve -1 for OS errors.
+            return membership != 0 || setter ? ValueKind.uint1 : ValueKind.int64;
         }
 
         private static bool IsIpv6Intrinsic(string name)
@@ -568,7 +695,7 @@ namespace STL.Compiler.Native
 
         private void PrepareThreadImports()
         {
-            if (threadApiUsed || syncApiUsed || tcpApiUsed)
+            if (threadApiUsed || syncApiUsed || tcpApiUsed || httpsUsed)
                 threadGetId = ThreadImport("kernel32.dll", "GetCurrentThreadId");
             if (threadApiUsed) threadSleep = ThreadImport("kernel32.dll", "Sleep");
             if (threadLifecycleUsed) threadCreate = ThreadImport("kernel32.dll", "CreateThread");
@@ -646,6 +773,8 @@ namespace STL.Compiler.Native
             internal FunctionDefineStatement Definition;
             internal ValueKind[] ParameterKinds;
             internal ValueKind? ReturnKind;
+            internal ClosureShape Closure;
+            internal readonly Dictionary<string, ValueKind> Boxes = new Dictionary<string, ValueKind>(StringComparer.Ordinal);
             internal X64Emitter.Label Entry = new X64Emitter.Label();
         }
 
@@ -793,6 +922,21 @@ namespace STL.Compiler.Native
                 if (import == null)
                 {
                     seenStatement = true;
+                    // Native v1 can lower top-level lambda bindings to ordinary
+                    // statically dispatched functions, without a closure allocation.
+                    var binding = child as AssigmentStatement;
+                    var lambda = binding == null ? null : binding.NativeExpression as LambdaExpression;
+                    if (lambda != null && isModule)
+                    {
+                        if (!staticLambdaNames.Add(binding.NativeVariable))
+                            throw new CompilerException("Native: duplicate lambda binding '" + binding.NativeVariable + "'.", 0);
+                        var lowered = new FunctionDefineStatement(binding.NativeVariable,
+                            new List<string>(lambda.Parameters), lambda.Body, binding.NativeAccess);
+                        if (isModule && binding.NativeAccess != AccessModifier.Public)
+                            throw new CompilerException("Native: imported lambda bindings must be public.", 0);
+                        destination.Add(lowered);
+                        continue;
+                    }
                     var definition = child as FunctionDefineStatement;
                     if (isModule && RawDeclaration(child) == null && (definition == null || definition.NativeAccess != AccessModifier.Public))
                         throw new CompilerException("Native: imported STL modules may contain only imports, raw layouts and public functions.", 0);
@@ -861,7 +1005,8 @@ namespace STL.Compiler.Native
                 var names = new HashSet<string>(StringComparer.Ordinal);
                 foreach (string parameter in definition.NativeParameters)
                 {
-                    if (parameter == "pi" || parameter == "e" || parameter == "zero" || !names.Add(parameter))
+                    if (parameter == "pi" || parameter == "e" || parameter == "zero" ||
+                        staticLambdaNames.Contains(parameter) || !names.Add(parameter))
                         throw new CompilerException("Native: invalid or duplicate parameter '" + parameter + "'.", 0);
                 }
                 functions.Add(name, definition);
@@ -875,11 +1020,13 @@ namespace STL.Compiler.Native
                 if (RawDeclaration(child) == null) executableRoot.Add(child);
             root = executableRoot;
             InferSignatures(root);
+            InitializeClosureBoxes(mainBoxes, null, -1);
             PrepareParallelImports();
             PrepareThreadImports();
             PrepareTcpImports();
+            PrepareHttpsImports();
             var foreignImports = emitter.PrepareForeignImports(foreignOrder);
-            if (threadLifecycleUsed || syncApiUsed || tcpApiUsed) emitter.InitializeNativeThreads(threadGetId);
+            if (threadLifecycleUsed || syncApiUsed || tcpApiUsed || httpsUsed) emitter.InitializeNativeThreads(threadGetId);
             if (tcpApiUsed) emitter.InitializeTcp(tcpImports["WSAStartup"]);
             foreach (Statement child in root.NativeStatements)
                 if (!(child is FunctionDefineStatement)) EmitStatement(child);
@@ -887,6 +1034,7 @@ namespace STL.Compiler.Native
             // the STL process's normal main path. Errors still terminate.
             if (threadLifecycleUsed) emitter.MachineThreadJoinAll(threadGetId);
             if (syncApiUsed) emitter.MachineSyncCloseAll(threadGetId);
+            if (httpsUsed) emitter.MachineHttpsCloseAll(threadGetId);
             if (tcpApiUsed)
             {
                 emitter.MachineTcpCloseAll(threadGetId, 0); // all socket kinds on shutdown
@@ -927,6 +1075,7 @@ namespace STL.Compiler.Native
             }
             if (threadLifecycleUsed) emitter.EmitNativeThreadRuntime(threadWait, threadClose);
             if (syncApiUsed) emitter.EmitSyncRuntime(threadClose);
+            if (httpsUsed) emitter.EmitHttpsRuntime(httpsImports["WinHttpCloseHandle"]);
             if (tcpApiUsed) emitter.EmitTcpRuntime(tcpImports["closesocket"], tcpImports["WSAGetLastError"]);
             if (tcpPollUsed) emitter.EmitTcpPollRuntime(tcpImports["select"], tcpImports["__WSAFDIsSet"], tcpImports["WSAGetLastError"]);
             if (tcpResolveUsed) emitter.EmitTcpResolveRuntime(tcpImports["GetAddrInfoW"], tcpImports["FreeAddrInfoW"]);
@@ -939,6 +1088,7 @@ namespace STL.Compiler.Native
         {
             // Each invocation owns its local variables and temporary slots.
             variables.Clear(); kinds.Clear(); assigned.Clear(); uncertain.Clear(); namedSlots.Clear(); runtimeCells.Clear();
+            emittingFunction = true; boxes.Clear();
             controlDepth = 0;
             returnTarget = new X64Emitter.Label();
             activeReturnKind = info.ReturnKind.Value;
@@ -949,7 +1099,16 @@ namespace STL.Compiler.Native
                 Array.TrueForAll(info.ParameterKinds, kind => kind == ValueKind.uint64);
             bool worker = nativeThread || (info.ParameterKinds.Length == 1 &&
                 info.ParameterKinds[0] == ValueKind.Number && parallelEntries.ContainsKey(info.Definition.NativeName));
+            rootlessClosureFrame = worker;
+            if (worker && (info.Closure != null || info.Boxes.Count != 0))
+                throw ClosureError("closures are not available in rootless numeric/native-thread workers.");
             emitter.BeginFrame(!worker, nativeThread);
+            int environment = -1;
+            if (info.Closure != null)
+            {
+                environment = emitter.NewVariableSlot();
+                emitter.StoreIncomingArgument(0, environment);
+            }
             var parameters = info.Definition.NativeParameters;
             for (int i = 0; i < parameters.Count; i++)
             {
@@ -958,11 +1117,12 @@ namespace STL.Compiler.Native
                 variables.Add(parameters[i], slot);
                 kinds.Add(parameters[i], kind);
                 assigned.Add(parameters[i]);
-                emitter.StoreIncomingArgument(i, slot);
+                emitter.StoreIncomingArgument(i + (info.Closure == null ? 0 : 1), slot);
             }
             InitializeNumber("pi", Math.PI);
             InitializeNumber("e", Math.E);
             InitializeNumber("zero", 0);
+            InitializeClosureBoxes(info.Boxes, info.Closure, environment);
             EmitStatement(info.Definition.NativeBody);
             emitter.LoadNumber(0); // Falling off the body returns zero.
             emitter.Mark(returnTarget);
@@ -1020,12 +1180,18 @@ namespace STL.Compiler.Native
                 if (++passes > 512)
                     throw new CompilerException("Native: function type inference did not converge.", 0);
                 var main = InitialKinds();
+                inferringFunction = null; inferringBoxes = mainBoxes;
                 foreach (Statement child in root.NativeStatements)
                     if (!(child is FunctionDefineStatement)) InferStatement(child, main, null);
+                mainKinds = main;
                 for (int i = 0; i < functionOrder.Count; i++)
                 {
                     FunctionInfo info = functionOrder[i];
+                    inferringFunction = info; inferringBoxes = info.Boxes;
                     var locals = InitialKinds();
+                    if (info.Closure != null)
+                        for (int c = 0; c < info.Closure.Names.Length; c++)
+                            locals.Add(info.Closure.Names[c], info.Closure.Captures[c]);
                     for (int j = 0; j < info.ParameterKinds.Length; j++)
                         locals.Add(info.Definition.NativeParameters[j], info.ParameterKinds[j]);
                     InferStatement(info.Definition.NativeBody, locals, info);
@@ -1111,6 +1277,14 @@ namespace STL.Compiler.Native
             var comparison = expression as ConditionalExpression;
             if (comparison != null)
             { RequireWorkerExpression(comparison.NativeLeft, nativeThread); RequireWorkerExpression(comparison.NativeRight, nativeThread); return; }
+            var ternary = expression as TernaryExpression;
+            if (ternary != null)
+            {
+                RequireWorkerExpression(ternary.Condition, nativeThread);
+                RequireWorkerExpression(ternary.WhenTrue, nativeThread);
+                RequireWorkerExpression(ternary.WhenFalse, nativeThread);
+                return;
+            }
             var unary = expression as UnaryExpression;
             if (unary != null) { RequireWorkerExpression(unary.NativeOperand, nativeThread); return; }
             if (nativeThread)
@@ -1186,6 +1360,12 @@ namespace STL.Compiler.Native
         private void MergeReturn(FunctionInfo info, ValueKind? kind, bool implicitZero = false)
         {
             if (!kind.HasValue) return;
+            if (IsClosureKind(info.ReturnKind) && IsClosureKind(kind))
+            {
+                ValueKind merged = UnionClosures(info.ReturnKind.Value, kind.Value);
+                if (merged != info.ReturnKind.Value) { info.ReturnKind = merged; inferenceChanged = true; }
+                return;
+            }
             if (info.ReturnKind.HasValue && info.ReturnKind.Value != kind.Value)
                 throw new CompilerException("Native: inconsistent return types in '" +
                     info.Definition.NativeName + "': inferred " + info.ReturnKind.Value +
@@ -1291,7 +1471,9 @@ namespace STL.Compiler.Native
             var assignment = statement as AssigmentStatement;
             if (assignment != null)
             {
-                ValueKind? next = InferExpression(assignment.NativeExpression, locals);
+                if (staticLambdaNames.Contains(assignment.NativeVariable))
+                    throw new CompilerException("Native: static lambda '" + assignment.NativeVariable + "' cannot be reassigned.", 0);
+                ValueKind? next = InferLambdaBinding(assignment, locals);
                 ValueKind? previous;
                 if (!SizedTypes.AllowsTypeChange(assignment.NativeExpression) &&
                     locals.TryGetValue(assignment.NativeVariable, out previous) && previous.HasValue && IsProtectedKind(previous.Value))
@@ -1344,6 +1526,8 @@ namespace STL.Compiler.Native
                         ValueKind? other;
                         if (right.TryGetValue(pair.Key, out other))
                             locals.Add(pair.Key, pair.Value == other ? pair.Value :
+                                IsClosureKind(pair.Value) && IsClosureKind(other) ?
+                                    (ValueKind?)UnionClosures(pair.Value.Value, other.Value) :
                                 pair.Value.HasValue && other.HasValue && IsRuntimeNumericKind(pair.Value.Value) && IsRuntimeNumericKind(other.Value)
                                     ? (ValueKind?)ValueKind.RuntimeNumeric : null);
                     }
@@ -1381,12 +1565,34 @@ namespace STL.Compiler.Native
 
         private ValueKind? InferExpression(Expression expression, Dictionary<string, ValueKind?> locals)
         {
+            var lambda = expression as LambdaExpression;
+            if (lambda != null) return DescribeLambda(lambda, locals, true);
             var explicitInteger = expression as ExplicitTypeExpression;
             if (explicitInteger != null)
             {
                 ValueKind target = ExplicitKind(explicitInteger.TypeName);
                 if (!explicitInteger.NativeHasLiteral) InferExpression(explicitInteger.NativeOperand, locals);
                 return target;
+            }
+            var ternary = expression as TernaryExpression;
+            if (ternary != null)
+            {
+                ValueKind? conditionKind = InferExpression(ternary.Condition, locals);
+                if (conditionKind.HasValue && !IsNumericKind(conditionKind.Value) &&
+                    !IsSizedNumeric(conditionKind.Value) && conditionKind.Value != ValueKind.RuntimeNumeric)
+                    throw new CompilerException("Native: ternary condition must be numeric.", 0);
+                ValueKind? whenTrue = InferExpression(ternary.WhenTrue, locals);
+                ValueKind? whenFalse = InferExpression(ternary.WhenFalse, locals);
+                if (whenTrue == ValueKind.RuntimeNumeric || whenFalse == ValueKind.RuntimeNumeric)
+                    throw new CompilerException("Native: explicitly convert runtime-typed ternary results.", 0);
+                if (IsClosureKind(whenTrue) && IsClosureKind(whenFalse))
+                    return UnionClosures(whenTrue.Value, whenFalse.Value);
+                if (whenTrue.HasValue && whenFalse.HasValue && whenTrue.Value != whenFalse.Value)
+                    throw new CompilerException("Native: ternary results must have the same type (" +
+                        whenTrue.Value + " versus " + whenFalse.Value + "). Use explicit conversions.", 0);
+                // A known branch can seed recursive return-type inference.
+                // Every pass rechecks the other branch once it is known.
+                return whenTrue ?? whenFalse;
             }
             var literal = expression as ValueExpression;
             if (literal != null)
@@ -1396,6 +1602,28 @@ namespace STL.Compiler.Native
                 if (literal.NativeValue is NullValue) return ValueKind.Null;
                 throw new CompilerException("Native: unsupported literal type " +
                     (literal.NativeValue == null ? "null reference" : literal.NativeValue.GetType().Name) + ".", 0);
+            }
+            var comprehension = expression as ArrayComprehensionExpression;
+            if (comprehension != null)
+            {
+                ValueKind? initial = InferExpression(comprehension.Initial, locals);
+                if (initial.HasValue && !IsComprehensionCounter(initial.Value))
+                    throw new CompilerException("Native: array comprehension requires a numeric loop variable.", 0);
+                var inner = CopyKinds(locals);
+                inner[comprehension.Variable] = initial;
+                bool addedCounter = comprehensionCounters.Add(comprehension.Variable);
+                try
+                {
+                    ValueKind? test = InferExpression(comprehension.Condition, inner);
+                    if (test.HasValue && !IsNumericKind(test.Value) && !IsSizedNumeric(test.Value) && test.Value != ValueKind.RuntimeNumeric)
+                        throw new CompilerException("Native: array comprehension condition must be numeric.", 0);
+                    ValueKind? update = InferExpression(comprehension.Increment.NativeExpression, inner);
+                    if (initial.HasValue && update.HasValue)
+                        ValidateComprehensionUpdate(initial.Value, update.Value, comprehension.Increment.NativeExpression);
+                    ValueKind? selected = InferExpression(comprehension.Selector, inner);
+                    return selected.HasValue ? (ValueKind?)ComprehensionArrayKind(selected.Value) : null;
+                }
+                finally { if (addedCounter) comprehensionCounters.Remove(comprehension.Variable); }
             }
             var field = expression as StructureExpression;
             if (field != null)
@@ -1411,7 +1639,13 @@ namespace STL.Compiler.Native
             {
                 ValueKind? kind;
                 if (!locals.TryGetValue(variable.NativeName, out kind))
+                {
+                    if (InferCallable(variable.NativeName, locals, out kind)) return kind;
+                    FunctionDefineStatement reference;
+                    if (functions.TryGetValue(variable.NativeName, out reference))
+                        return NamedFunctionClosure(reference, true);
                     throw new CompilerException("Native: variable '" + variable.NativeName + "' is not definitely assigned.", 0);
+                }
                 return kind;
             }
             var index = expression as ArrayAccesExpression;
@@ -1430,6 +1664,8 @@ namespace STL.Compiler.Native
             {
                 ValueKind? left = InferExpression(binary.NativeLeft, locals);
                 ValueKind? right = InferExpression(binary.NativeRight, locals);
+                if (IsClosureKind(left) || IsClosureKind(right))
+                    throw ClosureError("a callable is not a numeric or string operand.");
                 if (binary.NativeOperator == "+" && (left == ValueKind.String || right == ValueKind.String)) return ValueKind.String;
                 if (left == ValueKind.RuntimeNumeric || right == ValueKind.RuntimeNumeric) return ValueKind.RuntimeNumeric;
                 if (left.HasValue && right.HasValue && IsBitwiseOperator(binary.NativeOperator))
@@ -1444,6 +1680,8 @@ namespace STL.Compiler.Native
             {
                 ValueKind? left = InferExpression(comparison.NativeLeft, locals);
                 ValueKind? right = InferExpression(comparison.NativeRight, locals);
+                if (IsClosureKind(left) || IsClosureKind(right))
+                    throw ClosureError("a callable is not a comparison operand.");
                 if (!left.HasValue || !right.HasValue) return null;
                 if (left == ValueKind.RuntimeNumeric || right == ValueKind.RuntimeNumeric) return ValueKind.uint1;
                 return IsSizedNumeric(left.Value) || IsSizedNumeric(right.Value) ? ValueKind.uint1 : ValueKind.Number;
@@ -1452,6 +1690,7 @@ namespace STL.Compiler.Native
             if (unary != null)
             {
                 ValueKind? operand = InferExpression(unary.NativeOperand, locals);
+                if (IsClosureKind(operand)) throw ClosureError("a callable is not a numeric operand.");
                 if (!operand.HasValue) return null;
                 if (operand == ValueKind.RuntimeNumeric) return unary.NativeOperator == '!' ? ValueKind.uint1 : ValueKind.RuntimeNumeric;
                 if (unary.NativeOperator == '~') return BitwiseNotKind(operand.Value);
@@ -1460,6 +1699,9 @@ namespace STL.Compiler.Native
             var call = expression as FunctionalExpression;
             if (call != null)
             {
+                ValueKind? callable;
+                if (InferCallable(call.NativeName, locals, out callable))
+                    return InferClosureCall(call, callable, locals);
                 var bitwiseCall = BitwiseBuiltinExpression(call);
                 if (bitwiseCall != null) return InferExpression(bitwiseCall, locals);
                 var args = call.NativeArguments;
@@ -1481,6 +1723,16 @@ namespace STL.Compiler.Native
                 {
                     syncApiUsed = true;
                     return SyncResultKind(call.NativeName, args.Count);
+                }
+                if (IsHttpsIntrinsic(call.NativeName))
+                {
+                    httpsUsed = true;
+                    return HttpsResultKind(call.NativeName, args.Count);
+                }
+                if (IsMulticastIntrinsic(call.NativeName))
+                {
+                    tcpApiUsed = true;
+                    return MulticastResultKind(call.NativeName, args.Count);
                 }
                 if (IsIpv6Intrinsic(call.NativeName))
                 {
@@ -1778,6 +2030,8 @@ namespace STL.Compiler.Native
                 }
                 return ForeignResultKind(foreign.Result);
             }
+            ValueKind callable;
+            if (EmittedCallable(call.NativeName, out callable)) return EmitClosureCall(call, callable);
             if (!functions.TryGetValue(call.NativeName, out definition))
                 return EmitBuiltin(call, discardResult);
             var args = call.NativeArguments;
@@ -2353,7 +2607,7 @@ namespace STL.Compiler.Native
         {
             if (name.StartsWith(":", StringComparison.Ordinal) || IsArrayMemoryIntrinsic(name) ||
                 IsRawStructureIntrinsic(name) || IsThreadIntrinsic(name) || IsSyncIntrinsic(name) ||
-                IsClockIntrinsic(name) || IsTcpIntrinsic(name) || IsUdpIntrinsic(name) || IsIpv6Intrinsic(name)) return true;
+                IsClockIntrinsic(name) || IsTcpIntrinsic(name) || IsUdpIntrinsic(name) || IsIpv6Intrinsic(name) || IsHttpsIntrinsic(name) || IsMulticastIntrinsic(name)) return true;
             bool store, bigEndian; ValueKind kind;
             if (TryMemoryAccess(name, out store, out kind, out bigEndian)) return true;
             string operation; int width, arity;
@@ -2437,6 +2691,118 @@ namespace STL.Compiler.Native
         {
             MachineArgument(argument, kind, name);
             int slot = emitter.NewSlot(); emitter.StoreSlot(slot); return slot;
+        }
+
+        private int EmitHttpsString(Expression argument, string name)
+        {
+            if (EmitExpression(argument) != ValueKind.String)
+                throw new CompilerException("Native: " + name + " requires a string.", 0);
+            return emitter.PrepareForeignArgument(ForeignKind.Utf16);
+        }
+
+        private ValueKind EmitHttpsIntrinsic(FunctionalExpression call)
+        {
+            string name = call.NativeName;
+            var args = call.NativeArguments;
+            ValueKind result = HttpsResultKind(name, args.Count);
+            if (name == "httpsOpen")
+            {
+                int host = EmitHttpsString(args[0], name);
+                int port = EmitSocketWord(args[1], ValueKind.uint16, name);
+                int method = EmitHttpsString(args[2], name);
+                int path = EmitHttpsString(args[3], name);
+                emitter.MachineHttpsOpen(host, port, method, path, threadGetId, httpsImports);
+            }
+            else if (name == "httpsError" || name == "httpsCount")
+                emitter.MachineHttpsStats(threadGetId, name == "httpsError");
+            else if (name == "httpsCloseAll") emitter.MachineHttpsCloseAll(threadGetId);
+            else
+            {
+                int token = EmitSocketWord(args[0], ValueKind.uint64, name);
+                if (name == "httpsClose") emitter.MachineHttpsClose(token, threadGetId);
+                else if (name == "httpsStatus") emitter.MachineHttpsStatus(token, threadGetId);
+                else if (name == "httpsAvailable")
+                    emitter.MachineHttpsAvailable(token, threadGetId, httpsImports["WinHttpQueryDataAvailable"]);
+                else if (name == "httpsAddHeader")
+                {
+                    int header = EmitHttpsString(args[1], name);
+                    emitter.MachineHttpsAddHeader(token, header, threadGetId, httpsImports["WinHttpAddRequestHeaders"]);
+                }
+                else if (name == "httpsSetTimeouts")
+                {
+                    int[] timeouts = new int[4];
+                    for (int i = 0; i < timeouts.Length; i++)
+                        timeouts[i] = EmitSocketWord(args[i + 1], ValueKind.uint32, name);
+                    emitter.MachineHttpsTimeouts(token, timeouts, threadGetId, httpsImports["WinHttpSetTimeouts"]);
+                }
+                else if (name == "httpsSend" || name == "httpsRead")
+                {
+                    int buffer = EmitSocketWord(args[1], ValueKind.uint64, name);
+                    int count = EmitSocketWord(args[2], ValueKind.uint32, name);
+                    if (name == "httpsSend")
+                        emitter.MachineHttpsSend(token, buffer, count, threadGetId, httpsImports);
+                    else emitter.MachineHttpsRead(token, buffer, count, threadGetId, httpsImports["WinHttpReadData"]);
+                }
+                else
+                {
+                    bool custom = name == "httpsHeader" || name == "httpsHeaderSize";
+                    bool sizeOnly = name == "httpsHeadersSize" || name == "httpsHeaderSize";
+                    int header = custom ? EmitHttpsString(args[1], name) : -1;
+                    int buffer = -1, capacity = -1;
+                    if (!sizeOnly)
+                    {
+                        buffer = EmitSocketWord(args[custom ? 2 : 1], ValueKind.uint64, name);
+                        capacity = EmitSocketWord(args[custom ? 3 : 2], ValueKind.uint32, name);
+                    }
+                    emitter.MachineHttpsHeaders(token, header, buffer, capacity, threadGetId, httpsImports["WinHttpQueryHeaders"]);
+                }
+            }
+            return result;
+        }
+
+        private ValueKind EmitMulticastIntrinsic(FunctionalExpression call)
+        {
+            string name = call.NativeName;
+            var args = call.NativeArguments;
+            ValueKind result = MulticastResultKind(name, args.Count);
+            ForeignSignature error = tcpImports["WSAGetLastError"];
+            int token = EmitSocketWord(args[0], ValueKind.uint64, name);
+            int membership = MulticastMembershipOption(name);
+            if (membership != 0)
+            {
+                bool ipv6 = name.EndsWith("6", StringComparison.Ordinal);
+                bool filtered = membership > 13;
+                if (ipv6)
+                {
+                    int group = EmitSocketWord(args[1], ValueKind.uint64, name);
+                    int source = filtered ? EmitSocketWord(args[2], ValueKind.uint64, name) : -1;
+                    emitter.MachineUdpMembership6(token, group, source, membership,
+                        threadGetId, tcpImports["setsockopt"], error);
+                }
+                else
+                {
+                    int group = EmitSocketWord(args[1], ValueKind.uint32, name);
+                    int source = filtered ? EmitSocketWord(args[2], ValueKind.uint32, name) : -1;
+                    int local = EmitSocketWord(args[filtered ? 3 : 2], ValueKind.uint32, name);
+                    emitter.MachineUdpMembership4(token, group, source, local, membership,
+                        threadGetId, tcpImports["setsockopt"], error);
+                }
+            }
+            else
+            {
+                int family, level, option; ValueKind argument;
+                if (!TryMulticastOption(name, out family, out level, out option, out argument))
+                    throw new CompilerException("Native: unknown multicast operation.", 0);
+                if (name.StartsWith("udpSet", StringComparison.Ordinal))
+                {
+                    int value = EmitSocketWord(args[1], argument, name);
+                    emitter.MachineUdpMulticastSet(token, value, level, option, family,
+                        threadGetId, tcpImports["setsockopt"], error);
+                }
+                else emitter.MachineUdpMulticastGet(token, level, option, family, argument == ValueKind.uint1,
+                    threadGetId, tcpImports["getsockopt"], error);
+            }
+            return result;
         }
 
         private ValueKind EmitIpv6Intrinsic(FunctionalExpression call)
@@ -2778,6 +3144,8 @@ namespace STL.Compiler.Native
             if (IsTcpIntrinsic(name)) return EmitTcpIntrinsic(call);
             if (IsUdpIntrinsic(name)) return EmitUdpIntrinsic(call);
             if (IsIpv6Intrinsic(name)) return EmitIpv6Intrinsic(call);
+            if (IsMulticastIntrinsic(name)) return EmitMulticastIntrinsic(call);
+            if (IsHttpsIntrinsic(name)) return EmitHttpsIntrinsic(call);
             if (IsClockIntrinsic(name))
             {
                 if (args.Count != 0) throw BuiltinArity(name, 0);
@@ -3217,6 +3585,8 @@ namespace STL.Compiler.Native
 
         private static int ArrayTag(ValueKind kind)
         {
+            if (IsClosureKind(kind))
+                throw ClosureError("storing functions in ordinary STL arrays is not supported yet.");
             if (kind == ValueKind.Null || IsSizedNumeric(kind) || IsTypedArray(kind))
                 throw new CompilerException("Native: use a typed first numeric element for typed arrays; inserting typed arrays into legacy arrays and null elements are not supported.", 0);
             return kind == ValueKind.Number ? 1 : kind == ValueKind.String ? 2 : 3;
@@ -3352,6 +3722,104 @@ namespace STL.Compiler.Native
             emitter.Jump(loop); emitter.Mark(end); emitter.LoadSlot(parent);
         }
 
+        private ValueKind EmitArrayComprehension(ArrayComprehensionExpression expression)
+        {
+            // Evaluate the initializer in the surrounding scope, then shadow
+            // the loop variable with an independent temporary local slot.
+            ValueKind counterKind = EmitExpression(expression.Initial);
+            if (!IsComprehensionCounter(counterKind))
+                throw new CompilerException("Native: array comprehension requires a numeric loop variable.", 0);
+            int counter = emitter.NewSlot();
+            emitter.StoreSlot(counter);
+            FlowState outer = CaptureFlow();
+            ClosureBox shadowedBox;
+            boxes.TryGetValue(expression.Variable, out shadowedBox);
+            boxes.Remove(expression.Variable);
+            variables[expression.Variable] = counter;
+            kinds[expression.Variable] = counterKind;
+            assigned.Add(expression.Variable);
+            uncertain.Remove(expression.Variable);
+            try
+            {
+                int array = emitter.NewSlot();
+                int count = emitter.NewSlot();
+                int capacity = emitter.NewSlot();
+                emitter.LoadNumber(0); emitter.StoreSlot(count);
+                emitter.LoadNumber(8); emitter.StoreSlot(capacity);
+
+                // Allocation code is placed after the loop body. Its jump
+                // executes first, once the selected element kind is known.
+                var allocate = new X64Emitter.Label();
+                var test = new X64Emitter.Label();
+                var end = new X64Emitter.Label();
+                emitter.Jump(allocate);
+                emitter.Mark(test);
+                int conditionSlots = emitter.SlotCount;
+                RequireCondition(expression.Condition);
+                emitter.ClearTemporariesSince(conditionSlots);
+                emitter.JumpIfFalse(end);
+
+                emitter.LoadNumber(1); emitter.Binary("+", count);
+                emitter.CheckArraySize(); // maximum ten million elements
+                int iterationSlots = emitter.SlotCount;
+                ValueKind elementKind = EmitExpression(expression.Selector);
+                ValueKind arrayKind = ComprehensionArrayKind(elementKind);
+                int packedTag = IsSizedNumeric(elementKind) ? TypedArrayTag(elementKind) : 0;
+                int elementTag = packedTag == 0 ? ArrayTag(elementKind) : packedTag;
+                int element = emitter.NewSlot(); emitter.StoreSlot(element);
+
+                // Grow geometrically. The selected value and old array stay
+                // rooted across allocation; copy only the initialized prefix.
+                var grow = new X64Emitter.Label();
+                emitter.LoadSlot(capacity);
+                emitter.Compare(ConditionalExpression.Operator.LT, count);
+                emitter.JumpIfFalse(grow);
+                var append = new X64Emitter.Label();
+                emitter.Jump(append);
+                emitter.Mark(grow);
+                emitter.LoadNumber(2); emitter.Binary("*", capacity);
+                emitter.StoreSlot(capacity);
+                emitter.LoadNumber(10000000);
+                emitter.Compare(ConditionalExpression.Operator.GT, capacity);
+                var capped = new X64Emitter.Label();
+                emitter.JumpIfFalse(capped);
+                emitter.LoadNumber(10000000); emitter.StoreSlot(capacity);
+                emitter.Mark(capped);
+                emitter.LoadSlot(capacity); emitter.NewArray(packedTag);
+                int grown = emitter.NewSlot(); emitter.StoreSlot(grown);
+                emitter.CopyArrayPrefix(array, grown, count, packedTag);
+                emitter.LoadSlot(grown); emitter.StoreSlot(array);
+                emitter.Mark(append);
+
+                emitter.ArraySet(array, count, element, elementTag);
+                emitter.ClearTemporariesSince(iterationSlots);
+                emitter.LoadNumber(1); emitter.Binary("+", count); emitter.StoreSlot(count);
+
+                int stepSlots = emitter.SlotCount;
+                ValueKind stepKind = EmitExpression(expression.Increment.NativeExpression);
+                ValidateComprehensionUpdate(counterKind, stepKind, expression.Increment.NativeExpression);
+                if (IsSizedNumeric(counterKind) && stepKind != counterKind)
+                    ConvertTyped(stepKind, counterKind, false, "array comprehension update");
+                emitter.StoreSlot(counter);
+                emitter.ClearTemporariesSince(stepSlots);
+                emitter.Jump(test);
+
+                emitter.Mark(allocate);
+                emitter.LoadSlot(capacity); emitter.NewArray(packedTag);
+                emitter.StoreSlot(array);
+                emitter.Jump(test);
+                emitter.Mark(end);
+                emitter.SetArrayLogicalLength(array, count);
+                emitter.LoadSlot(array);
+                return arrayKind;
+            }
+            finally
+            {
+                RestoreFlow(outer);
+                if (shadowedBox != null) boxes[expression.Variable] = shadowedBox;
+            }
+        }
+
         private static CompilerException BuiltinArity(string name, int count)
         {
             return new CompilerException("Native: '" + name + "' expects " + count + " argument(s).", 0);
@@ -3364,7 +3832,7 @@ namespace STL.Compiler.Native
                 throw new CompilerException("Native: variable '" + name + "' is not definitely assigned.", 0);
             if (!IsArrayKind(kinds[name]))
                 throw new CompilerException("Native: '" + name + "' is not an array.", 0);
-            emitter.LoadSlot(offset);
+            LoadNamedValue(name, offset);
         }
 
         private void EmitArraySet(Expression index, Expression value, ValueKind arrayKind)
@@ -3397,6 +3865,7 @@ namespace STL.Compiler.Native
 
         private void EmitWriteKind(ValueKind kind, bool newline)
         {
+            if (IsClosureKind(kind)) { emitter.LoadString("<lambda>"); emitter.Write(newline, true); return; }
             if (IsArrayKind(kind))
                 throw new CompilerException("Native: direct array output is not supported; output an element or len(array).", 0);
             if (IsSizedInteger(kind)) { emitter.WriteSizedInteger(newline, UnsignedInteger(kind)); return; }
@@ -3451,6 +3920,7 @@ namespace STL.Compiler.Native
                 if (!assigned.Contains(name) && !explicitChange) RecordKind(loop.FirstOrdinary, name, kind);
                 if (IsProtectedKind(kind)) RecordKind(loop.ProtectedWrites, name, kind);
             }
+            if (StoreBoxedValue(name, kind)) return;
             int slot = NamedSlot(name, kind);
             // The old ordinary pointer slot must not retain an object after a
             // numeric retype. This MOV leaves the expression result intact.
@@ -3529,6 +3999,9 @@ namespace STL.Compiler.Native
 
         private bool IsKnownText(Expression expression)
         {
+            var ternary = expression as TernaryExpression;
+            if (ternary != null)
+                return IsKnownText(ternary.WhenTrue) && IsKnownText(ternary.WhenFalse);
             var literal = expression as ValueExpression;
             if (literal != null) return literal.NativeValue is StringValue;
             var variable = expression as VariableExpression;
@@ -3775,6 +4248,8 @@ namespace STL.Compiler.Native
             RuntimeCell source;
             if (!IsStableRuntimeBoolean(expression) && TryEmitRuntimeValue(expression, out source))
             {
+                if (boxes.ContainsKey(name))
+                    throw ClosureError("explicitly convert runtime-typed numeric assignments to captured variable '" + name + "'.");
                 if (uncertain.Contains(name) && !explicitChange)
                     throw new CompilerException("Native: explicitly reset uncertain variable '" + name + "'.", 0);
                 if (existing && previous == ValueKind.String && !explicitChange)
@@ -3882,7 +4357,7 @@ namespace STL.Compiler.Native
             {
                 if (returnTarget == null)
                     throw new CompilerException("Native: return outside a function.", 0);
-                if (EmitExpression(returned.NativeExpression) != activeReturnKind)
+                if (!FitsClosure(EmitExpression(returned.NativeExpression), activeReturnKind))
                     throw new CompilerException("Native: inconsistent function return type.", 0);
                 emitter.Jump(returnTarget);
                 return;
@@ -4004,7 +4479,7 @@ namespace STL.Compiler.Native
         {
             ValueKind kind;
             return state.Uncertain.Contains(name) || (state.Assigned.Contains(name) &&
-                state.Kinds.TryGetValue(name, out kind) && IsProtectedKind(kind));
+                state.Kinds.TryGetValue(name, out kind) && (IsProtectedKind(kind) || IsClosureKind(kind)));
         }
 
         private void JoinFlows(IList<FlowState> paths)
@@ -4016,7 +4491,8 @@ namespace STL.Compiler.Native
             {
                 ValueKind first;
                 bool firstKind = paths[0].Kinds.TryGetValue(name, out first);
-                bool allAssigned = true, allSame = true, allNumeric = true, mayProtect = false;
+                bool allAssigned = true, allSame = true, allNumeric = true, allCallable = true, mayProtect = false;
+                ValueKind? callableKind = null;
                 foreach (FlowState path in paths)
                 {
                     ValueKind kind;
@@ -4024,12 +4500,19 @@ namespace STL.Compiler.Native
                     allAssigned &= path.Assigned.Contains(name);
                     allSame &= hasKind == firstKind && (!hasKind || kind == first);
                     allNumeric &= hasKind && IsRuntimeNumericKind(kind);
+                    allCallable &= hasKind && IsClosureKind(kind);
+                    if (hasKind && IsClosureKind(kind))
+                        callableKind = callableKind.HasValue ? UnionClosures(callableKind.Value, kind) : kind;
                     mayProtect |= MayBeProtected(path, name);
                 }
                 if (allAssigned && allSame)
                 {
                     assigned.Add(name);
                     if (firstKind) { kinds.Add(name, first); variables.Add(name, paths[0].Slots[name]); }
+                }
+                else if (allAssigned && allCallable)
+                {
+                    assigned.Add(name); kinds.Add(name, callableKind.Value); variables.Add(name, paths[0].Slots[name]);
                 }
                 else if (allAssigned && allNumeric)
                 {
@@ -4249,7 +4732,7 @@ namespace STL.Compiler.Native
             var variable = expression as VariableExpression;
             if (variable == null) return false;
             string name = variable.NativeName;
-            return assigned.Contains(name) && variables.TryGetValue(name, out slot) && kinds[name] == ValueKind.Number;
+            return !boxes.ContainsKey(name) && assigned.Contains(name) && variables.TryGetValue(name, out slot) && kinds[name] == ValueKind.Number;
         }
 
         // XMM0 contains binary64 or the raw bits of a string/array pointer.
@@ -4259,8 +4742,44 @@ namespace STL.Compiler.Native
             return (expression is ConditionalExpression || (unary != null && unary.NativeOperator == '!')) && ContainsRuntimeNumeric(expression);
         }
 
+        private ValueKind EmitTernary(TernaryExpression expression)
+        {
+            var otherwise = new X64Emitter.Label();
+            var end = new X64Emitter.Label();
+
+            // Evaluate the condition once. Execute exactly one value branch;
+            // both paths produce the selected raw value in XMM0.
+            int conditionSlots = emitter.SlotCount;
+            RequireCondition(expression.Condition);
+            emitter.ClearTemporariesSince(conditionSlots);
+            emitter.JumpIfFalse(otherwise);
+
+            int trueSlots = emitter.SlotCount;
+            ValueKind trueKind = EmitExpression(expression.WhenTrue);
+            emitter.ClearTemporariesSince(trueSlots);
+            emitter.Jump(end);
+
+            emitter.Mark(otherwise);
+            int falseSlots = emitter.SlotCount;
+            ValueKind falseKind = EmitExpression(expression.WhenFalse);
+            emitter.ClearTemporariesSince(falseSlots);
+            if (IsClosureKind(trueKind) && IsClosureKind(falseKind))
+            {
+                emitter.Mark(end); return UnionClosures(trueKind, falseKind);
+            }
+            if (trueKind != falseKind)
+                throw new CompilerException("Native: ternary results must have the same type (" +
+                    trueKind + " versus " + falseKind + "). Use explicit conversions.", 0);
+            emitter.Mark(end);
+            return trueKind;
+        }
+
         private ValueKind EmitExpression(Expression expression)
         {
+            var lambda = expression as LambdaExpression;
+            if (lambda != null) return EmitLambda(lambda);
+            var ternary = expression as TernaryExpression;
+            if (ternary != null) return EmitTernary(ternary);
             if (IsStableRuntimeBoolean(expression))
             {
                 RuntimeCell result;
@@ -4276,6 +4795,8 @@ namespace STL.Compiler.Native
                 emitter.LoadNumber(folded);
                 return ValueKind.Number;
             }
+            var comprehension = expression as ArrayComprehensionExpression;
+            if (comprehension != null) return EmitArrayComprehension(comprehension);
             var call = expression as FunctionalExpression;
             if (call != null)
             {
@@ -4289,9 +4810,10 @@ namespace STL.Compiler.Native
                 if (!assigned.Contains(name) || !variables.TryGetValue(name, out offset))
                     throw new CompilerException("Native: variable '" + name + "' is not definitely assigned.", 0);
                 ValueKind kind = kinds[name];
+                if (IsClosureKind(kind)) throw ClosureError("a function value cannot be indexed.");
                 if (IsNumericKind(kind) || IsSizedNumeric(kind) || kind == ValueKind.RuntimeNumeric)
                     throw new CompilerException("Native: numeric/null indexing is not supported.", 0);
-                emitter.LoadSlot(offset);
+                LoadNamedValue(name, offset);
                 int arraySlot = emitter.NewSlot();
                 emitter.StoreSlot(arraySlot);
                 RequireArrayIndex(arrayAccess.NativeIndex);
@@ -4357,10 +4879,16 @@ namespace STL.Compiler.Native
                     throw new CompilerException("Native: type of '" + name + "' depends on control flow; explicitly reassign it before reading.", 0);
                 int offset;
                 if (!assigned.Contains(name) || !variables.TryGetValue(name, out offset))
+                {
+                    ValueKind callable;
+                    if (EmittedCallable(name, out callable)) { LoadCallable(name); return callable; }
+                    FunctionDefineStatement reference;
+                    if (functions.TryGetValue(name, out reference)) return EmitNamedFunctionClosure(reference);
                     throw new CompilerException("Native MVP: variable '" + name + "' is not definitely assigned.", 0);
+                }
                 if (kinds[name] == ValueKind.RuntimeNumeric)
                     throw new CompilerException("Native: use an explicit numeric conversion for runtime-typed '" + name + "' in this expression.", 0);
-                emitter.LoadSlot(offset);
+                LoadNamedValue(name, offset);
                 return kinds[name];
             }
             var binary = expression as BinaryExpression;
@@ -4381,6 +4909,7 @@ namespace STL.Compiler.Native
                     return ValueKind.String;
                 }
                 ValueKind left = EmitExpression(binary.NativeLeft);
+                if (IsClosureKind(left)) throw ClosureError("a callable is not a numeric or string operand.");
                 if (!bitwise && left == ValueKind.Number)
                 {
                     double constant;
@@ -4399,6 +4928,7 @@ namespace STL.Compiler.Native
                 int temporary = emitter.NewSlot();
                 emitter.StoreSlot(temporary);
                 ValueKind right = EmitExpression(binary.NativeRight);
+                if (IsClosureKind(right)) throw ClosureError("a callable is not a numeric or string operand.");
                 if (bitwise) return EmitBitwise(operation, left, right, temporary);
                 if ((IsSizedFloat(left) || IsSizedFloat(right)) && left != ValueKind.String && right != ValueKind.String)
                 {

@@ -142,12 +142,17 @@
       <DependentUpon>Editor.cs</DependentUpon>
     </Compile>
     <Compile Include="Editor\EditorSettings.cs" />
+    <Compile Include="Editor\EditorTheme.cs" />
+    <Compile Include="Editor\EditorChrome.cs" />
+    <Compile Include="Editor\EditorTabs.cs" />
     <Compile Include="Editor\LocalizationService.cs" />
     <Compile Include="Editor\ProjectService.cs" />
     <Compile Include="Editor\SourceFileService.cs" />
     <Compile Include="Editor\StlExecutionService.cs" />
     <Compile Include="Expressions\ArrayAccesExpression.cs" />
+    <Compile Include="Expressions\ArrayComprehensionExpression.cs" />
     <Compile Include="Expressions\ContitionalExpression.cs" />
+    <Compile Include="Expressions\TernaryExpression.cs" />
     <Compile Include="Expressions\BinaryExpression.cs" />
     <Compile Include="Expressions\Expression.cs" />
     <Compile Include="Expressions\StructureExpression.cs" />
@@ -156,9 +161,12 @@
     <Compile Include="Expressions\VariableExpression.cs" />
     <Compile Include="Compiler\CompilerException.cs" />
     <Compile Include="Compiler\Native\NativeCompiler.cs" />
+    <Compile Include="Compiler\Native\NativeCompiler.Closures.cs" />
     <Compile Include="Compiler\Native\X64Emitter.cs" />
     <Compile Include="Compiler\Native\PeWriter.cs" />
     <Compile Include="Expressions\ExplicitTypeExpression.cs" />
+    <Compile Include="Expressions\LambdaExpression.cs" />
+    <Compile Include="LIb\LambdaValue.cs" />
     <AdditionalFiles Include="ExternalLibrary\STD.cs">
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </AdditionalFiles>

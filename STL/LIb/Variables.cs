@@ -58,7 +58,48 @@ namespace STL.LIb
             
         };
 
-        private static readonly Stack<Dictionary<string, Value>> scopes = new Stack<Dictionary<string, Value>>();
+        private static Stack<Dictionary<string, Value>> scopes = new Stack<Dictionary<string, Value>>();
+
+        // Retain lexical frames (not their caller's future frames). The managed
+        // runtime keeps them alive even after the defining function returns.
+        internal static Dictionary<string, Value>[] CaptureLambdaScopes()
+        {
+            if (InNumericWorker)
+                throw new StlException(StlErrorKind.Runtime, "Lambdas are not supported inside numeric workers.");
+            return scopes.ToArray();
+        }
+
+        internal static Value RunLambda(Dictionary<string, Value>[] captured,
+            string sourceFile, Func<Value> execute)
+        {
+            if (InNumericWorker)
+                throw new StlException(StlErrorKind.Runtime, "Lambdas are not supported inside numeric workers.");
+            var previous = scopes;
+            string previousFile = AccessControl.CurrentFile;
+            var lexical = new Stack<Dictionary<string, Value>>();
+            for (int i = captured.Length - 1; i >= 0; i--)
+                lexical.Push(captured[i]);
+            lexical.Push(new Dictionary<string, Value>());
+            scopes = lexical;
+            AccessControl.CurrentFile = sourceFile;
+            try { return execute(); }
+            finally
+            {
+                scopes = previous;
+                AccessControl.CurrentFile = previousFile;
+            }
+        }
+
+        internal static LambdaValue FindLambda(string name)
+        {
+            if (InNumericWorker) return null;
+            var scope = FindScope(name);
+            if (scope == null) return null;
+            var lambda = scope[name] as LambdaValue;
+            if (lambda != null && scope == variables)
+                AccessControl.EnsureAccessible("variable", name);
+            return lambda;
+        }
 
         // The interpreter executes parallel workers serially. A worker gets
         // its own numeric locals and cannot see or modify the caller's scope.
@@ -133,7 +174,8 @@ namespace STL.LIb
             return scope[name];
         }
 
-        public static void Set(string name, Value value, bool explicitTypeChange = false)
+        public static void Set(string name, Value value, bool explicitTypeChange = false,
+            AccessModifier accessModifier = AccessModifier.Private)
         {
             if (InNumericWorker)
             {
@@ -156,7 +198,7 @@ namespace STL.LIb
                 scopes.Peek().Add(name, value);
             else
             {
-                AccessControl.Declare("variable", name, AccessModifier.Private);
+                AccessControl.Declare("variable", name, accessModifier);
                 variables.Add(name, value);
             }
         }

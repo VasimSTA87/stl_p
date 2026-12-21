@@ -1,0 +1,138 @@
+// Test both interpreter and Native x64. Run from this directory.
+// Expected output: PASS STL standard library
+import stl stlmath
+import stl stlcollections
+
+function stdlibCheck(ok message) {
+    if ok { return 0 }
+    writeln "FAIL " + message
+    return 1
+}
+
+function stdlibTestMathBasic() {
+    stdlibMathBasicFailures = 0
+    stdlibMathBasicFailures += stdlibCheck(mathAbs(float64 -3.5) == float64 3.5 "abs")
+    stdlibMathBasicFailures += stdlibCheck(mathMin(5 2) == float64 2 "min")
+    stdlibMathBasicFailures += stdlibCheck(mathMax(5 2) == float64 5 "max")
+    stdlibMathBasicFailures += stdlibCheck(mathClamp(12 1 10) == float64 10 "clamp upper")
+    stdlibMathBasicFailures += stdlibCheck(mathClamp(0 10 1) == float64 1 "reversed clamp")
+    stdlibMathBasicFailures += stdlibCheck(mathLerp(10 20 0.25) == float64 12.5 "lerp")
+    stdlibMathBasicFailures += stdlibCheck(mathTrunc(float64 -3.75) == int64 -3 "trunc")
+    stdlibMathBasicFailures += stdlibCheck(mathFloor(float64 -3.25) == int64 -4 "floor negative")
+    stdlibMathBasicFailures += stdlibCheck(mathCeil(float64 -3.25) == int64 -3 "ceil negative")
+    stdlibMathBasicFailures += stdlibCheck(mathFloor(int64 9007199254740993) == int64 9007199254740993 "floor exact int64")
+    stdlibMathBasicFailures += stdlibCheck(mathRound(float64 2.5) == int64 3 "round positive tie")
+    stdlibMathBasicFailures += stdlibCheck(mathRound(float64 -2.5) == int64 -3 "round negative tie")
+    return stdlibMathBasicFailures
+}
+
+function stdlibTestMathAdvanced() {
+    stdlibMathAdvancedFailures = 0
+    stdlibMathAdvancedFailures += stdlibCheck(mathAbs(mathSqrt(2) - float64 1.4142135623730951) < float64 0.00000000000001 "sqrt 2")
+    stdlibMathAdvancedFailures += stdlibCheck(mathSqrt(0) == float64 0 "sqrt 0")
+    stdlibMathAdvancedFailures += stdlibCheck(mathSqrt(float64 -4) == float64 -1 "sqrt invalid domain")
+    stdlibMathAdvancedFailures += stdlibCheck(mathSqrt(0.0000000000000004) > float64 0.0000000199 "sqrt tiny")
+    stdlibMathAdvancedFailures += stdlibCheck(mathSqrt(0.0000000000000004) < float64 0.0000000201 "sqrt tiny upper")
+    stdlibMathAdvancedFailures += stdlibCheck(mathPowInt(2 10) == float64 1024 "pow")
+    stdlibMathAdvancedFailures += stdlibCheck(mathPowInt(0 0) == float64 1 "pow zero")
+    stdlibMathAdvancedFailures += stdlibCheck(mathMod(uint64 18446744073709551615 uint64 2) == uint64 1 "exact modulo")
+    stdlibMathAdvancedFailures += stdlibCheck(mathGcd(84 126) == uint64 42 "gcd")
+    stdlibMathAdvancedFailures += stdlibCheck(mathGcd(0 42) == uint64 42 "gcd zero")
+    return stdlibMathAdvancedFailures
+}
+
+function stdlibTestMathIntegers() {
+    stdlibMathIntegersFailures = 0
+    stdlibMathIntegersFailures += stdlibCheck(mathLcm(12 18) == uint64 36 "lcm")
+    stdlibMathIntegersFailures += stdlibCheck(mathLcm(0 0) == uint64 0 "lcm zero")
+    stdlibMathIntegersFailures += stdlibCheck(mathFactorial(20) == uint64 2432902008176640000 "factorial 20")
+    stdlibMathIntegersFailures += stdlibCheck(mathFactorial(0) == uint64 1 "factorial zero")
+    stdlibMathIntegersFailures += stdlibCheck(mathIsPrime(97) == uint1 1 "prime")
+    stdlibMathIntegersFailures += stdlibCheck(mathIsPrime(91) == uint1 0 "composite")
+    stdlibMathIntegersFailures += stdlibCheck(mathIsPrime(1) == uint1 0 "one is not prime")
+    return stdlibMathIntegersFailures
+}
+
+function stdlibTestCollectionsSort() {
+    stdlibCollectionsSortFailures = 0
+    stdlibNumbers = newArray(5 1 3 3 2 4)
+    stdlibAlias = stdlibNumbers
+    collectionsSort(stdlibNumbers)
+    stdlibCollectionsSortFailures += stdlibCheck(stdlibAlias[0] == 1 "sort alias")
+    stdlibCollectionsSortFailures += stdlibCheck(stdlibNumbers[5] == 5 "sort last")
+    stdlibCollectionsSortFailures += stdlibCheck(collectionsBinarySearch(stdlibNumbers 3) == int64 2 "binary first duplicate")
+    stdlibCollectionsSortFailures += stdlibCheck(collectionsBinarySearch(stdlibNumbers 7) == int64 -1 "binary missing")
+    stdlibCollectionsSortFailures += stdlibCheck(collectionsIndexOf(stdlibNumbers 4) == int64 4 "linear search")
+    stdlibCollectionsSortFailures += stdlibCheck(collectionsCount(stdlibNumbers 3) == uint64 2 "count")
+    stdlibCollectionsSortFailures += stdlibCheck(collectionsContains(stdlibNumbers 6) == uint1 0 "contains")
+    stdlibCollectionsSortFailures += stdlibCheck(collectionsSum(stdlibNumbers) == float64 18 "sum")
+    stdlibCollectionsSortFailures += stdlibCheck(collectionsMean(stdlibNumbers) == float64 3 "mean")
+    return stdlibCollectionsSortFailures
+}
+
+function stdlibTestCollectionsCopy() {
+    stdlibCollectionsCopyFailures = 0
+    stdlibNumbers = newArray(1 2 3 3 4 5)
+    stdlibCopy = collectionsCopy(stdlibNumbers)
+    collectionsReverse(stdlibCopy)
+    stdlibCollectionsCopyFailures += stdlibCheck(stdlibCopy[0] == 5 "copy reverse")
+    stdlibCollectionsCopyFailures += stdlibCheck(stdlibNumbers[0] == 1 "independent copy")
+    stdlibSlice = collectionsSlice(stdlibNumbers 1 4)
+    stdlibCollectionsCopyFailures += stdlibCheck(len(stdlibSlice) == 3 "slice length")
+    stdlibCollectionsCopyFailures += stdlibCheck(stdlibSlice[0] == 2 "slice first")
+    stdlibCollectionsCopyFailures += stdlibCheck(stdlibSlice[2] == 3 "slice last")
+    stdlibJoin = collectionsConcat(stdlibSlice stdlibNumbers)
+    stdlibCollectionsCopyFailures += stdlibCheck(len(stdlibJoin) == 9 "concat length")
+    stdlibCollectionsCopyFailures += stdlibCheck(stdlibJoin[3] == 1 "concat boundary")
+    collectionsFill(stdlibSlice 7)
+    stdlibCollectionsCopyFailures += stdlibCheck(stdlibSlice[2] == 7 "fill")
+    stdlibCollectionsCopyFailures += stdlibCheck(stdlibNumbers[1] == 2 "slice independent")
+    return stdlibCollectionsCopyFailures
+}
+
+function stdlibTestCollectionsEmpty() {
+    stdlibCollectionsEmptyFailures = 0
+    stdlibNumbers = newArray(1 2 3 3 4 5)
+    stdlibEmpty = newArray(0)
+    collectionsSort(stdlibEmpty)
+    collectionsReverse(stdlibEmpty)
+    stdlibCollectionsEmptyFailures += stdlibCheck(collectionsIndexOf(stdlibEmpty 0) == int64 -1 "empty search")
+    stdlibCollectionsEmptyFailures += stdlibCheck(collectionsBinarySearch(stdlibEmpty 0) == int64 -1 "empty binary")
+    stdlibCollectionsEmptyFailures += stdlibCheck(len(collectionsCopy(stdlibEmpty)) == 0 "empty copy")
+    stdlibCollectionsEmptyFailures += stdlibCheck(len(collectionsSlice(stdlibNumbers 5 2)) == 0 "reversed slice")
+    stdlibCollectionsEmptyFailures += stdlibCheck(collectionsSum(stdlibEmpty) == float64 0 "empty sum")
+    return stdlibCollectionsEmptyFailures
+}
+
+function stdlibTestCollectionsTyped() {
+    stdlibCollectionsTypedFailures = 0
+    stdlibWide = newArray(uint64 9007199254740995 uint64 9007199254740993 uint64 9007199254740994)
+    collectionsSort(stdlibWide)
+    stdlibCollectionsTypedFailures += stdlibCheck(stdlibWide[0] == uint64 9007199254740993 "exact packed sort")
+    stdlibCollectionsTypedFailures += stdlibCheck(stdlibWide[2] == uint64 9007199254740995 "exact packed ascending")
+    stdlibCollectionsTypedFailures += stdlibCheck(collectionsSumUInt64(stdlibWide) == uint64 27021597764222982 "exact packed sum")
+    collectionsReverse(stdlibWide)
+    stdlibCollectionsTypedFailures += stdlibCheck(stdlibWide[0] == uint64 9007199254740995 "exact packed reverse")
+    stdlibCollectionsTypedFailures += stdlibCheck(collectionsIndexOf(stdlibWide uint64 9007199254740993) == int64 2 "exact packed search")
+    stdlibSigned = newArray(int8 -3 int8 5 int8 -1 int8 0)
+    collectionsSort(stdlibSigned)
+    stdlibCollectionsTypedFailures += stdlibCheck(stdlibSigned[0] == int8 -3 "signed sort first")
+    stdlibCollectionsTypedFailures += stdlibCheck(stdlibSigned[3] == int8 5 "signed sort last")
+    collectionsFill(stdlibSigned int8 -2)
+    stdlibCollectionsTypedFailures += stdlibCheck(stdlibSigned[2] == int8 -2 "typed fill")
+    return stdlibCollectionsTypedFailures
+}
+
+stdlibFailures = 0
+stdlibFailures += stdlibTestMathBasic()
+stdlibFailures += stdlibTestMathAdvanced()
+stdlibFailures += stdlibTestMathIntegers()
+stdlibFailures += stdlibTestCollectionsSort()
+stdlibFailures += stdlibTestCollectionsCopy()
+stdlibFailures += stdlibTestCollectionsEmpty()
+stdlibFailures += stdlibTestCollectionsTyped()
+if stdlibFailures == 0 {
+    writeln "PASS STL standard library"
+} else {
+    writeln "FAILURES " + stdlibFailures
+}

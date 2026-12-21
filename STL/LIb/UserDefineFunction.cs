@@ -7,11 +7,13 @@ namespace STL.LIb
     {
         private List<string> argNames;
         private readonly Statement body;
+        private readonly string sourceFile;
 
         public UserDefineFunction(List<string> argNames, Statement body)
         {
             this.argNames = argNames;
             this.body = body;
+            sourceFile = AccessControl.CurrentFile;
         }
 
         public int GetArgsCount()
@@ -25,6 +27,13 @@ namespace STL.LIb
             return argNames[index];
         }
         internal Statement NumericWorkerBody { get { return body; } }
+
+        internal LambdaValue AsLambda()
+        {
+            // A named function reference has no caller-specific lexical scope.
+            return new LambdaValue(argNames, body,
+                new Dictionary<string, Value>[0], sourceFile);
+        }
 
         internal DoubleValue ExecuteNumericWorker(DoubleValue input)
         {

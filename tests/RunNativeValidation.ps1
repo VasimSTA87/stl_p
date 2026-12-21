@@ -56,11 +56,14 @@ function Invoke-Suite([string]$name,[string]$script,[string]$extra,[ValidateSet(
 $results = @()
 try {
     $results += Invoke-Suite 'native' (Join-Path $PSScriptRoot 'NativeCompilerSmoke.ps1') ''
+    $results += Invoke-Suite 'lambda' (Join-Path $PSScriptRoot 'LambdaSmoke.ps1') ''
     $results += Invoke-Suite 'machine' (Join-Path $PSScriptRoot 'NativeMachineSmoke.ps1') ''
     $results += Invoke-Suite 'editor-worker' (Join-Path $PSScriptRoot 'EditorWorkerSmoke.ps1') '' 'Exe'
     $results += Invoke-Suite 'no-emulated-lowlevel' (Join-Path $PSScriptRoot 'NoEmulatedLowLevelSmoke.ps1') '' 'Exe'
     $results += Invoke-Suite 'typed-bitwise' (Join-Path $PSScriptRoot 'TypedBitwiseSmoke.ps1') ''
+    $results += Invoke-Suite 'ternary' (Join-Path $PSScriptRoot 'TernarySmoke.ps1') ''
     $results += Invoke-Suite 'array-memory' (Join-Path $PSScriptRoot 'NativeArrayMemorySmoke.ps1') ''
+    $results += Invoke-Suite 'array-comprehension' (Join-Path $PSScriptRoot 'ArrayComprehensionSmoke.ps1') ''
     $results += Invoke-Suite 'binary-files' (Join-Path $PSScriptRoot 'NativeBinaryFilesSmoke.ps1') ''
     $results += Invoke-Suite 'raw-structures' (Join-Path $PSScriptRoot 'NativeRawStructuresSmoke.ps1') ''
     $results += Invoke-Suite 'composite-layouts' (Join-Path $PSScriptRoot 'NativeCompositeLayoutsSmoke.ps1') ''
@@ -72,6 +75,8 @@ try {
     $results += Invoke-Suite 'native-tcp-ready' (Join-Path $PSScriptRoot 'NativeTcpReadySmoke.ps1') ''
     $results += Invoke-Suite 'native-udp' (Join-Path $PSScriptRoot 'NativeUdpSmoke.ps1') ''
     $results += Invoke-Suite 'native-ipv6' (Join-Path $PSScriptRoot 'NativeIpv6Smoke.ps1') ''
+    $results += Invoke-Suite 'native-https' (Join-Path $PSScriptRoot 'NativeHttpsSmoke.ps1') ''
+    $results += Invoke-Suite 'native-multicast' (Join-Path $PSScriptRoot 'NativeMulticastSmoke.ps1') ''
     if ($AggregateFixture) {
         $fixture = (Resolve-Path -LiteralPath $AggregateFixture).Path
         $results += Invoke-Suite 'aggregate-abi' (Join-Path $PSScriptRoot 'NativeAggregateABISmoke.ps1') (' -FixtureDll "' + $fixture + '"')

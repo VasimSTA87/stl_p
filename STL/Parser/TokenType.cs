@@ -46,6 +46,8 @@
         LTEQ,
         GT,
         GTEQ,
+        Question,
+        Semicolon,
 
         LParen,
         RParen,
@@ -70,6 +72,7 @@
         CARETEQ,
         LTLTEQ,
         GTGTEQ,
+        Arrow,
         EOF
     }
 }

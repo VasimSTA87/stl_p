@@ -1,0 +1,68 @@
+// STL standard library: higher-order operations on arrays.
+// Import with: import stl stlfunctional
+// Requires first-class function values (native closures patch for Native x64).
+// Argument order: array, callback, then initial value for reduce.
+// map/filter output ordinary numeric arrays in Native x64. Use plain
+// numeric callbacks with map and ordinary numeric input with filter.
+// Names beginning with stlFn identify module-local working variables.
+
+// One callback invocation per element, in index order.
+public function map(array callback) {
+    stlFnMapEnd = uint64 len(array)
+    stlFnMapResult = newArray(stlFnMapEnd)
+    stlFnMapIndex = uint64 0
+    while stlFnMapIndex < stlFnMapEnd {
+        stlFnMapResult[stlFnMapIndex] = callback(array[stlFnMapIndex])
+        stlFnMapIndex += uint64 1
+    }
+    return stlFnMapResult
+}
+
+// Stable filter. Each predicate runs exactly once; selected values retain
+// their order. Uses a temporary array of at most the input length.
+public function filter(array callback) {
+    stlFnFilterEnd = uint64 len(array)
+    stlFnFilterBuffer = newArray(stlFnFilterEnd)
+    stlFnFilterIndex = uint64 0
+    stlFnFilterCount = uint64 0
+    while stlFnFilterIndex < stlFnFilterEnd {
+        stlFnFilterValue = array[stlFnFilterIndex]
+        if callback(stlFnFilterValue) {
+            stlFnFilterBuffer[stlFnFilterCount] = stlFnFilterValue
+            stlFnFilterCount += uint64 1
+        }
+        stlFnFilterIndex += uint64 1
+    }
+    stlFnFilterResult = newArray(stlFnFilterCount)
+    stlFnFilterIndex = uint64 0
+    while stlFnFilterIndex < stlFnFilterCount {
+        stlFnFilterResult[stlFnFilterIndex] = stlFnFilterBuffer[stlFnFilterIndex]
+        stlFnFilterIndex += uint64 1
+    }
+    return stlFnFilterResult
+}
+
+// Left fold: callback(accumulator element), including the first element.
+// Empty arrays return the original initial value and never call callback.
+// Keep the accumulator's type stable in Native x64.
+public function reduce(array callback initial) {
+    stlFnReduceEnd = uint64 len(array)
+    stlFnReduceIndex = uint64 0
+    while stlFnReduceIndex < stlFnReduceEnd {
+        initial = callback(initial array[stlFnReduceIndex])
+        stlFnReduceIndex += uint64 1
+    }
+    return initial
+}
+
+// Invoke callback on each element for effects; return input array unchanged
+// by this routine itself (the callback may choose to mutate objects).
+public function each(array callback) {
+    stlFnEachEnd = uint64 len(array)
+    stlFnEachIndex = uint64 0
+    while stlFnEachIndex < stlFnEachEnd {
+        callback(array[stlFnEachIndex])
+        stlFnEachIndex += uint64 1
+    }
+    return array
+}
