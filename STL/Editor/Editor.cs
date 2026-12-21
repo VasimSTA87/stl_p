@@ -19,7 +19,7 @@ namespace STL.Editor
         private sealed class Document
         {
             internal string Path, SavedText;
-            internal TabPage Page;
+            internal EditorTabPage Page;
             internal Scintilla Code;
             internal Timer HighlightTimer;
             internal bool Dirty { get { return Code.Text != SavedText; } }
@@ -45,20 +45,24 @@ namespace STL.Editor
         private readonly StatusStrip status = new StatusStrip();
         private readonly ToolStripStatusLabel state = new ToolStripStatusLabel { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
         private readonly ToolStripStatusLabel caret = new ToolStripStatusLabel();
-        private readonly ToolStripComboBox compiler = new ToolStripComboBox { DropDownStyle = ComboBoxStyle.DropDownList, AutoSize = false, Width = 160 };
-        private readonly TabControl tabs = new TabControl { Dock = DockStyle.Fill };
-        private readonly TabControl results = new TabControl { Dock = DockStyle.Fill };
-        private readonly TabPage outputPage = new TabPage(), errorsPage = new TabPage();
+        private readonly ToolStripLabel compiler = new ToolStripLabel("STL Native x64") { Alignment = ToolStripItemAlignment.Right };
+        private readonly EditorTabs tabs = new EditorTabs(true) { Dock = DockStyle.Fill };
+        private readonly EditorTabs results = new EditorTabs(false) { Dock = DockStyle.Fill };
+        private readonly EditorTabPage outputPage = new EditorTabPage(), errorsPage = new EditorTabPage();
         private readonly TextBox outputBox = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, MaxLength = 0, Font = new Font("Consolas", 10) };
         private readonly ListBox errors = new ListBox { Dock = DockStyle.Fill, HorizontalScrollbar = true };
         private readonly TreeView projectTree = new TreeView { Dock = DockStyle.Fill, HideSelection = false };
         private readonly Label projectHeader = new Label { Dock = DockStyle.Top, Height = 25, TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(8, 0, 0, 0) };
         private readonly TextBox input = new TextBox { Dock = DockStyle.Fill, MaxLength = 4096, Enabled = false };
-        private readonly Button send = new Button { Dock = DockStyle.Right, Width = 90, Enabled = false };
-        private readonly SplitContainer mainSplit = new SplitContainer { Dock = DockStyle.Fill };
-        private readonly SplitContainer editorSplit = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal };
+        private readonly SmoothButton send = new SmoothButton { Dock = DockStyle.Fill, Enabled = false };
+        private readonly TableLayoutPanel inputRow = new TableLayoutPanel { Dock = DockStyle.Bottom, Height = 36, ColumnCount = 2,
+            RowCount = 1, Margin = Padding.Empty, Padding = new Padding(8, 3, 5, 3) };
+        private readonly SplitContainer mainSplit = new SplitContainer { Dock = DockStyle.Fill, BorderStyle = BorderStyle.None, SplitterWidth = 5 };
+        private readonly SplitContainer editorSplit = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal, BorderStyle = BorderStyle.None, SplitterWidth = 5 };
         private string projectDirectory, language;
-        private bool darkTheme, busy, stopRequested;
+        private bool busy, stopRequested;
+        private EditorTheme currentTheme;
+        private ToolStripMenuItem themeChoices, editThemeCommand, deleteThemeCommand;
         private Process activeProcess;
 
         private Document Active { get { return tabs.SelectedTab == null ? null : tabs.SelectedTab.Tag as Document; } }
@@ -66,11 +70,12 @@ namespace STL.Editor
         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount threadStart threadWait threadReady threadJoin threadJoinAll threadCount threadId threadSleep eventCreate eventSet eventReset semaphoreCreate semaphoreRelease mutexCreate mutexRelease syncWait syncPoll syncClose syncCount syncCloseAll clockTicks clockFrequency ipv4 tcpOpen tcpBind tcpConnect tcpListen tcpAccept tcpSend tcpReceive tcpShutdown tcpSetReceiveTimeout tcpSetSendTimeout tcpLocalPort tcpPeerPort tcpLocalAddress tcpPeerAddress tcpClose tcpCount tcpCloseAll tcpError tcpSetBlocking tcpPendingBytes tcpSocketError tcpPoll tcpPollMany tcpSetNoDelay tcpSetKeepAlive tcpResolve4 tcpResolveAll4 udpOpen udpBind udpConnect udpSend udpReceive udpSendTo udpReceiveFrom udpSenderAddress udpSenderPort udpLocalAddress udpLocalPort udpPeerAddress udpPeerPort udpSetBlocking udpSetReceiveTimeout udpSetSendTimeout udpSetBroadcast udpPendingBytes udpSocketError udpPoll udpPollMany netPollMany udpCount udpClose udpCloseAll udpError ipv6Endpoint ipv6Text netResolve6 tcpOpen6 udpOpen6 tcpBind6 tcpConnect6 udpBind6 udpConnect6 udpSendTo6 udpReceiveFrom6 tcpLocalEndpoint6 tcpPeerEndpoint6 udpLocalEndpoint6 udpPeerEndpoint6 udpSenderEndpoint6 netFamily netSetV6Only atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
-        private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount threadStart threadWait threadReady threadJoin threadJoinAll threadCount threadId threadSleep eventCreate eventSet eventReset semaphoreCreate semaphoreRelease mutexCreate mutexRelease syncWait syncPoll syncClose syncCount syncCloseAll clockTicks clockFrequency ipv4 tcpOpen tcpBind tcpConnect tcpListen tcpAccept tcpSend tcpReceive tcpShutdown tcpSetReceiveTimeout tcpSetSendTimeout tcpLocalPort tcpPeerPort tcpLocalAddress tcpPeerAddress tcpClose tcpCount tcpCloseAll tcpError tcpSetBlocking tcpPendingBytes tcpSocketError tcpPoll tcpPollMany tcpSetNoDelay tcpSetKeepAlive tcpResolve4 tcpResolveAll4 udpOpen udpBind udpConnect udpSend udpReceive udpSendTo udpReceiveFrom udpSenderAddress udpSenderPort udpLocalAddress udpLocalPort udpPeerAddress udpPeerPort udpSetBlocking udpSetReceiveTimeout udpSetSendTimeout udpSetBroadcast udpPendingBytes udpSocketError udpPoll udpPollMany netPollMany udpCount udpClose udpCloseAll udpError ipv6Endpoint ipv6Text netResolve6 tcpOpen6 udpOpen6 tcpBind6 tcpConnect6 udpBind6 udpConnect6 udpSendTo6 udpReceiveFrom6 tcpLocalEndpoint6 tcpPeerEndpoint6 udpLocalEndpoint6 udpPeerEndpoint6 udpSenderEndpoint6 netFamily netSetV6Only httpsOpen httpsSetTimeouts httpsAddHeader httpsSend httpsStatus httpsRead httpsAvailable httpsHeadersSize httpsHeaderSize httpsHeaders httpsHeader httpsClose httpsCount httpsCloseAll httpsError atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+        private const string MulticastBuiltins = "udpJoin4 udpJoin6 udpLeave4 udpLeave6 udpJoinSource4 udpLeaveSource4 udpBlockSource4 udpUnblockSource4 udpBlockSource6 udpUnblockSource6 udpJoinSource6 udpLeaveSource6 udpSetMulticastInterface4 udpMulticastInterface4 udpSetMulticastInterface6 udpMulticastInterface6 udpSetMulticastTtl4 udpMulticastTtl4 udpSetMulticastHops6 udpMulticastHops6 udpSetMulticastLoop4 udpMulticastLoop4 udpSetMulticastLoop6 udpMulticastLoop6 udpSetReuseAddress udpReuseAddress udpSetExclusiveAddressUse udpExclusiveAddressUse";
+        private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins + " " + MulticastBuiltins);
         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
         private static readonly Regex Tokens = new Regex(
-            @"(?<comment>//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))|(?<str>""(?:\\[\s\S]|[^""\\])*?(?:""|\z))|(?<reg>:(?:[er]?(?:[abcd]x|si|di)|[abcd]l|[sd]il|r(?:[89]|1[0-5])[bwd]?|xmm[0-5])\b)|(?<num>\#[0-9a-fA-F]+|\b\d+(?:\.\d*)?)|(?<word>\b[\p{L}_][\p{L}\p{Nd}_]*\b)|(?<op>[+\-*/=<>!&|^~\[\]{}(),.`])",
+            @"(?<comment>//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))|(?<str>""(?:\\[\s\S]|[^""\\])*?(?:""|\z))|(?<reg>:(?:[er]?(?:[abcd]x|si|di)|[abcd]l|[sd]il|r(?:[89]|1[0-5])[bwd]?|xmm[0-5])\b)|(?<num>\#[0-9a-fA-F]+|\b\d+(?:\.\d*)?)|(?<word>\b[\p{L}_][\p{L}\p{Nd}_]*\b)|(?<op>[+\-*/=<>!&|^~\[\]{}(),.`?;])",
             RegexOptions.Compiled);
 
         private static HashSet<string> Words(string text)
@@ -82,7 +87,12 @@ namespace STL.Editor
             AutoScaleMode = AutoScaleMode.Dpi;
             settings.Load();
             language = Languages.Contains(settings.Language) ? settings.Language : "uk";
-            darkTheme = settings.DarkTheme;
+            currentTheme = settings.SelectedTheme();
+            BackColor = currentTheme[ThemeColor.Panel];
+            ForeColor = currentTheme[ThemeColor.Foreground];
+            HandleCreated += (s, e) => EditorChrome.ApplyCaption(this, currentTheme);
+            Font = new Font("Segoe UI", 9F);
+            menu.Font = toolbar.Font = status.Font = Font;
             Text = "STL Editor";
             Icon = Resource.stl_black_pic;
             MinimumSize = new Size(700, 430);
@@ -90,7 +100,7 @@ namespace STL.Editor
             StartPosition = FormStartPosition.CenterScreen;
             BuildMenus();
 
-            // Menu and toolbar occupy their own rows; no artificial top padding.
+            // Flat menu, toolbar and workspace; each region takes its theme color.
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, Margin = Padding.Empty, Padding = Padding.Empty };
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -99,6 +109,10 @@ namespace STL.Editor
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             menu.Dock = toolbar.Dock = status.Dock = DockStyle.Fill;
             menu.Margin = toolbar.Margin = status.Margin = mainSplit.Margin = Padding.Empty;
+            menu.Padding = new Padding(6, 2, 6, 1);
+            toolbar.Padding = new Padding(6, 2, 8, 3);
+            status.Padding = new Padding(8, 3, 8, 3);
+            status.SizingGrip = false;
             MainMenuStrip = menu;
             status.Items.AddRange(new ToolStripItem[] { state, caret });
             layout.Controls.Add(menu, 0, 0);
@@ -112,40 +126,35 @@ namespace STL.Editor
             projectLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             projectLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             projectHeader.Dock = DockStyle.Fill;
+            projectHeader.Height = 38;
+            projectHeader.Padding = new Padding(12, 0, 0, 0);
             projectHeader.Margin = projectTree.Margin = Padding.Empty;
             projectTree.BorderStyle = BorderStyle.None;
+            projectTree.ShowLines = false;
             projectTree.ShowNodeToolTips = true;
+            projectTree.FullRowSelect = true;
+            projectTree.ItemHeight = 24;
             projectLayout.Controls.Add(projectHeader, 0, 0);
             projectLayout.Controls.Add(projectTree, 0, 1);
             mainSplit.Panel1.Controls.Add(projectLayout);
             mainSplit.Panel2.Controls.Add(editorSplit);
             editorSplit.Panel1.Controls.Add(tabs);
             editorSplit.Panel2.Controls.Add(results);
-            var inputRow = new Panel { Dock = DockStyle.Bottom, Height = 27 };
-            inputRow.Controls.Add(input); inputRow.Controls.Add(send);
+            inputRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            inputRow.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 110));
+            inputRow.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            input.Dock = DockStyle.None;
+            input.Anchor = AnchorStyles.Left | AnchorStyles.Right;
+            input.Margin = new Padding(3, 0, 6, 0);
+            inputRow.Controls.Add(input, 0, 0);
+            inputRow.Controls.Add(send, 1, 0);
             outputPage.Controls.Add(outputBox); outputPage.Controls.Add(inputRow);
-            inputRow.BringToFront();
             errorsPage.Controls.Add(errors);
-            results.TabPages.AddRange(new[] { outputPage, errorsPage });
-            tabs.ShowToolTips = true;
-            tabs.Padding = new Point(18, 4);
-            tabs.DrawMode = System.Windows.Forms.TabDrawMode.OwnerDrawFixed;
-            tabs.DrawItem += DrawTab; results.DrawItem += DrawTab;
+            results.AddPage(outputPage); results.AddPage(errorsPage);
+            tabs.StyleMenu = results.StyleMenu = PaintStrip;
             tabs.SelectedIndexChanged += (s, e) => UpdateTitle();
-            tabs.MouseUp += (s, e) =>
-            {
-                for (int i = 0; i < tabs.TabCount; i++)
-                {
-                    Rectangle bounds = tabs.GetTabRect(i);
-                    if (!bounds.Contains(e.Location)) continue;
-                    if (e.Button == MouseButtons.Middle || (e.Button == MouseButtons.Left && e.X >= bounds.Right - 20))
-                    {
-                        Document d = (Document)tabs.TabPages[i].Tag;
-                        Guard(() => CloseDocument(d));
-                    }
-                    break;
-                }
-            };
+            tabs.CloseRequested += page => Guard(() => CloseDocument(page.Tag as Document));
+            tabs.MouseSelected += page => { var document = page.Tag as Document; if (document != null) document.Code.Focus(); };
             projectTree.NodeMouseDoubleClick += (s, e) => { string p = e.Node.Tag as string; if (IsTextFile(p)) Guard(() => OpenDocument(p)); };
             projectTree.MouseUp += ProjectTreeMenu;
             errors.DoubleClick += (s, e) => NavigateDiagnostic();
@@ -154,7 +163,7 @@ namespace STL.Editor
             Load += (s, e) => { RestoreSplitters(); LoadDefault(); };
             FormClosing += ClosingEditor;
             ApplyLanguage();
-            SetTheme(darkTheme);
+            SetTheme(currentTheme, false);
             SetBusy(false);
         }
 
@@ -170,7 +179,7 @@ namespace STL.Editor
         { return language == "uk" ? uk : language == "ru" && ru != null ? ru : en; }
         private ToolStripMenuItem AddMenu(string names, ToolStripItemCollection parent)
         {
-            var item = new ToolStripMenuItem();
+            var item = new ToolStripMenuItem { Padding = new Padding(7, 3, 7, 3) };
             labels[item] = names; parent.Add(item); return item;
         }
         private void Command(ToolStripItemCollection parent, string names, Action action, Keys shortcut = Keys.None, bool idle = false, bool stop = false)
@@ -183,7 +192,8 @@ namespace STL.Editor
         }
         private void Tool(string names, Action action, bool idle = false, bool stop = false)
         {
-            var button = new ToolStripButton { DisplayStyle = ToolStripItemDisplayStyle.Text };
+            var button = new ToolStripButton { DisplayStyle = ToolStripItemDisplayStyle.Text, Padding = new Padding(9, 4, 9, 4),
+                Margin = new Padding(2, 1, 2, 1) };
             labels[button] = names;
             button.Click += (s, e) => Guard(action);
             toolbar.Items.Add(button);
@@ -235,8 +245,14 @@ namespace STL.Editor
             Command(r, "Зібрати й запустити EXE…|Build and run EXE…|Собрать и запустить EXE…|EXE erstellen und starten…|Compilar y ejecutar EXE…|Compiler et lancer EXE…", () => Build(true, true), Keys.Shift | Keys.F5, true);
             Command(r, "Зупинити|Stop|Остановить|Stopp|Detener|Arrêter", StopExecution, Keys.Control | Keys.Shift | Keys.F5, stop: true);
             var v = AddMenu("Вигляд|View|Вид|Ansicht|Vista|Affichage", menu.Items).DropDownItems;
-            Command(v, "Світла тема|Light theme|Светлая тема|Helles Design|Tema claro|Thème clair", () => SetTheme(false));
-            Command(v, "Темна тема|Dark theme|Тёмная тема|Dunkles Design|Tema oscuro|Thème sombre", () => SetTheme(true));
+            var themes = AddMenu("Теми|Themes|Темы|Designs|Temas|Thèmes", v).DropDownItems;
+            themeChoices = AddMenu("Обрати тему|Select theme|Выбрать тему|Design auswählen|Elegir tema|Choisir un thème", themes);
+            Sep(themes);
+            Command(themes, "Створити власну…|Create custom…|Создать свою…|Eigenes erstellen…|Crear personalizado…|Créer un thème…", () => CustomizeTheme(false));
+            editThemeCommand = AddMenu("Редагувати поточну…|Edit current…|Редактировать текущую…|Aktuelles bearbeiten…|Editar actual…|Modifier le thème…", themes);
+            editThemeCommand.Click += (s, a) => Guard(() => CustomizeTheme(true));
+            deleteThemeCommand = AddMenu("Видалити поточну|Delete current|Удалить текущую|Aktuelles löschen|Eliminar actual|Supprimer le thème", themes);
+            deleteThemeCommand.Click += (s, a) => Guard(DeleteCustomTheme);
             Command(v, "Дерево проєкту|Project tree|Дерево проекта|Projektbaum|Árbol del proyecto|Arbre du projet", () => mainSplit.Panel1Collapsed = !mainSplit.Panel1Collapsed);
             Command(v, "Панель результатів|Results panel|Панель результатов|Ergebnisfenster|Panel de resultados|Panneau des résultats", () => editorSplit.Panel2Collapsed = !editorSplit.Panel2Collapsed);
             var lang = AddMenu("Мова|Language|Язык|Sprache|Idioma|Langue", v).DropDownItems;
@@ -247,22 +263,23 @@ namespace STL.Editor
             toolbar.GripStyle = ToolStripGripStyle.Hidden;
             Tool("Новий|New|Новый|Neu|Nuevo|Nouveau", () => NewDocument());
             Tool("Зберегти|Save|Сохранить|Speichern|Guardar|Enregistrer", () => SaveDocument(Active));
-            Sep(toolbar.Items);
             Tool("▶ Запуск|▶ Run|▶ Запуск|▶ Start|▶ Ejecutar|▶ Exécuter", () => RunInterpreter(true), true);
             Tool("■ Стоп|■ Stop|■ Стоп|■ Stopp|■ Detener|■ Arrêter", StopExecution, stop: true);
             Tool("Збірка|Build|Сборка|Erstellen|Compilar|Compiler", () => Build(true, false), true);
-            compiler.Items.Add("STL Native x64");
-            compiler.SelectedIndex = 0;
-            compiler.Enabled = false; // The only compiler backend; display target without a selector.
+            // There is only one compiler backend; show it as plain text, not a disabled Windows combo box.
+            compiler.Padding = new Padding(10, 0, 6, 0);
             toolbar.Items.Add(compiler);
         }
 
         private void ApplyLanguage()
         {
             foreach (var pair in labels) pair.Key.Text = L(pair.Value);
+            RefreshThemeMenu();
             projectHeader.Text = L("ПРОЄКТ|PROJECT|ПРОЕКТ|PROJEKT|PROYECTO|PROJET");
             outputPage.Text = L("Вивід / введення|Output / input|Вывод / ввод|Ausgabe / Eingabe|Salida / entrada|Sortie / entrée");
             errorsPage.Text = L("Помилки|Errors|Ошибки|Fehler|Errores|Erreurs");
+            tabs.OverflowLabel = results.OverflowLabel = L("Усі вкладки|All tabs|Все вкладки|Alle Tabs|Todas las pestañas|Tous les onglets");
+            tabs.CloseLabel = L("Закрити вкладку|Close tab|Закрыть вкладку|Tab schließen|Cerrar pestaña|Fermer l’onglet");
             send.Text = L("Надіслати|Send|Отправить|Senden|Enviar|Envoyer");
             foreach (Document d in documents) UpdateDocument(d);
             UpdateTitle();
@@ -277,8 +294,8 @@ namespace STL.Editor
 
         private void RestoreSplitters()
         {
-            if (mainSplit.Width > 360) { mainSplit.Panel1MinSize = 120; mainSplit.Panel2MinSize = 220; mainSplit.SplitterDistance = Math.Max(120, Math.Min(settings.ProjectWidth, mainSplit.Width - 224)); }
-            if (editorSplit.Height > 260) { editorSplit.Panel1MinSize = 100; editorSplit.Panel2MinSize = 100; editorSplit.SplitterDistance = Math.Max(100, Math.Min(settings.EditorHeight, editorSplit.Height - 104)); }
+            if (mainSplit.Width > 360) { mainSplit.Panel1MinSize = 120; mainSplit.Panel2MinSize = 220; mainSplit.SplitterDistance = Math.Max(120, Math.Min(settings.ProjectWidth, mainSplit.Width - mainSplit.SplitterWidth - 220)); }
+            if (editorSplit.Height > 260) { editorSplit.Panel1MinSize = 100; editorSplit.Panel2MinSize = 100; editorSplit.SplitterDistance = Math.Max(100, Math.Min(settings.EditorHeight, editorSplit.Height - editorSplit.SplitterWidth - 100)); }
         }
         private void LoadDefault()
         {
@@ -295,25 +312,32 @@ namespace STL.Editor
             if (busy) { e.Cancel = true; MessageBox.Show(this, T("Спочатку зупини виконання або дочекайся завершення збірки.", "Stop execution or wait for the build to finish.")); return; }
             try { if (!ConfirmDocuments(documents.ToArray())) { e.Cancel = true; return; } }
             catch (Exception ex) { e.Cancel = true; MessageBox.Show(this, ex.Message); return; }
-            Rectangle bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
-            settings.WindowWidth = bounds.Width; settings.WindowHeight = bounds.Height;
-            if (!mainSplit.Panel1Collapsed) settings.ProjectWidth = mainSplit.SplitterDistance;
-            if (!editorSplit.Panel2Collapsed) settings.EditorHeight = editorSplit.SplitterDistance;
-            settings.DarkTheme = darkTheme; settings.Language = language;
-            settings.Save();
+            SaveEditorSettings();
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == (Keys.Control | Keys.Tab) || keyData == (Keys.Control | Keys.Shift | Keys.Tab))
+            {
+                tabs.SelectRelative((keyData & Keys.Shift) != 0 ? -1 : 1);
+                if (codeBox != null) codeBox.Focus();
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
         }
 
         private void NewDocument() { AddDocument(null, ""); }
         private Document AddDocument(string path, string text)
         {
-            var d = new Document { Path = path, SavedText = text, Page = new TabPage() };
+            var d = new Document { Path = path, SavedText = text, Page = new EditorTabPage() };
             d.Code = new Scintilla { Dock = DockStyle.Fill, TabWidth = 4, UseTabs = true, WrapMode = WrapMode.None, Lexer = ScintillaNET.Lexer.Null, Text = text };
             d.Code.Margins[0].Type = MarginType.Number;
             d.Code.Margins[0].Width = 48;
             d.Code.AutoCIgnoreCase = false; d.Code.AutoCMaxHeight = 12;
             d.Page.Tag = d; d.Page.Controls.Add(d.Code);
-            documents.Add(d); tabs.TabPages.Add(d.Page);
-            ConfigureStyles(d.Code); Highlight(d.Code);
+            documents.Add(d); tabs.AddPage(d.Page);
+            d.Page.BackColor = currentTheme[ThemeColor.Background]; d.Page.ForeColor = currentTheme[ThemeColor.Foreground];
+            ConfigureStyles(d.Code, currentTheme); Highlight(d.Code);
             d.HighlightTimer = new Timer { Interval = 120 };
             d.HighlightTimer.Tick += (s, e) => { d.HighlightTimer.Stop(); if (!d.Code.IsDisposed) Highlight(d.Code); };
             d.Code.TextChanged += (s, e) => { d.HighlightTimer.Stop(); d.HighlightTimer.Start(); UpdateDocument(d); };
@@ -369,7 +393,7 @@ namespace STL.Editor
             }
             return true;
         }
-        private void RemoveDocument(Document d) { documents.Remove(d); tabs.TabPages.Remove(d.Page); d.Page.Dispose(); UpdateTitle(); }
+        private void RemoveDocument(Document d) { documents.Remove(d); tabs.RemovePage(d.Page); d.Page.Dispose(); UpdateTitle(); }
         private void CloseDocument(Document d) { if (d != null && ConfirmDocuments(new[] { d })) RemoveDocument(d); }
         private void UpdateDocument(Document d)
         {
@@ -586,10 +610,15 @@ namespace STL.Editor
         {
             using (var form = new Form { Text = title, ClientSize = new Size(370, 90), StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false })
             {
-                var field = new TextBox { Text = initial, Left = 12, Top = 12, Width = 346 };
-                var ok = new Button { Text = "OK", Left = 193, Top = 47, Width = 80, DialogResult = DialogResult.OK };
-                var cancel = new Button { Text = T("Скасувати", "Cancel", "Отмена"), Left = 279, Top = 47, Width = 80, DialogResult = DialogResult.Cancel };
+                var field = new TextBox { Text = initial, Left = 12, Top = 12, Width = 346, BorderStyle = BorderStyle.None,
+                    BackColor = currentTheme[ThemeColor.Background], ForeColor = currentTheme[ThemeColor.Foreground] };
+                var ok = new SmoothButton { Text = "OK", Left = 193, Top = 47, Width = 80, Height = 30, DialogResult = DialogResult.OK };
+                var cancel = new SmoothButton { Text = T("Скасувати", "Cancel", "Отмена"), Left = 279, Top = 47, Width = 80, Height = 30, DialogResult = DialogResult.Cancel };
+                form.BackColor = currentTheme[ThemeColor.Panel]; form.ForeColor = currentTheme[ThemeColor.Foreground];
+                form.HandleCreated += (s, e) => EditorChrome.ApplyCaption(form, currentTheme);
+                ok.SetTheme(currentTheme); cancel.SetTheme(currentTheme);
                 form.Controls.AddRange(new Control[] { field, ok, cancel }); form.AcceptButton = ok; form.CancelButton = cancel;
+                ApplyNativeTheme(field);
                 return form.ShowDialog(this) == DialogResult.OK ? field.Text : null;
             }
         }
@@ -830,7 +859,7 @@ namespace STL.Editor
             Match containing = Tokens.Matches(source).Cast<Match>().FirstOrDefault(m => m.Index < end && m.Index + m.Length >= end && (m.Groups["str"].Success || m.Groups["comment"].Success));
             if (containing != null) return;
             string prefix = c.GetTextRange(start, end - start);
-            var candidates = Words(Keywords + " " + Types + " " + Builtins + " pi e zero");
+            var candidates = Words(Keywords + " " + Types + " " + Builtins + " " + MulticastBuiltins + " pi e zero");
             foreach (Match m in Tokens.Matches(source)) if (m.Groups["word"].Success) candidates.Add(m.Value);
             var matches = candidates.Where(x => x.StartsWith(prefix, StringComparison.Ordinal) && x != prefix).OrderBy(x => x, StringComparer.Ordinal).Take(200).ToArray();
             if (matches.Length > 0) c.AutoCShow(end - start, string.Join(" ", matches)); else c.AutoCCancel();
@@ -845,115 +874,252 @@ namespace STL.Editor
                 if (style != 0) { c.StartStyling(m.Index); c.SetStyling(m.Length, style); }
             }
         }
-        private void SetTheme(bool dark)
+        private void SaveEditorSettings(bool showWarning = false)
         {
-            darkTheme = dark;
-            Color bg = dark ? Color.FromArgb(31, 34, 41) : Color.White;
-            Color panel = dark ? Color.FromArgb(42, 46, 55) : Color.FromArgb(242, 245, 249);
-            Color fg = dark ? Color.Gainsboro : Color.FromArgb(25, 34, 46);
+            Rectangle bounds = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+            settings.WindowWidth = bounds.Width; settings.WindowHeight = bounds.Height;
+            if (!mainSplit.Panel1Collapsed) settings.ProjectWidth = mainSplit.SplitterDistance;
+            if (!editorSplit.Panel2Collapsed) settings.EditorHeight = editorSplit.SplitterDistance;
+            settings.ThemeId = currentTheme.Id;
+            settings.DarkTheme = currentTheme.IsDark;
+            settings.Language = language;
+            if (!settings.Save() && showWarning)
+                MessageBox.Show(this, T("Не вдалося зберегти налаштування. Зміни діють лише в поточному сеансі, якщо зберегти їх пізніше не вдасться.",
+                    "Could not save settings. Changes apply to this session unless a later save succeeds."), "STL", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        private string ThemeName(EditorTheme theme)
+        {
+            if (theme.Id == "light") return L("Світла|Light|Светлая|Hell|Claro|Clair");
+            if (theme.Id == "dark") return L("Темна|Dark|Тёмная|Dunkel|Oscuro|Sombre");
+            return theme.Name;
+        }
+
+        private void RefreshThemeMenu()
+        {
+            // Dynamic names are not part of the translated command dictionary.
+            while (themeChoices.DropDownItems.Count > 0)
+            {
+                ToolStripItem item = themeChoices.DropDownItems[0];
+                themeChoices.DropDownItems.RemoveAt(0);
+                item.Dispose();
+            }
+            foreach (EditorTheme theme in settings.AllThemes())
+            {
+                var item = new ToolStripMenuItem(ThemeName(theme).Replace("&", "&&"))
+                { Checked = theme.Id == currentTheme.Id, Tag = theme.Id, CheckOnClick = false };
+                item.Click += (sender, args) => Guard(() => SetTheme(theme));
+                themeChoices.DropDownItems.Add(item);
+            }
+            UpdateThemeMenu();
+            PaintStrip(themeChoices.DropDown);
+        }
+
+        private void UpdateThemeMenu()
+        {
+            foreach (ToolStripMenuItem item in themeChoices.DropDownItems)
+                item.Checked = (string)item.Tag == currentTheme.Id;
+            editThemeCommand.Enabled = deleteThemeCommand.Enabled = currentTheme.IsCustom;
+        }
+
+        private void SetTheme(EditorTheme theme, bool persist = true)
+        {
+            currentTheme = theme;
+            Color bg = theme[ThemeColor.Background], panel = theme[ThemeColor.Panel], fg = theme[ThemeColor.Foreground];
             BackColor = panel;
-            foreach (Control c in new Control[] { projectTree, outputBox, errors, input, send, projectHeader, tabs, results, outputPage, errorsPage, mainSplit, editorSplit })
-            { c.BackColor = c == projectTree || c == outputBox || c == errors || c == input ? bg : panel; c.ForeColor = fg; }
+            foreach (Control c in new Control[] { projectTree, outputBox, errors, input, projectHeader,
+                inputRow, mainSplit, mainSplit.Panel1, mainSplit.Panel2, editorSplit, editorSplit.Panel1, editorSplit.Panel2 })
+            {
+                c.BackColor = c == projectTree || c == outputBox || c == errors ? bg : panel;
+                c.ForeColor = fg;
+            }
+            tabs.SetTheme(theme); results.SetTheme(theme);
+            send.SetTheme(theme);
             PaintStrip(menu); PaintStrip(toolbar); PaintStrip(status);
+            compiler.ForeColor = EditorChrome.Mix(panel, fg, .72f);
             outputBox.BorderStyle = input.BorderStyle = errors.BorderStyle = BorderStyle.None;
-            send.FlatStyle = FlatStyle.Flat;
-            send.FlatAppearance.BorderColor = panel;
-            ApplyNativeTheme(projectTree); ApplyNativeTheme(outputBox); ApplyNativeTheme(input);
-            ApplyNativeTheme(errors); ApplyNativeTheme(tabs); ApplyNativeTheme(results);
-            ApplyNativeTheme(compiler.ComboBox);
-            foreach (Document d in documents) { d.Page.BackColor = panel; d.Page.ForeColor = fg; ConfigureStyles(d.Code); Highlight(d.Code); }
-            tabs.Invalidate(); results.Invalidate();
+            ApplyNativeTheme(projectTree); ApplyNativeTheme(outputBox); ApplyNativeTheme(input); ApplyNativeTheme(errors);
+            EditorChrome.ApplyCaption(this, theme);
+            foreach (Document d in documents) { ConfigureStyles(d.Code, theme); Highlight(d.Code); }
+            UpdateThemeMenu();
+            if (persist) SaveEditorSettings(true);
+        }
+
+        private void CustomizeTheme(bool edit)
+        {
+            if (edit && !currentTheme.IsCustom) return;
+            EditorTheme draft = edit ? currentTheme.Clone() :
+                currentTheme.CopyAsCustom(T("Моя тема", "My theme", "Моя тема"));
+            // Generate an available initial name.
+            string initialName = draft.Name;
+            for (int n = 2; !edit && ThemeNameTaken(draft.Name, draft.Id); n++) draft.Name = initialName + " " + n;
+            if (!ShowThemeEditor(draft)) return;
+            if (edit)
+            {
+                int index = settings.CustomThemes.FindIndex(t => t.Id == draft.Id);
+                if (index < 0) return;
+                settings.CustomThemes[index] = draft;
+            }
+            else settings.CustomThemes.Add(draft);
+            SetTheme(draft);
+            RefreshThemeMenu();
+        }
+
+        private bool ThemeNameTaken(string name, string id)
+        {
+            return settings.AllThemes().Any(t => t.Id != id &&
+                (string.Equals(t.Name, name, StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(ThemeName(t), name, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        private void DeleteCustomTheme()
+        {
+            if (!currentTheme.IsCustom) return;
+            if (MessageBox.Show(this, T("Видалити тему: ", "Delete theme: ", "Удалить тему: ") + currentTheme.Name + "?",
+                "STL", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            string id = currentTheme.Id;
+            string fallback = currentTheme.IsDark ? "dark" : "light";
+            settings.CustomThemes.RemoveAll(t => t.Id == id);
+            SetTheme(settings.AllThemes().First(t => t.Id == fallback));
+            RefreshThemeMenu();
+        }
+
+        private bool ShowThemeEditor(EditorTheme draft)
+        {
+            using (var form = new Form { Text = T("Редактор теми", "Theme editor", "Редактор темы"), ClientSize = new Size(760, 490),
+                MinimumSize = new Size(600, 420), StartPosition = FormStartPosition.CenterParent,
+                AutoScaleDimensions = new SizeF(96F, 96F), AutoScaleMode = AutoScaleMode.Dpi, ShowInTaskbar = false,
+                MinimizeBox = false, MaximizeBox = false })
+            {
+                Color dialogPanel = currentTheme[ThemeColor.Panel], dialogBackground = currentTheme[ThemeColor.Background],
+                    dialogText = currentTheme[ThemeColor.Foreground];
+                form.BackColor = dialogPanel; form.ForeColor = dialogText;
+                form.HandleCreated += (sender, args) => EditorChrome.ApplyCaption(form, currentTheme);
+                var name = new TextBox { Text = draft.Name, MaxLength = 60, Dock = DockStyle.Fill,
+                    BorderStyle = BorderStyle.None, BackColor = dialogBackground, ForeColor = dialogText };
+                var nameLabel = new Label { Text = T("Назва", "Name", "Название"), AutoSize = true, Anchor = AnchorStyles.Left };
+                var roles = (ThemeColor[])Enum.GetValues(typeof(ThemeColor));
+                var colors = new ListBox { Dock = DockStyle.Fill, IntegralHeight = false, BorderStyle = BorderStyle.None,
+                    BackColor = dialogBackground, ForeColor = dialogText };
+                string[] names = {
+                    T("Фон редактора", "Editor background"), T("Основний текст", "Text"), T("Панелі", "Panels"),
+                    T("Неактивна вкладка", "Inactive tab"), T("Акцент", "Accent"), T("Виділення", "Selection"),
+                    T("Фон номерів рядків", "Line number background"), T("Номери рядків", "Line number text"),
+                    T("Наведення", "Hover"), T("Межі", "Borders"), T("Ключові слова", "Keywords"),
+                    T("Числа", "Numbers"), T("Рядки", "Strings"), T("Коментарі", "Comments"),
+                    T("Оператори", "Operators"), T("Типи та регістри", "Types and registers"), T("Вбудовані функції", "Built-in functions")
+                };
+                colors.Items.AddRange(names);
+                var choose = new Button { Dock = DockStyle.Fill, Height = 34, TextAlign = ContentAlignment.MiddleCenter, FlatStyle = FlatStyle.Flat,
+                    UseVisualStyleBackColor = false };
+                choose.FlatAppearance.BorderSize = 0;
+                var preview = new Scintilla { Dock = DockStyle.Fill, Lexer = ScintillaNET.Lexer.Null, TabWidth = 4,
+                    Text = "// STL\r\nfunction sum(a b) {\r\n    n = int32 42\r\n    writeln \"Hello STL\"\r\n    writeln len(\"text\")\r\n    :eax = n + 5\r\n    return a + b\r\n}\r\n", ReadOnly = true };
+                preview.Margins[0].Type = MarginType.Number;
+                preview.Margins[0].Width = 40;
+                var previewHeader = new Label { Text = T("Попередній перегляд", "Preview", "Предпросмотр"), TextAlign = ContentAlignment.MiddleCenter, Dock = DockStyle.Fill };
+                var ok = new SmoothButton { Text = T("Зберегти", "Save", "Сохранить"), AutoSize = true, MinimumSize = new Size(88, 30) };
+                var cancel = new SmoothButton { Text = T("Скасувати", "Cancel", "Отмена"), AutoSize = true, MinimumSize = new Size(88, 30), DialogResult = DialogResult.Cancel };
+                ok.SetTheme(currentTheme); cancel.SetTheme(currentTheme);
+                var buttons = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.RightToLeft, WrapContents = false };
+                buttons.Controls.Add(cancel); buttons.Controls.Add(ok);
+                var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 5, Padding = new Padding(12) };
+                layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38));
+                layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 62));
+                layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+                layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+                layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
+                layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                layout.Controls.Add(nameLabel, 0, 0); layout.Controls.Add(name, 1, 0);
+                var colorLabel = new Label { Text = T("Кольори", "Colors", "Цвета"), Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft };
+                layout.Controls.Add(colorLabel, 0, 1); layout.Controls.Add(previewHeader, 1, 1);
+                layout.Controls.Add(colors, 0, 2); layout.Controls.Add(preview, 1, 2); layout.SetRowSpan(preview, 2);
+                layout.Controls.Add(choose, 0, 3); layout.Controls.Add(buttons, 0, 4); layout.SetColumnSpan(buttons, 2);
+                form.Controls.Add(layout);
+                form.AcceptButton = ok; form.CancelButton = cancel;
+                ApplyNativeTheme(name); ApplyNativeTheme(colors);
+
+                Action refresh = () =>
+                {
+                    if (colors.SelectedIndex >= 0)
+                    {
+                        Color c = draft[roles[colors.SelectedIndex]];
+                        choose.BackColor = c;
+                        choose.ForeColor = c.GetBrightness() < .5f ? Color.White : Color.Black;
+                        choose.FlatAppearance.MouseOverBackColor = EditorChrome.Mix(c, choose.ForeColor, .12f);
+                        choose.FlatAppearance.MouseDownBackColor = EditorChrome.Mix(c, choose.ForeColor, .20f);
+                        choose.Text = T("Змінити: ", "Change: ", "Изменить: ") + EditorTheme.ToHex(c);
+                    }
+                    previewHeader.BackColor = draft[ThemeColor.Panel];
+                    previewHeader.ForeColor = draft[ThemeColor.Foreground];
+                    ConfigureStyles(preview, draft);
+                    Highlight(preview);
+                    preview.Invalidate();
+                };
+                colors.SelectedIndexChanged += (sender, args) => refresh();
+                choose.Click += (sender, args) =>
+                {
+                    if (colors.SelectedIndex < 0) return;
+                    ThemeColor role = roles[colors.SelectedIndex];
+                    using (var picker = new ColorDialog { Color = draft[role], FullOpen = true })
+                        if (picker.ShowDialog(form) == DialogResult.OK) { draft[role] = picker.Color; refresh(); }
+                };
+                ok.Click += (sender, args) =>
+                {
+                    string proposed = name.Text.Trim();
+                    if (!EditorTheme.ValidName(proposed) || ThemeNameTaken(proposed, draft.Id))
+                    {
+                        MessageBox.Show(form, T("Введіть унікальну назву теми (1–60 символів).", "Enter a unique theme name (1–60 characters)."),
+                            "STL", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        name.Focus();
+                        return;
+                    }
+                    draft.Name = proposed;
+                    form.DialogResult = DialogResult.OK;
+                };
+                colors.SelectedIndex = 0;
+                return form.ShowDialog(this) == DialogResult.OK;
+            }
         }
         [System.Runtime.InteropServices.DllImport("uxtheme.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
         private static extern int SetWindowTheme(IntPtr hwnd, string appName, string idList);
 
         private void ApplyNativeTheme(Control control)
+        { ApplyNativeTheme(control, currentTheme); }
+
+        private void ApplyNativeTheme(Control control, EditorTheme theme)
         {
             // Windows may ignore the dark theme class on older versions.
-            SetWindowTheme(control.Handle, darkTheme ? "DarkMode_Explorer" : null, null);
-        }
-
-        private void DrawTab(object sender, DrawItemEventArgs e)
-        {
-            var control = (TabControl)sender;
-            if (e.Index < 0 || e.Index >= control.TabCount) return;
-            bool selected = e.Index == control.SelectedIndex;
-            Color background = darkTheme ? (selected ? Color.FromArgb(31, 34, 41) : Color.FromArgb(42, 46, 55)) :
-                (selected ? Color.White : Color.FromArgb(231, 236, 243));
-            using (var brush = new SolidBrush(background)) e.Graphics.FillRectangle(brush, e.Bounds);
-            if (selected)
-                using (var brush = new SolidBrush(Color.FromArgb(39, 135, 190))) e.Graphics.FillRectangle(brush, e.Bounds.X, e.Bounds.Y, e.Bounds.Width, 2);
-            Rectangle textBounds = e.Bounds;
-            if (control == tabs)
-            {
-                textBounds.Width = Math.Max(1, textBounds.Width - 20);
-                var closeBounds = new Rectangle(e.Bounds.Right - 20, e.Bounds.Y, 20, e.Bounds.Height);
-                TextRenderer.DrawText(e.Graphics, "×", control.Font, closeBounds, darkTheme ? Color.Gainsboro : Color.FromArgb(70, 80, 95),
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            }
-            TextRenderer.DrawText(e.Graphics, control.TabPages[e.Index].Text, control.Font, textBounds,
-                darkTheme ? Color.Gainsboro : Color.FromArgb(25, 34, 46),
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
-        }
-
-        private sealed class DarkColors : ProfessionalColorTable
-        {
-            private static readonly Color bg = Color.FromArgb(42, 46, 55), hover = Color.FromArgb(60, 73, 94), edge = Color.FromArgb(78, 89, 105);
-            public override Color ToolStripDropDownBackground { get { return bg; } }
-            public override Color MenuStripGradientBegin { get { return bg; } }
-            public override Color MenuStripGradientEnd { get { return bg; } }
-            public override Color ToolStripGradientBegin { get { return bg; } }
-            public override Color ToolStripGradientMiddle { get { return bg; } }
-            public override Color ToolStripGradientEnd { get { return bg; } }
-            public override Color StatusStripGradientBegin { get { return bg; } }
-            public override Color StatusStripGradientEnd { get { return bg; } }
-            public override Color ImageMarginGradientBegin { get { return bg; } }
-            public override Color ImageMarginGradientMiddle { get { return bg; } }
-            public override Color ImageMarginGradientEnd { get { return bg; } }
-            public override Color MenuItemSelected { get { return hover; } }
-            public override Color MenuItemBorder { get { return edge; } }
-            public override Color MenuBorder { get { return edge; } }
-            public override Color MenuItemSelectedGradientBegin { get { return hover; } }
-            public override Color MenuItemSelectedGradientEnd { get { return hover; } }
-            public override Color MenuItemPressedGradientBegin { get { return hover; } }
-            public override Color MenuItemPressedGradientMiddle { get { return hover; } }
-            public override Color MenuItemPressedGradientEnd { get { return hover; } }
-            public override Color ButtonSelectedGradientBegin { get { return hover; } }
-            public override Color ButtonSelectedGradientMiddle { get { return hover; } }
-            public override Color ButtonSelectedGradientEnd { get { return hover; } }
-            public override Color ButtonSelectedBorder { get { return edge; } }
+            SetWindowTheme(control.Handle, theme.IsDark ? "DarkMode_Explorer" : null, null);
         }
 
         private void PaintStrip(ToolStrip strip)
         {
-            if (darkTheme) strip.Renderer = new ToolStripProfessionalRenderer(new DarkColors()) { RoundedEdges = false };
-            else strip.RenderMode = ToolStripRenderMode.System;
-            strip.BackColor = darkTheme ? Color.FromArgb(42, 46, 55) : SystemColors.Control;
-            strip.ForeColor = darkTheme ? Color.Gainsboro : SystemColors.ControlText;
+            strip.Renderer = new SmoothStripRenderer(currentTheme);
+            strip.BackColor = currentTheme[ThemeColor.Panel];
+            strip.ForeColor = currentTheme[ThemeColor.Foreground];
             foreach (ToolStripItem item in strip.Items)
             {
                 item.BackColor = strip.BackColor; item.ForeColor = strip.ForeColor;
                 var drop = item as ToolStripDropDownItem;
                 if (drop != null) PaintStrip(drop.DropDown);
-                var combo = item as ToolStripComboBox;
-                if (combo != null) { combo.ComboBox.BackColor = strip.BackColor; combo.ComboBox.ForeColor = strip.ForeColor; }
             }
         }
-        private void ConfigureStyles(Scintilla c)
+        private void ConfigureStyles(Scintilla c, EditorTheme theme)
         {
-            Color bg = darkTheme ? Color.FromArgb(31, 34, 41) : Color.White;
-            Color fg = darkTheme ? Color.Gainsboro : Color.FromArgb(25, 34, 46);
+            Color bg = theme[ThemeColor.Background], fg = theme[ThemeColor.Foreground];
             c.Styles[Style.Default].BackColor = bg; c.Styles[Style.Default].ForeColor = fg;
             c.Styles[Style.Default].Font = "Consolas"; c.Styles[Style.Default].Size = 11; c.StyleClearAll();
-            Color[] colors = darkTheme ? new[] { fg, Color.LightSkyBlue, Color.PaleGreen, Color.Khaki, Color.LightGreen, Color.SandyBrown, Color.Turquoise, Color.Plum, Color.Orange } :
-                new[] { fg, Color.Navy, Color.DarkCyan, Color.Brown, Color.ForestGreen, Color.Maroon, Color.Teal, Color.DarkMagenta, Color.DarkOrange };
-            for (int i = 0; i < colors.Length; i++) { c.Styles[i].ForeColor = colors[i]; c.Styles[i].BackColor = bg; }
+            ThemeColor[] tokenColors = { ThemeColor.Foreground, ThemeColor.Keyword, ThemeColor.Number, ThemeColor.String,
+                ThemeColor.Comment, ThemeColor.Operator, ThemeColor.Type, ThemeColor.Builtin };
+            for (int i = 0; i < tokenColors.Length; i++) { c.Styles[i].ForeColor = theme[tokenColors[i]]; c.Styles[i].BackColor = bg; }
             c.BorderStyle = BorderStyle.None;
-            ApplyNativeTheme(c);
+            ApplyNativeTheme(c, theme);
             c.CaretForeColor = fg;
-            c.SetSelectionBackColor(true, darkTheme ? Color.FromArgb(62, 78, 104) : Color.LightBlue);
-            c.Styles[Style.LineNumber].BackColor = darkTheme ? Color.FromArgb(42, 46, 55) : Color.WhiteSmoke;
-            c.Styles[Style.LineNumber].ForeColor = darkTheme ? Color.Gainsboro : Color.Gray;
+            c.SetSelectionBackColor(true, theme[ThemeColor.Selection]);
+            c.Styles[Style.LineNumber].BackColor = theme[ThemeColor.LineNumberBackground];
+            c.Styles[Style.LineNumber].ForeColor = theme[ThemeColor.LineNumberText];
         }
     }
 }

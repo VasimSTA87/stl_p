@@ -66,7 +66,8 @@ The TCP and UDP APIs convert address and port to network order internally.
   of zero cannot distinguish empty datagrams from an empty queue.
 - Broadcast is off by default. Use loopback for local-only applications.
   Binding every interface can expose a service to other machines; validate
-  received input. IPv6 is available from patch 24; multicast, TLS/DTLS,
+  received input. IPv6 is available from patch 24; separate HTTPS requests from patch 25.
+  Multicast is available from patch 26 (see STL-NATIVE-MULTICAST.md). Raw TLS/DTLS,
   asynchronous DNS and IOCP are not implemented here.
 
 ## Lifetime, errors and mixed readiness

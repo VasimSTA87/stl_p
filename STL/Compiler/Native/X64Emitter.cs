@@ -2674,7 +2674,7 @@ namespace STL.Compiler.Native
             int registry = TcpRegistry();
             Emit(0x48, 0x8B, 0x05); DataReference(registry);
             Emit(0x48, 0xFF, 0xC0);
-            CompareRaxConstant(0x3FFFFFFFFFFFFFFFUL);
+            CompareRaxConstant(0x1FFFFFFFFFFFFFFFUL);
             RuntimeCheck(0x86, "tcp: token space exhausted");
             Emit(0x48, 0x89, 0x05); DataReference(registry);
             Emit(0x48, 0x0F, 0xBA, 0xE8, 0x3E, 0x48, 0x0F, 0xBA, 0xE8, 0x3F);
@@ -3083,13 +3083,155 @@ namespace STL.Compiler.Native
         public void MachineTcpSetOption(int token, int value, int level, int option,
             ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind = 1, int family = 0)
         {
+            SocketSetOptionBuffer(token, value, 4, level, option, owner, operation, error, kind, family);
+        }
+
+        // Multicast uses private Winsock option buffers. No raw SOCKET
+        // escapes; owner, protocol, family and tracked pointers are checked.
+        private void SocketSetOptionBuffer(int token, int address, int length, int level, int option,
+            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind, int family)
+        {
             LoadTcpSocket(token, owner, kind, family);
             Emit(0xBA); Int32(level);
             Emit(0x41, 0xB8); Int32(option);
-            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(value); // DWORD*
-            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(4);
+            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(address);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(length);
             CallImport(operation.IatOffset);
             TcpBoolResult(error);
+        }
+
+        // STL IPv4 words are host-order 0xAABBCCDD. All IN_ADDR fields
+        // (including the IPv4 encoded interface selector) are network-order.
+        private void WriteMulticastIpv4(int value, int address)
+        {
+            Emit(0x8B, 0x84, 0x24); Int32(value);
+            Emit(0x0F, 0xC8);
+            Emit(0x89, 0x84, 0x24); Int32(address);
+        }
+
+        public void MachineUdpMembership4(int token, int group, int source, int local, int option,
+            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
+        {
+            CheckThreadOwner(owner);
+            LoadSlot(group); ValueToRax();
+            Emit(0xC1, 0xE8, 0x1C, 0x83, 0xF8, 0x0E); // 224.0.0.0/4
+            RuntimeCheck(0x84, "multicast: IPv4 group must be in 224.0.0.0/4");
+            if (source >= 0)
+            {
+                LoadSlot(source); ValueToRax();
+                Emit(0xC1, 0xE8, 0x18, 0x85, 0xC0);
+                RuntimeCheck(0x85, "multicast: IPv4 source must be unicast");
+                Emit(0x3D); Int32(224);
+                RuntimeCheck(0x82, "multicast: IPv4 source must be unicast");
+            }
+            // Windows ip_mreq is {group, interface}; ip_mreq_source is
+            // {group, source, interface} (Linux's structure order differs).
+            int request = TcpSockaddr(source < 0 ? 8 : 16);
+            WriteMulticastIpv4(group, request);
+            if (source >= 0) WriteMulticastIpv4(source, request + 4);
+            WriteMulticastIpv4(local, request + (source < 0 ? 4 : 8));
+            SocketSetOptionBuffer(token, request, source < 0 ? 8 : 12, 0, option,
+                owner, operation, error, 2, 2);
+        }
+
+        // RDX points to a checked STL IPv6 endpoint. Port is ignored for
+        // membership. Copy 16 network-order address bytes + host scope ID.
+        private void WriteMulticastMreq6(int address)
+        {
+            Emit(0x48, 0x8B, 0x02, 0x48, 0x89, 0x84, 0x24); Int32(address);
+            Emit(0x48, 0x8B, 0x42, 0x08, 0x48, 0x89, 0x84, 0x24); Int32(address + 8);
+            Emit(0x8B, 0x42, 0x14, 0x89, 0x84, 0x24); Int32(address + 16);
+        }
+
+        // RDX -> endpoint; address -> zero-filled 128-byte SOCKADDR_STORAGE.
+        // The sockaddr_in6 port/flowinfo and storage padding remain zero.
+        private void WriteMulticastSockaddr6(int address)
+        {
+            Emit(0x66, 0xC7, 0x84, 0x24); Int32(address); Emit(0x17, 0);
+            Emit(0x48, 0x8B, 0x02, 0x48, 0x89, 0x84, 0x24); Int32(address + 8);
+            Emit(0x48, 0x8B, 0x42, 0x08, 0x48, 0x89, 0x84, 0x24); Int32(address + 16);
+            Emit(0x8B, 0x42, 0x14, 0x89, 0x84, 0x24); Int32(address + 24);
+        }
+
+        private void CheckMulticastEndpoint6(int endpoint)
+        {
+            LoadPointerRdx(endpoint);
+            Emit(0x66, 0x83, 0x7A, 0x12, 0);
+            RuntimeCheck(0x84, "ipv6: endpoint reserved word must be zero");
+        }
+
+        public void MachineUdpMembership6(int token, int group, int source, int option,
+            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
+        {
+            CheckThreadOwner(owner);
+            CheckIpv6EndpointBuffer(group);
+            if (source >= 0) CheckIpv6EndpointBuffer(source);
+            // ipv6_mreq = 20 bytes. GROUP_SOURCE_REQ (Win64) = 264:
+            // index DWORD, padding DWORD, group STORAGE, source STORAGE.
+            int request = TcpSockaddr(source < 0 ? 24 : 264);
+            CheckMulticastEndpoint6(group);
+            Emit(0x80, 0x3A, 0xFF);
+            RuntimeCheck(0x84, "multicast: IPv6 group must start with ff");
+            if (source < 0)
+            {
+                WriteMulticastMreq6(request);
+                SocketSetOptionBuffer(token, request, 20, 41, option, owner, operation, error, 2, 23);
+            }
+            else
+            {
+                Emit(0x8B, 0x42, 0x14, 0x89, 0x84, 0x24); Int32(request);
+                WriteMulticastSockaddr6(request + 8);
+                CheckMulticastEndpoint6(source);
+                Emit(0x80, 0x3A, 0xFF);
+                RuntimeCheck(0x85, "multicast: IPv6 source must be unicast");
+                Emit(0x48, 0x8B, 0x02, 0x48, 0x0B, 0x42, 0x08);
+                CheckRaxNonzero("multicast: IPv6 source must be unicast");
+                Emit(0x8B, 0x42, 0x14, 0x85, 0xC0);
+                var scopeOk = new Label(); JumpCondition(0x84, scopeOk);
+                Emit(0x3B, 0x84, 0x24); Int32(request);
+                RuntimeCheck(0x84, "multicast: IPv6 source scope must match group interface");
+                Mark(scopeOk);
+                WriteMulticastSockaddr6(request + 136);
+                SocketSetOptionBuffer(token, request, 264, 41, option, owner, operation, error, 2, 23);
+            }
+        }
+
+        public void MachineUdpMulticastSet(int token, int value, int level, int option, int family,
+            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
+        {
+            if (family == 2 && level == 0 && option == 9)
+            {
+                int network = NewSlot(); ClearNamedRoot(network);
+                WriteMulticastIpv4(value, network);
+                value = network;
+            }
+            SocketSetOptionBuffer(token, value, 4, level, option, owner, operation, error, 2, family);
+        }
+
+        public void MachineUdpMulticastGet(int token, int level, int option, int family, bool boolean,
+            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
+        {
+            int value = NewSlot(), length = NewSlot();
+            ClearNamedRoot(value);
+            Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(4);
+            LoadTcpSocket(token, owner, 2, family);
+            Emit(0xBA); Int32(level);
+            Emit(0x41, 0xB8); Int32(option);
+            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(value);
+            Emit(0x48, 0x8D, 0x84, 0x24); Int32(length);
+            Emit(0x48, 0x89, 0x44, 0x24, 0x20);
+            CallImport(operation.IatOffset);
+            var failed = new Label(); var done = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x85, failed);
+            Emit(0x83, 0xBC, 0x24); Int32(length); Emit(4);
+            RuntimeCheck(0x84, "multicast: unexpected socket option length");
+            Emit(0x8B, 0x84, 0x24); Int32(value);
+            // Winsock IP_MULTICAST_IF getter returns a host-order interface
+            // index, not the address accepted by the setter. Do not swap.
+            if (boolean) Emit(0x85, 0xC0, 0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0);
+            TcpClearError(); RaxToValue(); Jump(done);
+            Mark(failed); TcpSaveError(error); LoadInteger(ulong.MaxValue);
+            Mark(done);
         }
 
         private readonly Label tcpPollRuntime = new Label();
@@ -3484,10 +3626,10 @@ namespace STL.Compiler.Native
         public void EmitTcpRuntime(ForeignSignature close, ForeignSignature error)
         {
             int registry = TcpRegistry();
-            // RCX=token; RAX=record or zero. Top two bits must be 11.
+            // RCX=token; RAX=record or zero. Top three bits must be 110.
             Mark(tcpFind); BeginFrame(false);
             var scan = new Label(); var found = new Label(); var miss = new Label();
-            Emit(0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE8, 0x3E, 0x83, 0xF8, 0x03);
+            Emit(0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE8, 0x3D, 0x83, 0xF8, 0x06);
             JumpCondition(0x85, miss);
             Emit(0x48, 0x8D, 0x05); DataReference(registry + TcpHeaderSize);
             Emit(0xBA); Int32(TcpCapacity);
@@ -3548,6 +3690,529 @@ namespace STL.Compiler.Native
             Emit(0x48, 0x83, 0x84, 0x24); Int32(cursor); Emit(TcpSlotSize);
             Emit(0x48, 0xFF, 0x8C, 0x24); Int32(remaining);
             JumpCondition(0x85, next);
+            LoadSlot(closed); EndFrame(false);
+        }
+
+        // Synchronous, owner-only HTTPS requests. Each request owns one
+        // WinHTTP session, connection and request. No raw HINTERNET escapes.
+        // Header: sequence, live count, cached GetLastError DWORD, padding.
+        // Slot: token(0), session(8), connection(16), request(24),
+        // state DWORD(32): 1 open, 2 faulted/sending, 3 response, 4 EOF,
+        // 5 closing; HTTP status DWORD(36). Tokens have top three bits 111.
+        private const int HttpsCapacity = 32, HttpsSlotSize = 64, HttpsHeaderSize = 32;
+        private int httpsRegistry = -1;
+        private readonly Label httpsFind = new Label(), httpsRelease = new Label(),
+            httpsCloseSlot = new Label(), httpsCloseAll = new Label();
+
+        private int HttpsRegistry()
+        {
+            if (httpsRegistry < 0)
+                httpsRegistry = ReserveData(new byte[HttpsHeaderSize + HttpsCapacity * HttpsSlotSize], 16);
+            return httpsRegistry;
+        }
+
+        private void HttpsClearError()
+        {
+            Emit(0x31, 0xD2, 0x89, 0x15); DataReference(HttpsRegistry() + 16);
+        }
+
+        private void HttpsSaveError()
+        {
+            CallImport(PeWriter.GetLastErrorIat);
+            Emit(0x89, 0x05); DataReference(HttpsRegistry() + 16);
+        }
+
+        private void HttpsBoolResult()
+        {
+            var failed = new Label(); var done = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
+            HttpsClearError(); LoadInteger(1); Jump(done);
+            Mark(failed); HttpsSaveError(); LoadInteger(0);
+            Mark(done);
+        }
+
+        private int HttpsFreeSlot()
+        {
+            Emit(0x48, 0x8D, 0x05); DataReference(HttpsRegistry() + HttpsHeaderSize);
+            Emit(0xBA); Int32(HttpsCapacity);
+            var scan = new Label(); var found = new Label();
+            Mark(scan);
+            Emit(0x48, 0x83, 0x38, 0); JumpCondition(0x84, found);
+            Emit(0x48, 0x83, 0xC0, HttpsSlotSize);
+            Emit(0xFF, 0xCA); JumpCondition(0x85, scan);
+            RuntimeFailure("https: limit of 32 live requests exceeded");
+            Mark(found); return SaveRax();
+        }
+
+        private void LoadHttpsRecord(int token, ForeignSignature owner)
+        {
+            CheckThreadOwner(owner);
+            LoadPointerRcx(token); CallRaw(httpsFind);
+            CheckRaxNonzero("https: invalid or closed token");
+        }
+
+        private void LoadHttpsRequest(int token, ForeignSignature owner, bool response)
+        {
+            LoadHttpsRecord(token, owner);
+            if (response)
+            {
+                Emit(0x83, 0x78, 0x20, 3);
+                var ready = new Label(); JumpCondition(0x84, ready);
+                Emit(0x83, 0x78, 0x20, 4);
+                RuntimeCheck(0x84, "https: response is not available");
+                Mark(ready);
+            }
+            else
+            {
+                Emit(0x83, 0x78, 0x20, 1);
+                RuntimeCheck(0x84, "https: request already sent or closing");
+            }
+            Emit(0x48, 0x8B, 0x48, 0x18); // request handle
+        }
+
+        private void CheckHttpsBuffer(int buffer, int count, bool allowEmpty, bool wide = false)
+        {
+            LoadSlot(count); ValueToRax();
+            CompareRaxConstant(2147483647UL);
+            RuntimeCheck(0x86, "https: length exceeds INT_MAX");
+            if (wide)
+            {
+                Emit(0x83, 0xF8, 2); RuntimeCheck(0x83, "https: header buffer must contain at least two bytes");
+                Emit(0xA8, 1); RuntimeCheck(0x84, "https: header buffer size must be even");
+            }
+            else if (!allowEmpty) CheckRaxNonzero("https: read length must be positive");
+            var empty = new Label();
+            if (allowEmpty)
+            {
+                Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, empty);
+            }
+            LoadSlot(count); MachineMemoryCheck(buffer, false);
+            Mark(empty);
+        }
+
+        // Host, method and path are UTF-16 strings borrowed from rooted
+        // native string conversion. Disallow control characters and require
+        // an origin-form path and plain host rather than an arbitrary URL.
+        private void CheckHttpsText(int slot, int kind)
+        {
+            LoadPointerRcx(slot);
+            Emit(0x66, 0x83, 0x39, 0); RuntimeCheck(0x85, "https: empty host, method or path");
+            if (kind == 2)
+            {
+                Emit(0x66, 0x83, 0x39, 0x2F); RuntimeCheck(0x84, "https: path must start with /");
+            }
+            var scan = new Label(); var done = new Label();
+            Mark(scan);
+            Emit(0x0F, 0xB7, 0x01, 0x85, 0xC0); JumpCondition(0x84, done);
+            if (kind == 1)
+            {
+                var letter = new Label();
+                Emit(0x83, 0xF8, 0x2D); JumpCondition(0x84, letter);
+                Emit(0x83, 0xF8, 0x41); RuntimeCheck(0x83, "https: method must use uppercase ASCII letters or hyphen");
+                Emit(0x83, 0xF8, 0x5A); RuntimeCheck(0x86, "https: method must use uppercase ASCII letters or hyphen");
+                Mark(letter);
+            }
+            else
+            {
+                Emit(0x83, 0xF8, kind == 0 ? (byte)33 : (byte)32);
+                RuntimeCheck(0x83, "https: control character in host or path");
+                Emit(0x83, 0xF8, 127); RuntimeCheck(0x85, "https: control character in host or path");
+                foreach (char c in kind == 0 ? "/\\@?#" : "#")
+                {
+                    Emit(0x83, 0xF8, (byte)c);
+                    RuntimeCheck(0x85, "https: host must be a plain name and path must not contain a fragment");
+                }
+            }
+            Emit(0x48, 0x83, 0xC1, 2); Jump(scan);
+            Mark(done);
+        }
+
+        // Single trusted header line. Reject framing and routing headers,
+        // CR/LF/control characters and ambiguous names before WinHTTP sees it.
+        private void CheckHttpsHeaderLine(int slot)
+        {
+            LoadPointerRcx(slot); Emit(0x31, 0xD2);
+            var scan = new Label(); var nameDone = new Label(); var allowed = new Label(); var alpha = new Label();
+            Mark(scan);
+            Emit(0x0F, 0xB7, 0x04, 0x51); // ax = UTF-16 name[rdx]
+            Emit(0x83, 0xF8, 0x3A); JumpCondition(0x84, nameDone);
+            Emit(0x83, 0xF8, 0x2D); JumpCondition(0x84, allowed);
+            Emit(0x83, 0xF8, 0x5F); JumpCondition(0x84, allowed);
+            Emit(0x83, 0xF8, 0x30); JumpCondition(0x82, alpha);
+            Emit(0x83, 0xF8, 0x39); JumpCondition(0x86, allowed);
+            Mark(alpha);
+            Emit(0x83, 0xC8, 0x20);
+            Emit(0x83, 0xF8, 0x61); RuntimeCheck(0x83, "https: invalid header name");
+            Emit(0x83, 0xF8, 0x7A); RuntimeCheck(0x86, "https: invalid header name");
+            Mark(allowed); Emit(0x48, 0xFF, 0xC2); Jump(scan);
+            Mark(nameDone);
+            Emit(0x48, 0x85, 0xD2); RuntimeCheck(0x85, "https: empty header name");
+            foreach (string forbidden in new[] { "host", "content-length", "transfer-encoding", "connection",
+                "proxy-connection", "proxy-authorization", "expect", "upgrade", "te", "trailer" })
+            {
+                var next = new Label();
+                Emit(0x81, 0xFA); Int32(forbidden.Length); JumpCondition(0x85, next);
+                for (int i = 0; i < forbidden.Length; i++)
+                {
+                    Emit(0x0F, 0xB7, 0x41, (byte)(2 * i), 0x83, 0xC8, 0x20);
+                    Emit(0x83, 0xF8, (byte)forbidden[i]); JumpCondition(0x85, next);
+                }
+                RuntimeFailure("https: header controlled by HTTP transport");
+                Mark(next);
+            }
+            var value = new Label(); var done = new Label();
+            Emit(0x48, 0xFF, 0xC2);
+            Mark(value);
+            Emit(0x0F, 0xB7, 0x04, 0x51, 0x85, 0xC0); JumpCondition(0x84, done);
+            Emit(0x83, 0xF8, 0x20); RuntimeCheck(0x83, "https: control character in header value");
+            Emit(0x83, 0xF8, 0x7E); RuntimeCheck(0x86, "https: header value must be printable ASCII");
+            Emit(0x48, 0xFF, 0xC2); Jump(value);
+            Mark(done);
+        }
+
+        private void HttpsSetOption(int record, int handleOffset, int option, int value,
+            int scratch, ForeignSignature setOption)
+        {
+            Emit(0xC7, 0x84, 0x24); Int32(scratch); Int32(value);
+            LoadPointerRcx(record);
+            Emit(0x48, 0x8B, 0x49, (byte)handleOffset);
+            Emit(0xBA); Int32(option);
+            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(scratch);
+            Emit(0x41, 0xB9); Int32(4);
+            CallImport(setOption.IatOffset);
+        }
+
+        public void MachineHttpsOpen(int host, int port, int method, int path,
+            ForeignSignature owner, IDictionary<string, ForeignSignature> imports)
+        {
+            CheckThreadOwner(owner);
+            LoadSlot(port); ValueToRax(); CheckRaxNonzero("https: port must be positive");
+            CheckHttpsText(host, 0); CheckHttpsText(method, 1); CheckHttpsText(path, 2);
+            int record = HttpsFreeSlot();
+            int setting = NewSlot(), savedError = NewSlot();
+            var failed = new Label(); var tlsReady = new Label(); var done = new Label();
+            // A direct synchronous session: no automatic proxy or callbacks.
+            int agent = ReserveData(Encoding.Unicode.GetBytes("STL Native HTTPS\0"), 2);
+            Emit(0x48, 0x8D, 0x0D); DataReference(agent);
+            Emit(0xBA); Int32(1); // WINHTTP_ACCESS_TYPE_NO_PROXY
+            Emit(0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0);
+            CallImport(imports["WinHttpOpen"].IatOffset);
+            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, failed);
+            LoadPointerRcx(record); Emit(0x48, 0x89, 0x41, 0x08);
+            // Explicit TLS 1.2 + 1.3; older WinHTTP may reject the TLS 1.3
+            // flag. Retry with TLS 1.2 only, never with older protocols.
+            HttpsSetOption(record, 8, 84, 0x2800, setting, imports["WinHttpSetOption"]);
+            Emit(0x85, 0xC0); JumpCondition(0x85, tlsReady);
+            HttpsSetOption(record, 8, 84, 0x0800, setting, imports["WinHttpSetOption"]);
+            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
+            Mark(tlsReady);
+            LoadPointerRcx(record); Emit(0x48, 0x8B, 0x49, 0x08);
+            Emit(0xBA); Int32(10000);
+            Emit(0x41, 0xB8); Int32(10000);
+            Emit(0x41, 0xB9); Int32(10000);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(10000);
+            CallImport(imports["WinHttpSetTimeouts"].IatOffset);
+            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
+            LoadPointerRcx(record); Emit(0x48, 0x8B, 0x49, 0x08);
+            LoadPointerRdx(host); LoadR8(port); Emit(0x45, 0x31, 0xC9);
+            CallImport(imports["WinHttpConnect"].IatOffset);
+            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, failed);
+            LoadPointerRcx(record); Emit(0x48, 0x89, 0x41, 0x10);
+            LoadPointerRcx(record); Emit(0x48, 0x8B, 0x49, 0x10);
+            LoadPointerRdx(method); LoadR8(path); Emit(0x45, 0x31, 0xC9);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0); // referrer
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0); // accept types
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x30); Int32(0x00800000); // WINHTTP_FLAG_SECURE
+            CallImport(imports["WinHttpOpenRequest"].IatOffset);
+            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, failed);
+            LoadPointerRcx(record); Emit(0x48, 0x89, 0x41, 0x18);
+            // Disable cookies, redirects and automatic OS authentication.
+            HttpsSetOption(record, 24, 63, 7, setting, imports["WinHttpSetOption"]);
+            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
+            // Require certificate revocation checking; no ignore/security flags.
+            HttpsSetOption(record, 24, 79, 1, setting, imports["WinHttpSetOption"]);
+            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
+            LoadPointerRcx(record);
+            Emit(0x48, 0xC7, 0x41, 0x20); Int32(1); // state + zero status
+            int registry = HttpsRegistry();
+            Emit(0x48, 0x8B, 0x05); DataReference(registry);
+            Emit(0x48, 0xFF, 0xC0);
+            CompareRaxConstant(0x1FFFFFFFFFFFFFFFUL);
+            RuntimeCheck(0x86, "https: token space exhausted");
+            Emit(0x48, 0x89, 0x05); DataReference(registry);
+            Emit(0x48, 0x0F, 0xBA, 0xE8, 0x3D, 0x48, 0x0F, 0xBA, 0xE8, 0x3E,
+                0x48, 0x0F, 0xBA, 0xE8, 0x3F);
+            Emit(0x48, 0x89, 0x01);
+            Emit(0x48, 0xFF, 0x05); DataReference(registry + 8);
+            HttpsClearError(); RaxToValue(); Jump(done);
+            Mark(failed);
+            HttpsSaveError();
+            Emit(0x89, 0x84, 0x24); Int32(savedError);
+            LoadPointerRcx(record); CallRaw(httpsRelease);
+            ValueToRax(); CheckRaxNonzero("https: failed to clean up incomplete open");
+            LoadPointerRcx(record); Emit(0x48, 0xC7, 0x41, 0x20); Int32(0);
+            Emit(0x8B, 0x84, 0x24); Int32(savedError);
+            Emit(0x89, 0x05); DataReference(registry + 16);
+            LoadInteger(0);
+            Mark(done);
+        }
+
+        public void MachineHttpsTimeouts(int token, int[] timeouts, ForeignSignature owner, ForeignSignature setTimeouts)
+        {
+            foreach (int time in timeouts)
+            {
+                LoadSlot(time); ValueToRax(); CheckRaxNonzero("https: timeout must be positive");
+                CompareRaxConstant(2147483647UL);
+                RuntimeCheck(0x86, "https: timeout exceeds INT_MAX");
+            }
+            LoadHttpsRequest(token, owner, false);
+            LoadPointerRdx(timeouts[0]); LoadR8(timeouts[1]); LoadR9(timeouts[2]);
+            Emit(0x48, 0x8B, 0x84, 0x24); Int32(timeouts[3]);
+            Emit(0x48, 0x89, 0x44, 0x24, 0x20);
+            CallImport(setTimeouts.IatOffset); HttpsBoolResult();
+        }
+
+        public void MachineHttpsAddHeader(int token, int header, ForeignSignature owner, ForeignSignature add)
+        {
+            CheckThreadOwner(owner); CheckHttpsHeaderLine(header);
+            LoadHttpsRequest(token, owner, false);
+            LoadPointerRdx(header);
+            Emit(0x41, 0xB8); Int32(-1); // NUL-terminated string
+            Emit(0x41, 0xB9); Int32(unchecked((int)0xA0000000)); // ADD | REPLACE
+            CallImport(add.IatOffset); HttpsBoolResult();
+        }
+
+        public void MachineHttpsSend(int token, int buffer, int count, ForeignSignature owner,
+            IDictionary<string, ForeignSignature> imports)
+        {
+            CheckThreadOwner(owner); CheckHttpsBuffer(buffer, count, true);
+            LoadHttpsRequest(token, owner, false);
+            Emit(0xC7, 0x40, 0x20); Int32(2); // cannot retry this request
+            int record = SaveRax(), cursor = NewSlot(), remaining = NewSlot(), written = NewSlot(), length = NewSlot();
+            LoadSlot(buffer); StoreSlot(cursor); LoadSlot(count); StoreSlot(remaining);
+            var failed = new Label(); var receive = new Label(); var loop = new Label();
+            var noProgress = new Label(); var done = new Label();
+            // Send no optional pointer, so WinHTTP never retains a caller
+            // buffer after the synchronous WinHttpWriteData call.
+            LoadPointerRcx(record); Emit(0x48, 0x8B, 0x49, 0x18);
+            Emit(0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0);
+            LoadSlot(count); ValueToRax(); Emit(0x48, 0x89, 0x44, 0x24, 0x28);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x30); Int32(0);
+            CallImport(imports["WinHttpSendRequest"].IatOffset);
+            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
+            LoadSlot(remaining); ValueToRax(); Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, receive);
+            Mark(loop);
+            ClearNamedRoot(written);
+            LoadPointerRcx(record); Emit(0x48, 0x8B, 0x49, 0x18);
+            LoadPointerRdx(cursor); LoadR8(remaining);
+            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(written);
+            CallImport(imports["WinHttpWriteData"].IatOffset);
+            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
+            Emit(0x8B, 0x84, 0x24); Int32(written);
+            Emit(0x85, 0xC0); JumpCondition(0x84, noProgress);
+            Emit(0x48, 0x3B, 0x84, 0x24); Int32(remaining);
+            RuntimeCheck(0x86, "https: invalid write count");
+            Emit(0x48, 0x01, 0x84, 0x24); Int32(cursor);
+            Emit(0x48, 0x29, 0x84, 0x24); Int32(remaining);
+            JumpCondition(0x85, loop);
+            Mark(receive);
+            LoadPointerRcx(record); Emit(0x48, 0x8B, 0x49, 0x18);
+            Emit(0x31, 0xD2); CallImport(imports["WinHttpReceiveResponse"].IatOffset);
+            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
+            // Query numeric status (DWORD, not text) before publishing response.
+            Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(4);
+            LoadPointerRcx(record); Emit(0x4C, 0x8D, 0x49, 0x24, 0x48, 0x8B, 0x49, 0x18);
+            Emit(0xBA); Int32(0x20000013); // STATUS_CODE | FLAG_NUMBER
+            Emit(0x45, 0x31, 0xC0);
+            Emit(0x48, 0x8D, 0x84, 0x24); Int32(length);
+            Emit(0x48, 0x89, 0x44, 0x24, 0x20);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0);
+            CallImport(imports["WinHttpQueryHeaders"].IatOffset);
+            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
+            Emit(0x83, 0xBC, 0x24); Int32(length); Emit(4);
+            RuntimeCheck(0x84, "https: invalid status size");
+            LoadPointerRcx(record); Emit(0xC7, 0x41, 0x20); Int32(3);
+            HttpsClearError(); LoadInteger(1); Jump(done);
+            Mark(noProgress);
+            Emit(0xB8); Int32(29); // ERROR_WRITE_FAULT
+            Emit(0x89, 0x05); DataReference(HttpsRegistry() + 16);
+            LoadInteger(0); Jump(done);
+            Mark(failed); HttpsSaveError(); LoadInteger(0);
+            Mark(done);
+        }
+
+        public void MachineHttpsStatus(int token, ForeignSignature owner)
+        {
+            LoadHttpsRecord(token, owner);
+            var ready = new Label(); var absent = new Label(); var done = new Label();
+            Emit(0x83, 0x78, 0x20, 3); JumpCondition(0x84, ready);
+            Emit(0x83, 0x78, 0x20, 4); JumpCondition(0x85, absent);
+            Mark(ready); Emit(0x8B, 0x40, 0x24); RaxToValue(); Jump(done);
+            Mark(absent); LoadInteger(ulong.MaxValue);
+            Mark(done);
+        }
+
+        public void MachineHttpsRead(int token, int buffer, int count, ForeignSignature owner, ForeignSignature read)
+        {
+            CheckThreadOwner(owner); CheckHttpsBuffer(buffer, count, false);
+            LoadHttpsRequest(token, owner, true);
+            var eof = new Label(); var failed = new Label(); var done = new Label();
+            Emit(0x83, 0x78, 0x20, 4); JumpCondition(0x84, eof);
+            int record = SaveRax(), bytes = NewSlot(); ClearNamedRoot(bytes);
+            LoadPointerRdx(buffer); LoadR8(count);
+            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(bytes);
+            CallImport(read.IatOffset);
+            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
+            Emit(0x8B, 0x84, 0x24); Int32(bytes);
+            Emit(0x48, 0x3B, 0x84, 0x24); Int32(count); RuntimeCheck(0x86, "https: invalid read count");
+            Emit(0x85, 0xC0); var data = new Label(); JumpCondition(0x85, data);
+            LoadPointerRcx(record); Emit(0xC7, 0x41, 0x20); Int32(4);
+            Mark(data); HttpsClearError(); RaxToValue(); Jump(done);
+            Mark(eof); HttpsClearError(); LoadInteger(0); Jump(done);
+            Mark(failed);
+            HttpsSaveError(); LoadPointerRcx(record); Emit(0xC7, 0x41, 0x20); Int32(2);
+            LoadInteger(ulong.MaxValue);
+            Mark(done);
+        }
+
+        public void MachineHttpsAvailable(int token, ForeignSignature owner, ForeignSignature available)
+        {
+            LoadHttpsRequest(token, owner, true);
+            var eof = new Label(); var failed = new Label(); var done = new Label();
+            Emit(0x83, 0x78, 0x20, 4); JumpCondition(0x84, eof);
+            int bytes = NewSlot(); ClearNamedRoot(bytes);
+            Emit(0x48, 0x8D, 0x94, 0x24); Int32(bytes);
+            CallImport(available.IatOffset);
+            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
+            Emit(0x8B, 0x84, 0x24); Int32(bytes);
+            HttpsClearError(); RaxToValue(); Jump(done);
+            Mark(eof); HttpsClearError(); LoadInteger(0); Jump(done);
+            Mark(failed); HttpsSaveError(); LoadInteger(ulong.MaxValue);
+            Mark(done);
+        }
+
+        public void MachineHttpsHeaders(int token, int name, int buffer, int capacity,
+            ForeignSignature owner, ForeignSignature query)
+        {
+            CheckThreadOwner(owner);
+            bool sizeOnly = buffer < 0;
+            if (!sizeOnly) CheckHttpsBuffer(buffer, capacity, false, true);
+            int bytes = NewSlot();
+            if (sizeOnly) ClearNamedRoot(bytes);
+            else { LoadSlot(capacity); StoreSlot(bytes); }
+            LoadHttpsRequest(token, owner, true);
+            Emit(0xBA); Int32(name < 0 ? 22 : 65535); // RAW_HEADERS_CRLF or CUSTOM
+            if (name < 0) Emit(0x45, 0x31, 0xC0); else LoadR8(name);
+            if (sizeOnly) Emit(0x45, 0x31, 0xC9); else LoadR9(buffer);
+            Emit(0x48, 0x8D, 0x84, 0x24); Int32(bytes);
+            Emit(0x48, 0x89, 0x44, 0x24, 0x20);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0);
+            CallImport(query.IatOffset);
+            var failed = new Label(); var realError = new Label(); var done = new Label();
+            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
+            Emit(0x8B, 0x84, 0x24); Int32(bytes);
+            if (!sizeOnly)
+            {
+                Emit(0x48, 0x83, 0xC0, 2);
+                Emit(0x48, 0x3B, 0x84, 0x24); Int32(capacity);
+                RuntimeCheck(0x86, "https: invalid response header size");
+                Emit(0x48, 0x83, 0xE8, 2);
+            }
+            HttpsClearError(); RaxToValue(); Jump(done);
+            Mark(failed); HttpsSaveError();
+            if (sizeOnly)
+            {
+                // Null output is the documented sizing query: ERROR_INSUFFICIENT_BUFFER.
+                Emit(0x83, 0xF8, 122); JumpCondition(0x85, realError);
+                Emit(0x8B, 0x84, 0x24); Int32(bytes);
+                HttpsClearError(); RaxToValue(); Jump(done);
+            }
+            Mark(realError); LoadInteger(ulong.MaxValue);
+            Mark(done);
+        }
+
+        public void MachineHttpsStats(ForeignSignature owner, bool error)
+        {
+            CheckThreadOwner(owner);
+            if (error) { Emit(0x8B, 0x05); DataReference(HttpsRegistry() + 16); }
+            else { Emit(0x48, 0x8B, 0x05); DataReference(HttpsRegistry() + 8); }
+            RaxToValue();
+        }
+
+        public void MachineHttpsClose(int token, ForeignSignature owner)
+        {
+            LoadHttpsRecord(token, owner);
+            Emit(0x48, 0x89, 0xC1); CallRaw(httpsCloseSlot);
+        }
+
+        public void MachineHttpsCloseAll(ForeignSignature owner)
+        {
+            CheckThreadOwner(owner); CallRaw(httpsCloseAll);
+        }
+
+        public void EmitHttpsRuntime(ForeignSignature close)
+        {
+            int registry = HttpsRegistry();
+            Mark(httpsFind); BeginFrame(false);
+            var scan = new Label(); var miss = new Label(); var found = new Label();
+            Emit(0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE8, 0x3D, 0x83, 0xF8, 7);
+            JumpCondition(0x85, miss);
+            Emit(0x48, 0x8D, 0x05); DataReference(registry + HttpsHeaderSize);
+            Emit(0xBA); Int32(HttpsCapacity);
+            Mark(scan); Emit(0x48, 0x39, 0x08); JumpCondition(0x84, found);
+            Emit(0x48, 0x83, 0xC0, HttpsSlotSize);
+            Emit(0xFF, 0xCA); JumpCondition(0x85, scan);
+            Mark(miss); Emit(0x31, 0xC0);
+            Mark(found); EndFrame(false);
+
+            // Release handles in child-to-parent order. Unpublished failed
+            // opens use this helper too. The first failed close is retained.
+            Mark(httpsRelease); BeginFrame(false);
+            int record = NewSlot(); Emit(0x48, 0x89, 0x8C, 0x24); Int32(record);
+            var failed = new Label(); var released = new Label();
+            for (int offset = 24; offset >= 8; offset -= 8)
+            {
+                var skip = new Label();
+                LoadPointerRcx(record); Emit(0x48, 0x8B, 0x49, (byte)offset);
+                Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, skip);
+                CallImport(close.IatOffset);
+                Emit(0x85, 0xC0); JumpCondition(0x84, failed);
+                LoadPointerRcx(record); Emit(0x48, 0xC7, 0x41, (byte)offset); Int32(0);
+                Mark(skip);
+            }
+            LoadInteger(1); Jump(released);
+            Mark(failed); HttpsSaveError(); LoadInteger(0);
+            Mark(released); EndFrame(false);
+
+            Mark(httpsCloseSlot); BeginFrame(false);
+            int slot = NewSlot(); Emit(0x48, 0x89, 0x8C, 0x24); Int32(slot);
+            Emit(0xC7, 0x41, 0x20); Int32(5);
+            CallRaw(httpsRelease);
+            ValueToRax(); var closeDone = new Label();
+            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, closeDone);
+            LoadPointerRcx(slot);
+            Emit(0x48, 0xC7, 0x01); Int32(0);
+            Emit(0x48, 0xC7, 0x41, 0x20); Int32(0);
+            Emit(0x48, 0xFF, 0x0D); DataReference(registry + 8);
+            HttpsClearError(); LoadInteger(1);
+            Mark(closeDone); EndFrame(false);
+
+            Mark(httpsCloseAll); BeginFrame(false);
+            Emit(0x48, 0x8D, 0x05); DataReference(registry + HttpsHeaderSize);
+            int cursor = SaveRax(), remaining = NewSlot(), closed = NewSlot();
+            LoadInteger(HttpsCapacity); StoreSlot(remaining);
+            LoadInteger(0); StoreSlot(closed);
+            var next = new Label(); var skipClose = new Label();
+            Mark(next); LoadPointerRcx(cursor);
+            Emit(0x48, 0x83, 0x39, 0); JumpCondition(0x84, skipClose);
+            CallRaw(httpsCloseSlot);
+            ValueToRax(); CheckRaxNonzero("https: close-all failed");
+            Emit(0x48, 0xFF, 0x84, 0x24); Int32(closed);
+            Mark(skipClose);
+            Emit(0x48, 0x83, 0x84, 0x24); Int32(cursor); Emit(HttpsSlotSize);
+            Emit(0x48, 0xFF, 0x8C, 0x24); Int32(remaining); JumpCondition(0x85, next);
             LoadSlot(closed); EndFrame(false);
         }
 
@@ -4266,6 +4931,72 @@ namespace STL.Compiler.Native
                 Mark(aligned);
             }
             LoadSlot(array);
+        }
+
+        // The builder owns both private arrays. The destination was
+        // allocated at a larger capacity; count is the initialized prefix.
+        // Copy element payloads/tags, not the allocation or length headers.
+        public void CopyArrayPrefix(int source, int destination, int count, int packedTag)
+        {
+            LoadSlot(count);
+            Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax,xmm0
+            if (packedTag == 0)
+                Emit(0x48, 0xC1, 0xE0, 0x04); // 16 bytes per legacy element
+            else
+            {
+                int width = PackedWidth(packedTag);
+                if (width == 0)
+                    Emit(0x48, 0x83, 0xC0, 0x07, 0x48, 0xC1, 0xE8, 0x03); // ceil(count/8)
+                else if (width != 1)
+                    Emit(0x48, 0xC1, 0xE0, (byte)(width == 2 ? 1 : width == 4 ? 2 : 3));
+            }
+            Emit(0x49, 0x89, 0xC0); // mov r8,rax (byte count)
+            LoadPointerRcx(destination);
+            Emit(0x48, 0x83, 0xC1, (byte)(packedTag == 0 ? 8 : 16));
+            LoadPointerRdx(source);
+            Emit(0x48, 0x83, 0xC2, (byte)(packedTag == 0 ? 8 : 16));
+            CallImport(PeWriter.MemmoveIat);
+        }
+
+        // Shrink the visible length of the private builder without moving it.
+        // Its tracked allocation size remains unchanged for the collector.
+        public void SetArrayLogicalLength(int array, int count)
+        {
+            LoadSlot(count);
+            Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax,xmm0
+            LoadPointerRdx(array);
+            Emit(0x48, 0x89, 0x02); // mov [rdx],rax
+        }
+
+        // Closure records/cells are private legacy arrays, not STL arrays.
+        // Trace payload words conservatively, including exact integer payloads.
+        public void LoadClosureField(int record, int index)
+        {
+            LoadPointerRdx(record);
+            int offset = checked(8 + index * 16);
+            Emit(0x48, 0x83, 0xBA); Int32(offset + 8); Emit(0x00);
+            RuntimeCheck(0x85, "uninitialized closure cell");
+            Emit(0xF2, 0x0F, 0x10, 0x82); Int32(offset);
+        }
+
+        public void StoreClosureField(int record, int index)
+        {
+            LoadPointerRdx(record);
+            int offset = checked(8 + index * 16);
+            Emit(0xF2, 0x0F, 0x11, 0x82); Int32(offset);
+            Emit(0x48, 0xC7, 0x82); Int32(offset + 8); Int32(3);
+        }
+
+        public int NewClosureGlobal() { return ReserveData(new byte[8], 8); }
+        public void StoreClosureGlobal(int data)
+        {
+            ValueToRax();
+            Emit(0x48, 0x89, 0x05); DataReference(data);
+        }
+        public void LoadClosureGlobal(int data)
+        {
+            Emit(0x48, 0x8B, 0x05); DataReference(data);
+            RaxToValue();
         }
 
         public void ArrayLength()

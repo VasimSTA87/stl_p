@@ -15,6 +15,10 @@ namespace STL.Expressions
 
         public Value Eval()
         {
+            if (Variables.IsExists(name) || Variables.InNumericWorker || !Functions.IsExists(name))
+                return Variables.Get(name);
+            var named = Functions.Get(name) as UserDefineFunction;
+            if (named != null) return named.AsLambda();
             return Variables.Get(name);
         }
     }

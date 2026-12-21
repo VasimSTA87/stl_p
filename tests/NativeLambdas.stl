@@ -1,0 +1,16 @@
+square = x => x * x
+add = (a b) => a + b
+answer = () => 42
+choose = (a b) => {
+    if a > b { return a }
+    return b
+}
+identity = (value) => value
+
+writeln square(7)
+writeln add(10 20)
+writeln answer()
+writeln choose(8 3)
+writeln choose(2 9)
+writeln identity(uint64 9007199254740993)
+writeln (2 + 3) * 4

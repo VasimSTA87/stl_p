@@ -11,6 +11,7 @@ namespace STL.Statements
 
         internal string NativeVariable { get { return variable; } }
         internal Expression NativeExpression { get { return expression; } }
+        internal AccessModifier NativeAccess { get { return accessModifier; } }
 
         public AssigmentStatement(string variable, Expression expression, AccessModifier accessModifier = AccessModifier.Private)
         {
@@ -22,9 +23,9 @@ namespace STL.Statements
         public void Execute()
         {
             Value result = expression.Eval();
-            if (!Variables.InNumericWorker && !Variables.IsExists(variable))
-                AccessControl.Declare("variable", variable, accessModifier);
-            Variables.Set(variable, result, SizedTypes.AllowsTypeChange(expression));
+            // Declare access only when Set creates a global binding.
+            // Otherwise its previous private default overwrites public exports.
+            Variables.Set(variable, result, SizedTypes.AllowsTypeChange(expression), accessModifier);
         }
     }
 }

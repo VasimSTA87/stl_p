@@ -85,8 +85,9 @@ not replace validation of application-level messages received from a peer.
 
 WSAStartup(0x0202, WSADATA*) runs once when a program uses socket APIs.
 The opaque token is neither an operating-system SOCKET nor a pointer.
-The high two bits of a TCP or UDP token are 11 with a unique low-62-bit sequence;
-synchronization tokens are 10 and thread tokens have the high bit clear.
+Since patch 25, the high three bits of a TCP or UDP token are 110 with
+a unique low-61-bit sequence; HTTPS request tokens have high bits 111.
+Synchronization tokens have high two bits 10 and thread tokens have the high bit clear.
 The 64 records are shared with UDP from patch 23 and are reused, but
 their tokens never are. TCP calls reject UDP tokens and vice versa. Zero and foreign or
 stale tokens are rejected before socket operations. Failed open/accept

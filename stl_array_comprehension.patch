@@ -1,0 +1,586 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 4637fb8..ea422af 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -238,2 +238,22 @@ namespace STL.Compiler.Native
+         { return kind == ValueKind.Number || IsSizedNumeric(kind) || kind == ValueKind.RuntimeNumeric; }
++
++        private static bool IsComprehensionCounter(ValueKind kind)
++        { return kind == ValueKind.Number || IsSizedNumeric(kind); }
++
++        private static ValueKind ComprehensionArrayKind(ValueKind element)
++        {
++            if (IsSizedNumeric(element)) return TypedArrayKind(element);
++            if (element == ValueKind.String) return ValueKind.StringArray;
++            if (element == ValueKind.Number || element == ValueKind.Array || element == ValueKind.StringArray)
++                return ValueKind.Array;
++            throw new CompilerException("Native: unsupported array comprehension element type " + element +
++                "; select a fixed number, string, or legacy array.", 0);
++        }
++
++        private static void ValidateComprehensionUpdate(ValueKind counter, ValueKind update, Expression expression)
++        {
++            if (!IsComprehensionCounter(counter) || !IsComprehensionCounter(update) ||
++                (counter != update && (counter == ValueKind.Number || SizedTypes.AllowsTypeChange(expression))))
++                throw new CompilerException("Native: array comprehension update must preserve the loop variable type.", 0);
++        }
+         private ValueKind PreserveAssignedKind(string name, ValueKind next, Expression expression)
+@@ -1399,2 +1419,19 @@ namespace STL.Compiler.Native
+             }
++            var comprehension = expression as ArrayComprehensionExpression;
++            if (comprehension != null)
++            {
++                ValueKind? initial = InferExpression(comprehension.Initial, locals);
++                if (initial.HasValue && !IsComprehensionCounter(initial.Value))
++                    throw new CompilerException("Native: array comprehension requires a numeric loop variable.", 0);
++                var inner = CopyKinds(locals);
++                inner[comprehension.Variable] = initial;
++                ValueKind? test = InferExpression(comprehension.Condition, inner);
++                if (test.HasValue && !IsNumericKind(test.Value) && !IsSizedNumeric(test.Value) && test.Value != ValueKind.RuntimeNumeric)
++                    throw new CompilerException("Native: array comprehension condition must be numeric.", 0);
++                ValueKind? update = InferExpression(comprehension.Increment.NativeExpression, inner);
++                if (initial.HasValue && update.HasValue)
++                    ValidateComprehensionUpdate(initial.Value, update.Value, comprehension.Increment.NativeExpression);
++                ValueKind? selected = InferExpression(comprehension.Selector, inner);
++                return selected.HasValue ? (ValueKind?)ComprehensionArrayKind(selected.Value) : null;
++            }
+             var field = expression as StructureExpression;
+@@ -3354,2 +3391,93 @@ namespace STL.Compiler.Native
+ 
++        private ValueKind EmitArrayComprehension(ArrayComprehensionExpression expression)
++        {
++            // Evaluate the initializer in the surrounding scope, then shadow
++            // the loop variable with an independent temporary local slot.
++            ValueKind counterKind = EmitExpression(expression.Initial);
++            if (!IsComprehensionCounter(counterKind))
++                throw new CompilerException("Native: array comprehension requires a numeric loop variable.", 0);
++            int counter = emitter.NewSlot();
++            emitter.StoreSlot(counter);
++            FlowState outer = CaptureFlow();
++            variables[expression.Variable] = counter;
++            kinds[expression.Variable] = counterKind;
++            assigned.Add(expression.Variable);
++            uncertain.Remove(expression.Variable);
++            try
++            {
++                int array = emitter.NewSlot();
++                int count = emitter.NewSlot();
++                int capacity = emitter.NewSlot();
++                emitter.LoadNumber(0); emitter.StoreSlot(count);
++                emitter.LoadNumber(8); emitter.StoreSlot(capacity);
++
++                // Allocation code is placed after the loop body. Its jump
++                // executes first, once the selected element kind is known.
++                var allocate = new X64Emitter.Label();
++                var test = new X64Emitter.Label();
++                var end = new X64Emitter.Label();
++                emitter.Jump(allocate);
++                emitter.Mark(test);
++                int conditionSlots = emitter.SlotCount;
++                RequireCondition(expression.Condition);
++                emitter.ClearTemporariesSince(conditionSlots);
++                emitter.JumpIfFalse(end);
++
++                emitter.LoadNumber(1); emitter.Binary("+", count);
++                emitter.CheckArraySize(); // maximum ten million elements
++                int iterationSlots = emitter.SlotCount;
++                ValueKind elementKind = EmitExpression(expression.Selector);
++                ValueKind arrayKind = ComprehensionArrayKind(elementKind);
++                int packedTag = IsSizedNumeric(elementKind) ? TypedArrayTag(elementKind) : 0;
++                int elementTag = packedTag == 0 ? ArrayTag(elementKind) : packedTag;
++                int element = emitter.NewSlot(); emitter.StoreSlot(element);
++
++                // Grow geometrically. The selected value and old array stay
++                // rooted across allocation; copy only the initialized prefix.
++                var grow = new X64Emitter.Label();
++                emitter.LoadSlot(capacity);
++                emitter.Compare(ConditionalExpression.Operator.LT, count);
++                emitter.JumpIfFalse(grow);
++                var append = new X64Emitter.Label();
++                emitter.Jump(append);
++                emitter.Mark(grow);
++                emitter.LoadNumber(2); emitter.Binary("*", capacity);
++                emitter.StoreSlot(capacity);
++                emitter.LoadNumber(10000000);
++                emitter.Compare(ConditionalExpression.Operator.GT, capacity);
++                var capped = new X64Emitter.Label();
++                emitter.JumpIfFalse(capped);
++                emitter.LoadNumber(10000000); emitter.StoreSlot(capacity);
++                emitter.Mark(capped);
++                emitter.LoadSlot(capacity); emitter.NewArray(packedTag);
++                int grown = emitter.NewSlot(); emitter.StoreSlot(grown);
++                emitter.CopyArrayPrefix(array, grown, count, packedTag);
++                emitter.LoadSlot(grown); emitter.StoreSlot(array);
++                emitter.Mark(append);
++
++                emitter.ArraySet(array, count, element, elementTag);
++                emitter.ClearTemporariesSince(iterationSlots);
++                emitter.LoadNumber(1); emitter.Binary("+", count); emitter.StoreSlot(count);
++
++                int stepSlots = emitter.SlotCount;
++                ValueKind stepKind = EmitExpression(expression.Increment.NativeExpression);
++                ValidateComprehensionUpdate(counterKind, stepKind, expression.Increment.NativeExpression);
++                if (IsSizedNumeric(counterKind) && stepKind != counterKind)
++                    ConvertTyped(stepKind, counterKind, false, "array comprehension update");
++                emitter.StoreSlot(counter);
++                emitter.ClearTemporariesSince(stepSlots);
++                emitter.Jump(test);
++
++                emitter.Mark(allocate);
++                emitter.LoadSlot(capacity); emitter.NewArray(packedTag);
++                emitter.StoreSlot(array);
++                emitter.Jump(test);
++                emitter.Mark(end);
++                emitter.SetArrayLogicalLength(array, count);
++                emitter.LoadSlot(array);
++                return arrayKind;
++            }
++            finally { RestoreFlow(outer); }
++        }
++
+         private static CompilerException BuiltinArity(string name, int count)
+@@ -4278,2 +4406,4 @@ namespace STL.Compiler.Native
+             }
++            var comprehension = expression as ArrayComprehensionExpression;
++            if (comprehension != null) return EmitArrayComprehension(comprehension);
+             var call = expression as FunctionalExpression;
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index d2a2181..8a8f896 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -4270,2 +4270,37 @@ namespace STL.Compiler.Native
+ 
++        // The builder owns both private arrays. The destination was
++        // allocated at a larger capacity; count is the initialized prefix.
++        // Copy element payloads/tags, not the allocation or length headers.
++        public void CopyArrayPrefix(int source, int destination, int count, int packedTag)
++        {
++            LoadSlot(count);
++            Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax,xmm0
++            if (packedTag == 0)
++                Emit(0x48, 0xC1, 0xE0, 0x04); // 16 bytes per legacy element
++            else
++            {
++                int width = PackedWidth(packedTag);
++                if (width == 0)
++                    Emit(0x48, 0x83, 0xC0, 0x07, 0x48, 0xC1, 0xE8, 0x03); // ceil(count/8)
++                else if (width != 1)
++                    Emit(0x48, 0xC1, 0xE0, (byte)(width == 2 ? 1 : width == 4 ? 2 : 3));
++            }
++            Emit(0x49, 0x89, 0xC0); // mov r8,rax (byte count)
++            LoadPointerRcx(destination);
++            Emit(0x48, 0x83, 0xC1, (byte)(packedTag == 0 ? 8 : 16));
++            LoadPointerRdx(source);
++            Emit(0x48, 0x83, 0xC2, (byte)(packedTag == 0 ? 8 : 16));
++            CallImport(PeWriter.MemmoveIat);
++        }
++
++        // Shrink the visible length of the private builder without moving it.
++        // Its tracked allocation size remains unchanged for the collector.
++        public void SetArrayLogicalLength(int array, int count)
++        {
++            LoadSlot(count);
++            Emit(0xF2, 0x0F, 0x2C, 0xC0); // cvttsd2si eax,xmm0
++            LoadPointerRdx(array);
++            Emit(0x48, 0x89, 0x02); // mov [rdx],rax
++        }
++
+         public void ArrayLength()
+diff --git a/STL/Expressions/ArrayComprehensionExpression.cs b/STL/Expressions/ArrayComprehensionExpression.cs
+new file mode 100644
+index 0000000..017d1b1
+--- /dev/null
++++ b/STL/Expressions/ArrayComprehensionExpression.cs
+@@ -0,0 +1,77 @@
++using System.Collections.Generic;
++using STL.LIb;
++using STL.Parser;
++using STL.Statements;
++
++namespace STL.Expressions
++{
++    internal sealed class ArrayComprehensionExpression : Expression
++    {
++        internal string Variable { get; private set; }
++        internal Expression Initial { get; private set; }
++        internal Expression Condition { get; private set; }
++        internal AssigmentStatement Increment { get; private set; }
++        internal Expression Selector { get; private set; }
++
++        internal ArrayComprehensionExpression(string variable, Expression initial,
++            Expression condition, AssigmentStatement increment, Expression selector)
++        {
++            Variable = variable;
++            Initial = initial;
++            Condition = condition;
++            Increment = increment;
++            Selector = selector;
++        }
++
++        private static bool IsNumber(Value value)
++        {
++            return value is DoubleValue || value is SizedNumber;
++        }
++
++        public Value Eval()
++        {
++            if (Variables.InNumericWorker)
++                throw new StlException(StlErrorKind.Runtime, "Array comprehensions are not supported in numeric workers.");
++            Value initial = Initial.Eval();
++            if (!IsNumber(initial))
++                throw new StlException(StlErrorKind.Runtime, "Array comprehension requires a numeric loop variable.");
++
++            var values = new List<Value>();
++            Variables.Push();
++            try
++            {
++                // Bind a private loop variable even if its name already exists.
++                Variables.BindParameter(Variable, initial);
++                while (true)
++                {
++                    Value condition = Condition.Eval();
++                    if (!IsNumber(condition) && !(condition is NullValue))
++                        throw new StlException(StlErrorKind.Runtime, "Array comprehension condition must be numeric.");
++                    if (!condition.ToBool()) break;
++                    if (values.Count == 10000000)
++                        throw new StlException(StlErrorKind.Runtime, "Array comprehension exceeds 10000000 elements.");
++                    values.Add(Selector.Eval());
++                    Increment.Execute();
++                    if (!IsNumber(Variables.Get(Variable)))
++                        throw new StlException(StlErrorKind.Runtime, "Array comprehension update requires a numeric loop variable.");
++                }
++            }
++            finally { Variables.Pop(); }
++
++            Value[] result = values.ToArray();
++            // Keep an exact sized numeric element type when all produced
++            // values agree. Other results use a normal array of STL values.
++            if (result.Length > 0 && result[0] is SizedNumber first)
++            {
++                bool compatible = true;
++                foreach (Value value in result)
++                {
++                    var sized = value as SizedNumber;
++                    if (sized == null || sized.Kind != first.Kind) { compatible = false; break; }
++                }
++                if (compatible) return ArrayValue.FromTypedInitializers(result);
++            }
++            return new ArrayValue(result);
++        }
++    }
++}
+diff --git a/STL/Parser/Parser.cs b/STL/Parser/Parser.cs
+index 26c81d9..c977412 100644
+--- a/STL/Parser/Parser.cs
++++ b/STL/Parser/Parser.cs
+@@ -256,2 +256,18 @@ namespace STL.Parser
+ 
++        // The initializer's assignment distinguishes a value-producing
++        // loop from an ordinary expression: i = start condition update value.
++        private Expression ParseArrayComprehension()
++        {
++            string variable = Consume(TokenType.Word).GetText();
++            Consume(TokenType.EQ);
++            Expression initial = Expression();
++            Expression condition = Expression();
++            var increment = AssigmentStatement() as AssigmentStatement;
++            if (increment == null || increment.NativeVariable != variable)
++                throw new StlException(StlErrorKind.Syntax,
++                    "Array comprehension update must assign its loop variable '" + variable + "'.", sourceFile, pos);
++            Expression selector = Expression();
++            return new ArrayComprehensionExpression(variable, initial, condition, increment, selector);
++        }
++
+         private Statement IfElse()
+@@ -797,2 +813,4 @@ namespace STL.Parser
+         {
++            if (LookMatch(0, TokenType.Word) && LookMatch(1, TokenType.EQ))
++                return ParseArrayComprehension();
+             if (Check(TokenType.Colon)) return new FunctionalExpression(DirectRegisterName());
+diff --git a/STL/STL.csproj b/STL/STL.csproj
+index 218014c..15cd7cb 100644
+--- a/STL/STL.csproj
++++ b/STL/STL.csproj
+@@ -149,2 +149,3 @@
+     <Compile Include="Expressions\ArrayAccesExpression.cs" />
++    <Compile Include="Expressions\ArrayComprehensionExpression.cs" />
+     <Compile Include="Expressions\ContitionalExpression.cs" />
+diff --git a/docs/STL-ARRAY-COMPREHENSION.md b/docs/STL-ARRAY-COMPREHENSION.md
+new file mode 100644
+index 0000000..dba11a5
+--- /dev/null
++++ b/docs/STL-ARRAY-COMPREHENSION.md
+@@ -0,0 +1,58 @@
++# Цикл-вираз: створення масиву
++
++```stl
++a = i = 0 i < 10 i++ i
++writeln len(a)
++writeln a[9]
++```
++
++Результат — масив значень 0, 1, 2, ..., 9. Синтаксис:
++
++```stl
++array = variable = initial condition update value
++```
++
++1. Ініціалізатор обчислюється один раз.
++2. Перед кожною ітерацією обчислюється умова.
++3. Якщо умова істинна, обчислюється та додається значення.
++4. Виконується оновлення змінної й повторюється перевірка умови.
++
++Змінна циклу локальна для виразу, тому зовнішня змінна з таким самим
++іменем не змінюється. Оновлення має присвоювати значення саме цій
++змінній (наприклад, `i++`, `i += 2` або `i = i * 2`).
++
++```stl
++squares = i = 0 i < 10 i++ i * i
++odd = i = 1 i < 10 i += 2 i
++down = i = 9 i >= 0 i-- i
++names = i = 0 i < 5 i++ "item" + i
++numbers = i = uint64 0 i < uint64 5 i += uint64 1 i
++```
++
++Якщо умова спочатку хибна, результат порожній. Вираз можна передати
++аргументом, повернути з функції або вкласти в інший цикл-вираз.
++
++```stl
++function range(n) {
++    return i = 0 i < n i++ i
++}
++
++grid = i = 0 i < 3 i++ (j = 0 j < 2 j++ i * 10 + j)
++writeln arrGet(grid 2 1)
++```
++
++Інтерпретатор збирає значення у звичайний масив, а однорідні явно
++типізовані числа — у типізований масив. Нативний компілятор підтримує
++числа, рядки, звичайні вкладені масиви, типізовані числові елементи.
++Тип змінної циклу в нативному режимі не може змінюватися між ітераціями.
++Для динамічно типізованих числових результатів використовуйте явне
++перетворення в один тип. Нативні вкладені типізовані масиви та null
++як значення елемента поки не підтримуються.
++
++Реалізація x64 збільшує місткість удвічі за потреби, копіює лише
++заповнений префікс і встановлює точну логічну довжину наприкінці.
++Межа одного результату — 10 000 000 елементів.
++
++```powershell
++powershell -ExecutionPolicy Bypass -File tests/ArrayComprehensionSmoke.ps1 -AssemblyPath STL/bin/x64/Release/STL.exe
++```
+diff --git a/tests/ArrayComprehension.expected.txt b/tests/ArrayComprehension.expected.txt
+new file mode 100644
+index 0000000..bfd4031
+--- /dev/null
++++ b/tests/ArrayComprehension.expected.txt
+@@ -0,0 +1,31 @@
++10
++0
++9
++25
++64
++576
++5
++9
++5
++4
++0
++0
++77
++1
++20
++9007199254740993
++9007199254741012
++33
++item32
++3
++21
++0
++value0
++1
++value1
++2
++value2
++3
++3
++7
++17
+diff --git a/tests/ArrayComprehension.stl b/tests/ArrayComprehension.stl
+new file mode 100644
+index 0000000..57cec8b
+--- /dev/null
++++ b/tests/ArrayComprehension.stl
+@@ -0,0 +1,56 @@
++a = i = 0 i < 10 i++ i
++writeln len(a)
++writeln a[0]
++writeln a[9]
++
++squares = i = 0 i < 25 i++ i * i
++writeln len(squares)
++writeln squares[8]
++writeln squares[24]
++
++odd = k = 1 k < 10 k += 2 k
++writeln len(odd)
++writeln odd[4]
++
++reverse = j = 4 j >= 0 j-- j
++writeln len(reverse)
++writeln reverse[0]
++writeln reverse[4]
++
++empty = i = 10 i < 10 i++ i
++writeln len(empty)
++
++i = 77
++shadow = i = 0 i < 2 i++ i
++writeln i
++writeln shadow[1]
++
++typed = u = uint64 0 u < uint64 20 u += uint64 1 u + uint64 9007199254740993
++writeln len(typed)
++writeln typed[0]
++writeln typed[19]
++
++text = j = 0 j < 33 j++ "item" + j
++writeln len(text)
++writeln text[32]
++
++grid = i = 0 i < 3 i++ (j = 0 j < 2 j++ i * 10 + j)
++writeln len(grid)
++writeln arrGet(grid 2 1)
++
++function countTest(n) {
++    writeln n
++    return n < 3
++}
++function selectTest(n) {
++    writeln "value" + n
++    return n + 5
++}
++calls = i = 0 countTest(i) i++ selectTest(i)
++writeln len(calls)
++writeln calls[2]
++
++function range(n) {
++    return i = 0 i < n i++ i
++}
++writeln len(range(17))
+diff --git a/tests/ArrayComprehensionSmoke.ps1 b/tests/ArrayComprehensionSmoke.ps1
+new file mode 100644
+index 0000000..0bcc28f
+--- /dev/null
++++ b/tests/ArrayComprehensionSmoke.ps1
+@@ -0,0 +1,102 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$serviceType = $assembly.GetType('STL.Editor.StlExecutionService', $true)
++$service = [Activator]::CreateInstance($serviceType, $true)
++$execute = $serviceType.GetMethod('Execute')
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-comprehension-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++
++function Normalize([string]$text) { return ($text -replace "`r`n", "`n").TrimEnd([char]10) }
++
++function Test-Interpreter([string]$source, [string]$expected) {
++    $result = $execute.Invoke($service, [object[]]@($source, $root, '<main>', $false))
++    $failure = $result.GetType().GetProperty('Error').GetValue($result, $null)
++    $output = $result.GetType().GetProperty('Output').GetValue($result, $null)
++    if ($null -ne $failure) { throw ('Interpreter failed: ' + $failure) }
++    if ((Normalize $output) -cne $expected) {
++        throw "Interpreter expected '$expected', got '$output'"
++    }
++}
++
++function Reject-Interpreter([string]$source, [string]$diagnostic) {
++    $result = $execute.Invoke($service, [object[]]@($source, $root, '<main>', $false))
++    $failure = $result.GetType().GetProperty('Error').GetValue($result, $null)
++    if ($null -eq $failure -or !$failure.Message.Contains($diagnostic)) {
++        throw "Expected interpreter error '$diagnostic' for '$source', got '$failure'"
++    }
++}
++
++function Test-Native([string]$source, [string]$expected) {
++    $exe = Join-Path $root 'comprehension.exe'
++    $compile.Invoke($null, [object[]]@($source, $exe, $root, $null)) | Out-Null
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(10000)) { throw 'Native array comprehension timed out.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timed out.' }
++        if ($p.ExitCode -ne 0 -or (Normalize $out.Result) -cne $expected) {
++            throw "Native expected '$expected', got '$($out.Result)' (exit=$($p.ExitCode), stderr=$($err.Result))"
++        }
++    }
++    finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++function Reject-Native([string]$source, [string]$diagnostic) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $rejected = $false
++    try { $compile.Invoke($null, [object[]]@($source, $exe, $root, $null)) | Out-Null }
++    catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException' -or !$e.Message.Contains($diagnostic)) { throw }
++        $rejected = $true
++    }
++    if (!$rejected -or (Test-Path -LiteralPath $exe)) { throw "Expected compiler error '$diagnostic' for '$source'" }
++}
++
++try {
++    $program = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'ArrayComprehension.stl')
++    $expected = Normalize (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'ArrayComprehension.expected.txt'))
++    Test-Interpreter $program $expected
++    Test-Native $program $expected
++
++    # Exercise explicit update assignments, as well as optional prior features.
++    Test-Interpreter 'a = i = 0 i < 6 i = i + 2 i writeln len(a) writeln a[2]' "3`n4"
++    Test-Native 'a = i = 0 i < 6 i = i + 2 i writeln len(a) writeln a[2]' "3`n4"
++    if ($null -ne $assembly.GetType('STL.Expressions.TernaryExpression', $false)) {
++        $mixed = 'a = i = 0 i < 3 i++ i == 0 ? "first" ; "other" writeln a[0] writeln a[2]'
++        Test-Interpreter $mixed "first`nother"
++        Test-Native $mixed "first`nother"
++    }
++    if ($null -ne $assembly.GetType('STL.Expressions.LambdaExpression', $false)) {
++        $mixed = 'square = x => x * x a = i = 1 i < 4 i++ square(i) writeln a[2]'
++        Test-Interpreter $mixed '9'
++        Test-Native $mixed '9'
++    }
++
++    Reject-Interpreter 'a = i = 0 i < 2 j++ i' 'update must assign its loop variable'
++    Reject-Interpreter 'a = i = "x" i < 2 i++ i' 'requires a numeric loop variable'
++    Reject-Interpreter 'a = i = 0 i < 2 i++' 'EOF'
++    Reject-Native 'a = i = 0 i < 2 i = uint8 1 i' 'update must preserve the loop variable type'
++    Reject-Native 'a = i = 0 i < 2 i++ null' 'unsupported array comprehension element type'
++    Write-Host 'PASS: array comprehension grammar, local scope, growth, exact uint64, text, nested arrays, call order and diagnostics.'
++}
++finally { Remove-Item -LiteralPath $root -Recurse -Force }
+diff --git a/tests/RunNativeValidation.ps1 b/tests/RunNativeValidation.ps1
+index 298c27b..08dc7c4 100644
+--- a/tests/RunNativeValidation.ps1
++++ b/tests/RunNativeValidation.ps1
+@@ -63,2 +63,3 @@ try {
+     $results += Invoke-Suite 'array-memory' (Join-Path $PSScriptRoot 'NativeArrayMemorySmoke.ps1') ''
++    $results += Invoke-Suite 'array-comprehension' (Join-Path $PSScriptRoot 'ArrayComprehensionSmoke.ps1') ''
+     $results += Invoke-Suite 'binary-files' (Join-Path $PSScriptRoot 'NativeBinaryFilesSmoke.ps1') ''

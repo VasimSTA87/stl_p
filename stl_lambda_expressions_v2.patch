@@ -1,0 +1,722 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 4637fb8..62d9123 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -313,6 +313,7 @@ namespace STL.Compiler.Native
+         private readonly Stack<X64Emitter.Label> continueTargets = new Stack<X64Emitter.Label>();
+         private int controlDepth;
+         private readonly Dictionary<string, FunctionDefineStatement> functions = new Dictionary<string, FunctionDefineStatement>(StringComparer.Ordinal);
++        private readonly HashSet<string> staticLambdaNames = new HashSet<string>(StringComparer.Ordinal);
+         private readonly Dictionary<string, FunctionInfo> specializations = new Dictionary<string, FunctionInfo>(StringComparer.Ordinal);
+         private bool inferenceChanged;
+         private ValueKind activeReturnKind;
+@@ -793,6 +794,21 @@ namespace STL.Compiler.Native
+                 if (import == null)
+                 {
+                     seenStatement = true;
++                    // Native v1 can lower top-level lambda bindings to ordinary
++                    // statically dispatched functions, without a closure allocation.
++                    var binding = child as AssigmentStatement;
++                    var lambda = binding == null ? null : binding.NativeExpression as LambdaExpression;
++                    if (lambda != null)
++                    {
++                        if (!staticLambdaNames.Add(binding.NativeVariable))
++                            throw new CompilerException("Native: duplicate lambda binding '" + binding.NativeVariable + "'.", 0);
++                        var lowered = new FunctionDefineStatement(binding.NativeVariable,
++                            new List<string>(lambda.Parameters), lambda.Body, binding.NativeAccess);
++                        if (isModule && binding.NativeAccess != AccessModifier.Public)
++                            throw new CompilerException("Native: imported lambda bindings must be public.", 0);
++                        destination.Add(lowered);
++                        continue;
++                    }
+                     var definition = child as FunctionDefineStatement;
+                     if (isModule && RawDeclaration(child) == null && (definition == null || definition.NativeAccess != AccessModifier.Public))
+                         throw new CompilerException("Native: imported STL modules may contain only imports, raw layouts and public functions.", 0);
+@@ -861,7 +877,8 @@ namespace STL.Compiler.Native
+                 var names = new HashSet<string>(StringComparer.Ordinal);
+                 foreach (string parameter in definition.NativeParameters)
+                 {
+-                    if (parameter == "pi" || parameter == "e" || parameter == "zero" || !names.Add(parameter))
++                    if (parameter == "pi" || parameter == "e" || parameter == "zero" ||
++                        staticLambdaNames.Contains(parameter) || !names.Add(parameter))
+                         throw new CompilerException("Native: invalid or duplicate parameter '" + parameter + "'.", 0);
+                 }
+                 functions.Add(name, definition);
+@@ -1291,6 +1308,8 @@ namespace STL.Compiler.Native
+             var assignment = statement as AssigmentStatement;
+             if (assignment != null)
+             {
++                if (staticLambdaNames.Contains(assignment.NativeVariable))
++                    throw new CompilerException("Native: static lambda '" + assignment.NativeVariable + "' cannot be reassigned.", 0);
+                 ValueKind? next = InferExpression(assignment.NativeExpression, locals);
+                 ValueKind? previous;
+                 if (!SizedTypes.AllowsTypeChange(assignment.NativeExpression) &&
+@@ -1381,6 +1400,8 @@ namespace STL.Compiler.Native
+ 
+         private ValueKind? InferExpression(Expression expression, Dictionary<string, ValueKind?> locals)
+         {
++            if (expression is LambdaExpression)
++                throw new CompilerException("Native: only top-level named lambda bindings are supported; runtime lambdas and closures require the interpreter.", 0);
+             var explicitInteger = expression as ExplicitTypeExpression;
+             if (explicitInteger != null)
+             {
+@@ -1410,6 +1431,8 @@ namespace STL.Compiler.Native
+             if (variable != null)
+             {
+                 ValueKind? kind;
++                if (staticLambdaNames.Contains(variable.NativeName))
++                    throw new CompilerException("Native: static lambda '" + variable.NativeName + "' is callable only by name; function values require the interpreter.", 0);
+                 if (!locals.TryGetValue(variable.NativeName, out kind))
+                     throw new CompilerException("Native: variable '" + variable.NativeName + "' is not definitely assigned.", 0);
+                 return kind;
+diff --git a/STL/Expressions/FunctionalExpression.cs b/STL/Expressions/FunctionalExpression.cs
+index b1e8911..3585e64 100644
+--- a/STL/Expressions/FunctionalExpression.cs
++++ b/STL/Expressions/FunctionalExpression.cs
+@@ -42,6 +42,8 @@ namespace STL.Expressions
+             }
+             Value foreignValue;
+             if (STL.Compiler.Native.ForeignInterpreter.TryInvoke(name, values, out foreignValue, this)) return foreignValue;
++            LambdaValue lambda = Variables.FindLambda(name);
++            if (lambda != null) return lambda.Execute(values);
+             Function function = Functions.Get(name);
+             if (function is ArrayFunction && size > 1 && arguments[0] is ExplicitTypeExpression)
+                 return ArrayValue.FromTypedInitializers(values);
+diff --git a/STL/Expressions/LambdaExpression.cs b/STL/Expressions/LambdaExpression.cs
+new file mode 100644
+index 0000000..60ed678
+--- /dev/null
++++ b/STL/Expressions/LambdaExpression.cs
+@@ -0,0 +1,25 @@
++using System.Collections.Generic;
++using STL.LIb;
++using STL.Statements;
++
++namespace STL.Expressions
++{
++    internal sealed class LambdaExpression : Expression
++    {
++        private readonly List<string> parameters;
++        internal IList<string> Parameters { get { return parameters.AsReadOnly(); } }
++        internal Statement Body { get; private set; }
++
++        internal LambdaExpression(List<string> parameters, Statement body)
++        {
++            this.parameters = new List<string>(parameters);
++            Body = body;
++        }
++
++        public Value Eval()
++        {
++            return new LambdaValue(parameters, Body,
++                Variables.CaptureLambdaScopes(), AccessControl.CurrentFile);
++        }
++    }
++}
+diff --git a/STL/LIb/LambdaValue.cs b/STL/LIb/LambdaValue.cs
+new file mode 100644
+index 0000000..6e8c21d
+--- /dev/null
++++ b/STL/LIb/LambdaValue.cs
+@@ -0,0 +1,66 @@
++using System.Collections.Generic;
++using STL.Parser;
++using STL.Statements;
++
++namespace STL.LIb
++{
++    // A first-class callable. Captured variables share their original lexical
++    // frame; arguments and newly created locals belong to each invocation.
++    internal sealed class LambdaValue : Value, Function
++    {
++        private readonly List<string> parameters;
++        private readonly Statement body;
++        private readonly Dictionary<string, Value>[] captured;
++        private readonly string sourceFile;
++
++        internal LambdaValue(List<string> parameters, Statement body,
++            Dictionary<string, Value>[] captured, string sourceFile)
++        {
++            this.parameters = new List<string>(parameters);
++            this.body = body;
++            this.captured = captured;
++            this.sourceFile = sourceFile;
++        }
++
++        public Value Execute(Value[] args)
++        {
++            if (args.Length != parameters.Count)
++                throw new StlException(StlErrorKind.Runtime,
++                    "Lambda expects " + parameters.Count + " argument(s), received " + args.Length + ".");
++            return Variables.RunLambda(captured, sourceFile, () =>
++            {
++                for (int i = 0; i < args.Length; i++)
++                    Variables.BindParameter(parameters[i], args[i]);
++                try
++                {
++                    body.Execute();
++                    return new DoubleValue(0);
++                }
++                catch (ReturnStatement returned) { return returned.GetResult(); }
++                catch (BreakStatement)
++                {
++                    throw new StlException(StlErrorKind.Runtime, "break cannot leave a lambda.");
++                }
++                catch (ContinueStatement)
++                {
++                    throw new StlException(StlErrorKind.Runtime, "continue cannot leave a lambda.");
++                }
++            });
++        }
++
++        private static StlException ConversionError()
++        {
++            return new StlException(StlErrorKind.Runtime, "A lambda is a callable value, not a number, boolean, array or structure.");
++        }
++
++        public bool ToBool() { throw ConversionError(); }
++        public byte ToByte() { throw ConversionError(); }
++        public short ToShort() { throw ConversionError(); }
++        public int ToInt() { throw ConversionError(); }
++        public long ToLong() { throw ConversionError(); }
++        public double ToDouble() { throw ConversionError(); }
++        public ArrayValue ToArray() { throw ConversionError(); }
++        public StructValue ToStruct() { throw ConversionError(); }
++        public override string ToString() { return "<lambda>"; }
++    }
++}
+diff --git a/STL/LIb/Variables.cs b/STL/LIb/Variables.cs
+index 0fd7b75..5ef4108 100644
+--- a/STL/LIb/Variables.cs
++++ b/STL/LIb/Variables.cs
+@@ -58,7 +58,48 @@ namespace STL.LIb
+             
+         };
+ 
+-        private static readonly Stack<Dictionary<string, Value>> scopes = new Stack<Dictionary<string, Value>>();
++        private static Stack<Dictionary<string, Value>> scopes = new Stack<Dictionary<string, Value>>();
++
++        // Retain lexical frames (not their caller's future frames). The managed
++        // runtime keeps them alive even after the defining function returns.
++        internal static Dictionary<string, Value>[] CaptureLambdaScopes()
++        {
++            if (InNumericWorker)
++                throw new StlException(StlErrorKind.Runtime, "Lambdas are not supported inside numeric workers.");
++            return scopes.ToArray();
++        }
++
++        internal static Value RunLambda(Dictionary<string, Value>[] captured,
++            string sourceFile, Func<Value> execute)
++        {
++            if (InNumericWorker)
++                throw new StlException(StlErrorKind.Runtime, "Lambdas are not supported inside numeric workers.");
++            var previous = scopes;
++            string previousFile = AccessControl.CurrentFile;
++            var lexical = new Stack<Dictionary<string, Value>>();
++            for (int i = captured.Length - 1; i >= 0; i--)
++                lexical.Push(captured[i]);
++            lexical.Push(new Dictionary<string, Value>());
++            scopes = lexical;
++            AccessControl.CurrentFile = sourceFile;
++            try { return execute(); }
++            finally
++            {
++                scopes = previous;
++                AccessControl.CurrentFile = previousFile;
++            }
++        }
++
++        internal static LambdaValue FindLambda(string name)
++        {
++            if (InNumericWorker) return null;
++            var scope = FindScope(name);
++            if (scope == null) return null;
++            var lambda = scope[name] as LambdaValue;
++            if (lambda != null && scope == variables)
++                AccessControl.EnsureAccessible("variable", name);
++            return lambda;
++        }
+ 
+         // The interpreter executes parallel workers serially. A worker gets
+         // its own numeric locals and cannot see or modify the caller's scope.
+@@ -133,7 +174,8 @@ namespace STL.LIb
+             return scope[name];
+         }
+ 
+-        public static void Set(string name, Value value, bool explicitTypeChange = false)
++        public static void Set(string name, Value value, bool explicitTypeChange = false,
++            AccessModifier accessModifier = AccessModifier.Private)
+         {
+             if (InNumericWorker)
+             {
+@@ -156,7 +198,7 @@ namespace STL.LIb
+                 scopes.Peek().Add(name, value);
+             else
+             {
+-                AccessControl.Declare("variable", name, AccessModifier.Private);
++                AccessControl.Declare("variable", name, accessModifier);
+                 variables.Add(name, value);
+             }
+         }
+diff --git a/STL/Parser/Lexer.cs b/STL/Parser/Lexer.cs
+index 4c8d278..bed6641 100644
+--- a/STL/Parser/Lexer.cs
++++ b/STL/Parser/Lexer.cs
+@@ -41,6 +41,7 @@ namespace STL.Parser
+                 {"[", TokenType.LBracket },
+                 {"]", TokenType.RBracket },
+                 {"=", TokenType.EQ },
++                {"=>", TokenType.Arrow },
+                 {"<", TokenType.LT },
+                 {">", TokenType.GT },
+                 {",", TokenType.Comma },
+diff --git a/STL/Parser/Parser.cs b/STL/Parser/Parser.cs
+index 26c81d9..08d3b83 100644
+--- a/STL/Parser/Parser.cs
++++ b/STL/Parser/Parser.cs
+@@ -764,6 +764,7 @@ namespace STL.Parser
+ 
+         private Expression Unary()
+         {
++            if (IsLambdaStart()) return ParseLambda();
+             if (LookMatch(0, TokenType.Word) && SizedTypes.IsTypeName(Get(0).GetText()))
+             {
+                 string type = Consume(TokenType.Word).GetText();
+@@ -793,6 +794,38 @@ namespace STL.Parser
+             return Primary();
+         }
+         
++        // A parenthesized word list is a lambda only when followed by =>.
++        // Ordinary grouping and space-separated function arguments are unchanged.
++        private bool IsLambdaStart()
++        {
++            if (LookMatch(0, TokenType.Word) && LookMatch(1, TokenType.Arrow))
++                return true;
++            if (!Check(TokenType.LParen)) return false;
++            int offset = 1;
++            while (LookMatch(offset, TokenType.Word)) offset++;
++            return LookMatch(offset, TokenType.RParen) && LookMatch(offset + 1, TokenType.Arrow);
++        }
++
++        private Expression ParseLambda()
++        {
++            var parameters = new List<string>();
++            var names = new HashSet<string>(StringComparer.Ordinal);
++            bool parenthesized = Match(TokenType.LParen);
++            while (!parenthesized || !Check(TokenType.RParen))
++            {
++                string name = Consume(TokenType.Word).GetText();
++                if (SizedTypes.IsTypeName(name) || !names.Add(name))
++                    throw new StlException(StlErrorKind.Syntax,
++                        "Invalid or duplicate lambda parameter '" + name + "'.", sourceFile, pos);
++                parameters.Add(name);
++                if (!parenthesized) break;
++            }
++            if (parenthesized) Consume(TokenType.RParen);
++            Consume(TokenType.Arrow);
++            Statement body = Check(TokenType.LBrace) ? Block() : new ReturnStatement(Expression());
++            return new LambdaExpression(parameters, body);
++        }
++
+         private Expression Primary()
+         {
+             if (Check(TokenType.Colon)) return new FunctionalExpression(DirectRegisterName());
+@@ -814,7 +847,7 @@ namespace STL.Parser
+             else if (Match(TokenType.LParen))
+             {
+                 Expression expression = Expression();
+-                Match(TokenType.RParen);
++                Consume(TokenType.RParen);
+                 return expression;
+             }
+             else if (LookMatch(0, TokenType.Word) && LookMatch(1, TokenType.LBracket))
+diff --git a/STL/Parser/TokenType.cs b/STL/Parser/TokenType.cs
+index a6d3ea0..72b3de9 100644
+--- a/STL/Parser/TokenType.cs
++++ b/STL/Parser/TokenType.cs
+@@ -70,6 +70,7 @@
+         CARETEQ,
+         LTLTEQ,
+         GTGTEQ,
++        Arrow,
+         EOF
+     }
+ }
+diff --git a/STL/STL.csproj b/STL/STL.csproj
+index 218014c..43eaefa 100644
+--- a/STL/STL.csproj
++++ b/STL/STL.csproj
+@@ -159,6 +159,8 @@
+     <Compile Include="Compiler\Native\X64Emitter.cs" />
+     <Compile Include="Compiler\Native\PeWriter.cs" />
+     <Compile Include="Expressions\ExplicitTypeExpression.cs" />
++    <Compile Include="Expressions\LambdaExpression.cs" />
++    <Compile Include="LIb\LambdaValue.cs" />
+     <AdditionalFiles Include="ExternalLibrary\STD.cs">
+       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
+     </AdditionalFiles>
+diff --git a/STL/Statements/AssigmentStatement.cs b/STL/Statements/AssigmentStatement.cs
+index 0627c55..ad6e3a3 100644
+--- a/STL/Statements/AssigmentStatement.cs
++++ b/STL/Statements/AssigmentStatement.cs
+@@ -11,6 +11,7 @@ namespace STL.Statements
+ 
+         internal string NativeVariable { get { return variable; } }
+         internal Expression NativeExpression { get { return expression; } }
++        internal AccessModifier NativeAccess { get { return accessModifier; } }
+ 
+         public AssigmentStatement(string variable, Expression expression, AccessModifier accessModifier = AccessModifier.Private)
+         {
+@@ -22,9 +23,9 @@ namespace STL.Statements
+         public void Execute()
+         {
+             Value result = expression.Eval();
+-            if (!Variables.InNumericWorker && !Variables.IsExists(variable))
+-                AccessControl.Declare("variable", variable, accessModifier);
+-            Variables.Set(variable, result, SizedTypes.AllowsTypeChange(expression));
++            // Declare access only when Set creates a global binding.
++            // Otherwise its previous private default overwrites public exports.
++            Variables.Set(variable, result, SizedTypes.AllowsTypeChange(expression), accessModifier);
+         }
+     }
+ }
+diff --git a/docs/lambda-expressions.md b/docs/lambda-expressions.md
+new file mode 100644
+index 0000000..8daaf83
+--- /dev/null
++++ b/docs/lambda-expressions.md
+@@ -0,0 +1,88 @@
++# Лямбда-вирази в STL
++
++Лямбда — анонімна функція, яку можна створити за допомогою оператора `=>`.
++Параметри відокремлюються пробілами, а крапки з комою не потрібні.
++
++```stl
++square = x => x * x
++add = (a b) => a + b
++answer = () => 42
++
++writeln square(5)
++writeln add(10 20)
++writeln answer()
++```
++
++Один параметр можна записувати як `x` або `(x)`. Нуль або кілька
++параметрів записуються в дужках. Вираз після стрілки повертається
++автоматично. Для кількох інструкцій використовується блок та `return`:
++
++```stl
++maxValue = (a b) => {
++    if a > b { return a }
++    return b
++}
++
++writeln maxValue(5 9)
++```
++
++Як і звичайна функція STL, блок без виконаного `return` повертає 0.
++Типи параметрів визначаються фактичними аргументами; префікси типів
++всередині тіла працюють за звичайними правилами STL.
++
++## Інтерпретатор: функції як значення та замикання
++
++```stl
++function apply(callback value) {
++    return callback(value)
++}
++
++writeln apply((x) => x * 2 10)
++
++function makeAdder(offset) {
++    return (x) => x + offset
++}
++
++addFive = makeAdder(5)
++writeln addFive(7)
++```
++
++Лямбду можна передати як аргумент, повернути з функції, зберегти у
++звичайній змінній або масиві та викликати за ім'ям змінної.
++Захоплені локальні змінні зберігаються за посиланням на своє початкове
++оточення, навіть після виходу з функції. Глобальні змінні читаються
++за чинними значеннями та правилами доступу STL. Параметри лямбди
++затіняють однойменні захоплені змінні. Окремі виклики мають новий
++кадр параметрів і локальних змінних. Лямбди не зчитують локальні змінні
++стороннього викликача.
++
++Виклик лямбди, що лежить у змінній, має пріоритет над звичайною
++однойменною функцією (крім зарезервованих машинних операцій та FFI).
++Лямбди не можуть використовуватись як числові значення або умови.
++Вони не є нативними вказівниками функцій. Робітники `parallelPair`,
++`parallelMap` та FFI-callback наразі очікують звичайні функції STL.
++
++## Нативний компілятор x64: перший етап
++
++Підтримується статичне оголошення `name = (params) => expression`
++або блочний варіант на верхньому рівні. Воно компілюється як звичайна
++іменована функція без виділення об'єкта замикання. Для імпорту з іншого
++модуля потрібний `public`.
++
++Нативне оголошення не можна перевизначити, передати як звичайне
++значення чи присвоїти іншій змінній. Доступ до довільних локальних
++змінних зовнішнього оточення, анонімні функції в аргументах, повернення
++лямбд та динамічні виклики за значенням потребують інтерпретатора.
++Інші обмеження нативних функцій діють без змін.
++
++## Тестування
++
++Після збирання STL у Windows:
++
++```powershell
++powershell -ExecutionPolicy Bypass -File tests/LambdaSmoke.ps1 -AssemblyPath STL/bin/x64/Release/STL.exe
++```
++
++Тест охоплює обидва режими, точне передавання uint64, замикання,
++затінення параметрів, передачу лямбди іншій функції та діагностику
++непідтримуваних конструкцій.
+diff --git a/tests/InterpreterLambdas.expected.txt b/tests/InterpreterLambdas.expected.txt
+new file mode 100644
+index 0000000..0063100
+--- /dev/null
++++ b/tests/InterpreterLambdas.expected.txt
+@@ -0,0 +1,15 @@
++12
++25
++8
++13
++7
++1
++2
++11
++3
++12
++9
++105
++12
++8
++9
+diff --git a/tests/InterpreterLambdas.stl b/tests/InterpreterLambdas.stl
+new file mode 100644
+index 0000000..ab3e4fe
+--- /dev/null
++++ b/tests/InterpreterLambdas.stl
+@@ -0,0 +1,57 @@
++function apply(callback value) {
++    return callback(value)
++}
++function makeAdder(offset) {
++    return x => x + offset
++}
++function makeCounter(start) {
++    counter = start
++    return () => {
++        counter++
++        return counter
++    }
++}
++
++doubleIt = (x) => x + x
++alias = doubleIt
++writeln apply(alias 6)
++writeln apply((x) => x * x 5)
++
++addFive = makeAdder(5)
++addTen = makeAdder(10)
++writeln addFive(3)
++writeln addTen(3)
++function caller(offset) {
++    return addFive(2)
++}
++writeln caller(100)
++
++first = makeCounter(0)
++second = makeCounter(10)
++writeln first()
++writeln first()
++writeln second()
++writeln first()
++
++base = 2
++scale = x => x * base
++base = 3
++writeln scale(4)
++
++curried = x => y => x + y
++plusTwo = curried(2)
++writeln plusTwo(7)
++
++function shadowTest(value) {
++    callback = value => value + 1
++    result = callback(4)
++    return value + result
++}
++writeln shadowTest(100)
++doubleIt = (x) => x * 3
++writeln doubleIt(4)
++writeln alias(4)
++
++functions = newArray(alias doubleIt)
++selected = arrGet(functions 1)
++writeln selected(3)
+diff --git a/tests/LambdaSmoke.ps1 b/tests/LambdaSmoke.ps1
+new file mode 100644
+index 0000000..b1bfb04
+--- /dev/null
++++ b/tests/LambdaSmoke.ps1
+@@ -0,0 +1,109 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$serviceType = $assembly.GetType('STL.Editor.StlExecutionService', $true)
++$service = [Activator]::CreateInstance($serviceType, $true)
++$execute = $serviceType.GetMethod('Execute')
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-lambda-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++
++function Normalize([string]$text) { return ($text -replace "`r`n", "`n").TrimEnd([char]10) }
++
++function Test-Interpreter([string]$source, [string]$expected) {
++    $result = $execute.Invoke($service, [object[]]@($source, $root, '<main>', $false))
++    $failure = $result.GetType().GetProperty('Error').GetValue($result, $null)
++    $output = $result.GetType().GetProperty('Output').GetValue($result, $null)
++    if ($null -ne $failure) { throw ('Interpreter failed: ' + $failure) }
++    if ((Normalize $output) -cne $expected) {
++        throw "Interpreter expected '$expected', got '$output'"
++    }
++}
++
++function Reject-Interpreter([string]$source, [string]$diagnostic) {
++    $result = $execute.Invoke($service, [object[]]@($source, $root, '<main>', $false))
++    $failure = $result.GetType().GetProperty('Error').GetValue($result, $null)
++    if ($null -eq $failure -or !$failure.Message.Contains($diagnostic)) {
++        throw "Expected interpreter error '$diagnostic' for '$source', got '$failure'"
++    }
++}
++
++function Test-Native([string]$source, [string]$expected) {
++    $exe = Join-Path $root 'lambda.exe'
++    $compile.Invoke($null, [object[]]@($source, $exe, $root, $null)) | Out-Null
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(10000)) { throw 'Native lambda timed out.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timed out.' }
++        if ($p.ExitCode -ne 0 -or (Normalize $out.Result) -cne $expected) {
++            throw "Native expected '$expected', got '$($out.Result)' (exit=$($p.ExitCode), stderr=$($err.Result))"
++        }
++    }
++    finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++function Reject-Native([string]$source, [string]$diagnostic) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $rejected = $false
++    try { $compile.Invoke($null, [object[]]@($source, $exe, $root, $null)) | Out-Null }
++    catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException' -or !$e.Message.Contains($diagnostic)) { throw }
++        $rejected = $true
++    }
++    if (!$rejected -or (Test-Path -LiteralPath $exe)) { throw "Expected compiler error '$diagnostic' for '$source'" }
++}
++
++try {
++    $shared = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'NativeLambdas.stl')
++    $sharedExpected = Normalize (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'NativeLambdas.expected.txt'))
++    Test-Interpreter $shared $sharedExpected
++    Test-Native $shared $sharedExpected
++
++    $closures = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'InterpreterLambdas.stl')
++    $closuresExpected = Normalize (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'InterpreterLambdas.expected.txt'))
++    Test-Interpreter $closures $closuresExpected
++
++    [IO.File]::WriteAllText((Join-Path $root 'lambdaModule.stl'), 'public addOne = x => x + 1')
++    Test-Interpreter 'import stl lambdaModule writeln addOne(5)' '6'
++    Test-Native 'import stl lambdaModule writeln addOne(5)' '6'
++    [IO.File]::WriteAllText((Join-Path $root 'closureModule.stl'), 'secret = 12 public getSecret = () => secret')
++    Test-Interpreter 'import stl closureModule writeln getSecret()' '12'
++    Reject-Interpreter 'import stl closureModule writeln secret' 'Access denied'
++
++    Reject-Interpreter 'f = (x x) => x' 'duplicate lambda parameter'
++    Reject-Interpreter 'f = (x) => x writeln f()' 'Lambda expects 1 argument'
++    Reject-Interpreter 'f = () => 1 writeln f(1)' 'Lambda expects 0 argument'
++    Reject-Interpreter 'f = (x) => (x + 1' 'Expected RParen'
++    Reject-Interpreter 'f = () => { break } f()' 'break cannot leave a lambda'
++    Reject-Interpreter 'f = () => 1 writeln f + 2' 'A lambda is a callable value'
++    Reject-Interpreter 'f = () => missing function caller(missing) return f() writeln caller(8)' "Variable 'missing' does not exist"
++    Test-Interpreter 'f = () => 3 writeln f()' '3'
++
++    Reject-Native 'f = (x) => x f = (a) => a writeln f(1)' 'duplicate lambda binding'
++    Reject-Native 'f = (x) => x f = 1 writeln f(1)' 'cannot be reassigned'
++    Reject-Native 'f = (x) => x alias = f' 'callable only by name'
++    Reject-Native 'function make(x) return y => x + y writeln make(1)' 'runtime lambdas and closures'
++    Reject-Native 'n = 2 f = (x) => n + x writeln f(1)' "variable 'n' is not definitely assigned"
++    Reject-Native 'f = (x) => x writeln f()' 'incorrect argument count'
++    Write-Host 'PASS: lambda syntax, native static calls, first-class values, lexical closures and diagnostics.'
++}
++finally { Remove-Item -LiteralPath $root -Recurse -Force }
+diff --git a/tests/NativeLambdas.expected.txt b/tests/NativeLambdas.expected.txt
+new file mode 100644
+index 0000000..aca1a0a
+--- /dev/null
++++ b/tests/NativeLambdas.expected.txt
+@@ -0,0 +1,7 @@
++49
++30
++42
++8
++9
++9007199254740993
++20
+diff --git a/tests/NativeLambdas.stl b/tests/NativeLambdas.stl
+new file mode 100644
+index 0000000..85bbeea
+--- /dev/null
++++ b/tests/NativeLambdas.stl
+@@ -0,0 +1,16 @@
++square = x => x * x
++add = (a b) => a + b
++answer = () => 42
++choose = (a b) => {
++    if a > b { return a }
++    return b
++}
++identity = (value) => value
++
++writeln square(7)
++writeln add(10 20)
++writeln answer()
++writeln choose(8 3)
++writeln choose(2 9)
++writeln identity(uint64 9007199254740993)
++writeln (2 + 3) * 4
+diff --git a/tests/RunNativeValidation.ps1 b/tests/RunNativeValidation.ps1
+index 298c27b..c496e3e 100644
+--- a/tests/RunNativeValidation.ps1
++++ b/tests/RunNativeValidation.ps1
+@@ -56,6 +56,7 @@ function Invoke-Suite([string]$name,[string]$script,[string]$extra,[ValidateSet(
+ $results = @()
+ try {
+     $results += Invoke-Suite 'native' (Join-Path $PSScriptRoot 'NativeCompilerSmoke.ps1') ''
++    $results += Invoke-Suite 'lambda' (Join-Path $PSScriptRoot 'LambdaSmoke.ps1') ''
+     $results += Invoke-Suite 'machine' (Join-Path $PSScriptRoot 'NativeMachineSmoke.ps1') ''
+     $results += Invoke-Suite 'editor-worker' (Join-Path $PSScriptRoot 'EditorWorkerSmoke.ps1') '' 'Exe'
+     $results += Invoke-Suite 'no-emulated-lowlevel' (Join-Path $PSScriptRoot 'NoEmulatedLowLevelSmoke.ps1') '' 'Exe'

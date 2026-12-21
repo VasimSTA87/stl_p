@@ -1,0 +1,1566 @@
+diff --git a/ROADMAP.md b/ROADMAP.md
+index d66af56..bb513eb 100644
+--- a/ROADMAP.md
++++ b/ROADMAP.md
+@@ -105,3 +105,15 @@
+   послідовностей і Linux ABI mirror з локальними IPv6/dual-stack сокетами.
+   TLS/DTLS, multicast, асинхронне DNS, IOCP та повна перевірка Windows
+   залишаються у плані.
++
++## HTTPS (0.3, патч 25)
++- Додано 15 функцій Native x64: HTTPS через WinHTTP, GET/POST та інші
++  методи, запит/відповідь, тайм-аути, заголовки, HTTP-статус і
++  потокове читання бінарних даних у перевірені ручні буфери.
++- TLS 1.2/1.3 із системною перевіркою сертифікатів і перевіркою відкликання,
++  без автоматичних переходів, cookie, автентифікації чи проксі.
++  Окремі 32 токени запитів і автоматичне очищення WinHTTP.
++- Windows smoke-тест, необов'язковий онлайн-тест і незалежний Win64 ABI
++  mirror. Потрібна перевірка Windows після звичайного збирання.
++  Сирі TLS/DTLS-сокети, multicast, асинхронне DNS, IOCP та потокобезпечний
++  мережевий доступ залишаються у плані; етап 0.3 не завершено.
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 4637fb8..65bc15a 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -339,9 +339,52 @@ namespace STL.Compiler.Native
+ 
+         private readonly Dictionary<string, X64Emitter.Label> threadEntries =
+             new Dictionary<string, X64Emitter.Label>(StringComparer.Ordinal);
+-        private bool threadApiUsed, threadLifecycleUsed, syncApiUsed, clockApiUsed, tcpApiUsed, tcpPollUsed, tcpResolveUsed, udpApiUsed, ipv6TextUsed, ipv6ResolveUsed;
++        private bool threadApiUsed, threadLifecycleUsed, syncApiUsed, clockApiUsed, tcpApiUsed, tcpPollUsed, tcpResolveUsed, udpApiUsed, ipv6TextUsed, ipv6ResolveUsed, httpsUsed;
+         private readonly Dictionary<string, ForeignSignature> tcpImports = new Dictionary<string, ForeignSignature>(StringComparer.Ordinal);
+ 
++        private readonly Dictionary<string, ForeignSignature> httpsImports = new Dictionary<string, ForeignSignature>(StringComparer.Ordinal);
++
++        private static bool IsHttpsIntrinsic(string name)
++        {
++            switch (name)
++            {
++                case "httpsOpen": case "httpsSetTimeouts": case "httpsAddHeader":
++                case "httpsSend": case "httpsStatus": case "httpsRead": case "httpsAvailable":
++                case "httpsHeadersSize": case "httpsHeaderSize": case "httpsHeaders": case "httpsHeader":
++                case "httpsClose": case "httpsCount": case "httpsCloseAll": case "httpsError": return true;
++                default: return false;
++            }
++        }
++
++        private static ValueKind HttpsResultKind(string name, int count)
++        {
++            int arity = name == "httpsSetTimeouts" ? 5 :
++                name == "httpsOpen" || name == "httpsHeader" ? 4 :
++                name == "httpsSend" || name == "httpsRead" || name == "httpsHeaders" ? 3 :
++                name == "httpsAddHeader" || name == "httpsHeaderSize" ? 2 :
++                name == "httpsCount" || name == "httpsCloseAll" || name == "httpsError" ? 0 : 1;
++            if (count != arity) throw BuiltinArity(name, arity);
++            switch (name)
++            {
++                case "httpsOpen": case "httpsCount": case "httpsCloseAll": return ValueKind.uint64;
++                case "httpsStatus": return ValueKind.int32;
++                case "httpsError": return ValueKind.uint32;
++                case "httpsRead": case "httpsAvailable": case "httpsHeadersSize": case "httpsHeaderSize":
++                case "httpsHeaders": case "httpsHeader": return ValueKind.int64;
++                default: return ValueKind.uint1;
++            }
++        }
++
++        private void PrepareHttpsImports()
++        {
++            if (!httpsUsed) return;
++            foreach (string export in new[] { "WinHttpOpen", "WinHttpConnect", "WinHttpOpenRequest",
++                "WinHttpSetOption", "WinHttpSetTimeouts", "WinHttpAddRequestHeaders",
++                "WinHttpSendRequest", "WinHttpWriteData", "WinHttpReceiveResponse", "WinHttpQueryHeaders",
++                "WinHttpQueryDataAvailable", "WinHttpReadData", "WinHttpCloseHandle" })
++                httpsImports.Add(export, ThreadImport("winhttp.dll", export));
++        }
++
+         private static bool IsTcpIntrinsic(string name)
+         {
+             switch (name)
+@@ -568,7 +611,7 @@ namespace STL.Compiler.Native
+ 
+         private void PrepareThreadImports()
+         {
+-            if (threadApiUsed || syncApiUsed || tcpApiUsed)
++            if (threadApiUsed || syncApiUsed || tcpApiUsed || httpsUsed)
+                 threadGetId = ThreadImport("kernel32.dll", "GetCurrentThreadId");
+             if (threadApiUsed) threadSleep = ThreadImport("kernel32.dll", "Sleep");
+             if (threadLifecycleUsed) threadCreate = ThreadImport("kernel32.dll", "CreateThread");
+@@ -878,8 +921,9 @@ namespace STL.Compiler.Native
+             PrepareParallelImports();
+             PrepareThreadImports();
+             PrepareTcpImports();
++            PrepareHttpsImports();
+             var foreignImports = emitter.PrepareForeignImports(foreignOrder);
+-            if (threadLifecycleUsed || syncApiUsed || tcpApiUsed) emitter.InitializeNativeThreads(threadGetId);
++            if (threadLifecycleUsed || syncApiUsed || tcpApiUsed || httpsUsed) emitter.InitializeNativeThreads(threadGetId);
+             if (tcpApiUsed) emitter.InitializeTcp(tcpImports["WSAStartup"]);
+             foreach (Statement child in root.NativeStatements)
+                 if (!(child is FunctionDefineStatement)) EmitStatement(child);
+@@ -887,6 +931,7 @@ namespace STL.Compiler.Native
+             // the STL process's normal main path. Errors still terminate.
+             if (threadLifecycleUsed) emitter.MachineThreadJoinAll(threadGetId);
+             if (syncApiUsed) emitter.MachineSyncCloseAll(threadGetId);
++            if (httpsUsed) emitter.MachineHttpsCloseAll(threadGetId);
+             if (tcpApiUsed)
+             {
+                 emitter.MachineTcpCloseAll(threadGetId, 0); // all socket kinds on shutdown
+@@ -927,6 +972,7 @@ namespace STL.Compiler.Native
+             }
+             if (threadLifecycleUsed) emitter.EmitNativeThreadRuntime(threadWait, threadClose);
+             if (syncApiUsed) emitter.EmitSyncRuntime(threadClose);
++            if (httpsUsed) emitter.EmitHttpsRuntime(httpsImports["WinHttpCloseHandle"]);
+             if (tcpApiUsed) emitter.EmitTcpRuntime(tcpImports["closesocket"], tcpImports["WSAGetLastError"]);
+             if (tcpPollUsed) emitter.EmitTcpPollRuntime(tcpImports["select"], tcpImports["__WSAFDIsSet"], tcpImports["WSAGetLastError"]);
+             if (tcpResolveUsed) emitter.EmitTcpResolveRuntime(tcpImports["GetAddrInfoW"], tcpImports["FreeAddrInfoW"]);
+@@ -1482,6 +1528,11 @@ namespace STL.Compiler.Native
+                     syncApiUsed = true;
+                     return SyncResultKind(call.NativeName, args.Count);
+                 }
++                if (IsHttpsIntrinsic(call.NativeName))
++                {
++                    httpsUsed = true;
++                    return HttpsResultKind(call.NativeName, args.Count);
++                }
+                 if (IsIpv6Intrinsic(call.NativeName))
+                 {
+                     tcpApiUsed = true;
+@@ -2353,7 +2404,7 @@ namespace STL.Compiler.Native
+         {
+             if (name.StartsWith(":", StringComparison.Ordinal) || IsArrayMemoryIntrinsic(name) ||
+                 IsRawStructureIntrinsic(name) || IsThreadIntrinsic(name) || IsSyncIntrinsic(name) ||
+-                IsClockIntrinsic(name) || IsTcpIntrinsic(name) || IsUdpIntrinsic(name) || IsIpv6Intrinsic(name)) return true;
++                IsClockIntrinsic(name) || IsTcpIntrinsic(name) || IsUdpIntrinsic(name) || IsIpv6Intrinsic(name) || IsHttpsIntrinsic(name)) return true;
+             bool store, bigEndian; ValueKind kind;
+             if (TryMemoryAccess(name, out store, out kind, out bigEndian)) return true;
+             string operation; int width, arity;
+@@ -2439,6 +2490,73 @@ namespace STL.Compiler.Native
+             int slot = emitter.NewSlot(); emitter.StoreSlot(slot); return slot;
+         }
+ 
++        private int EmitHttpsString(Expression argument, string name)
++        {
++            if (EmitExpression(argument) != ValueKind.String)
++                throw new CompilerException("Native: " + name + " requires a string.", 0);
++            return emitter.PrepareForeignArgument(ForeignKind.Utf16);
++        }
++
++        private ValueKind EmitHttpsIntrinsic(FunctionalExpression call)
++        {
++            string name = call.NativeName;
++            var args = call.NativeArguments;
++            ValueKind result = HttpsResultKind(name, args.Count);
++            if (name == "httpsOpen")
++            {
++                int host = EmitHttpsString(args[0], name);
++                int port = EmitSocketWord(args[1], ValueKind.uint16, name);
++                int method = EmitHttpsString(args[2], name);
++                int path = EmitHttpsString(args[3], name);
++                emitter.MachineHttpsOpen(host, port, method, path, threadGetId, httpsImports);
++            }
++            else if (name == "httpsError" || name == "httpsCount")
++                emitter.MachineHttpsStats(threadGetId, name == "httpsError");
++            else if (name == "httpsCloseAll") emitter.MachineHttpsCloseAll(threadGetId);
++            else
++            {
++                int token = EmitSocketWord(args[0], ValueKind.uint64, name);
++                if (name == "httpsClose") emitter.MachineHttpsClose(token, threadGetId);
++                else if (name == "httpsStatus") emitter.MachineHttpsStatus(token, threadGetId);
++                else if (name == "httpsAvailable")
++                    emitter.MachineHttpsAvailable(token, threadGetId, httpsImports["WinHttpQueryDataAvailable"]);
++                else if (name == "httpsAddHeader")
++                {
++                    int header = EmitHttpsString(args[1], name);
++                    emitter.MachineHttpsAddHeader(token, header, threadGetId, httpsImports["WinHttpAddRequestHeaders"]);
++                }
++                else if (name == "httpsSetTimeouts")
++                {
++                    int[] timeouts = new int[4];
++                    for (int i = 0; i < timeouts.Length; i++)
++                        timeouts[i] = EmitSocketWord(args[i + 1], ValueKind.uint32, name);
++                    emitter.MachineHttpsTimeouts(token, timeouts, threadGetId, httpsImports["WinHttpSetTimeouts"]);
++                }
++                else if (name == "httpsSend" || name == "httpsRead")
++                {
++                    int buffer = EmitSocketWord(args[1], ValueKind.uint64, name);
++                    int count = EmitSocketWord(args[2], ValueKind.uint32, name);
++                    if (name == "httpsSend")
++                        emitter.MachineHttpsSend(token, buffer, count, threadGetId, httpsImports);
++                    else emitter.MachineHttpsRead(token, buffer, count, threadGetId, httpsImports["WinHttpReadData"]);
++                }
++                else
++                {
++                    bool custom = name == "httpsHeader" || name == "httpsHeaderSize";
++                    bool sizeOnly = name == "httpsHeadersSize" || name == "httpsHeaderSize";
++                    int header = custom ? EmitHttpsString(args[1], name) : -1;
++                    int buffer = -1, capacity = -1;
++                    if (!sizeOnly)
++                    {
++                        buffer = EmitSocketWord(args[custom ? 2 : 1], ValueKind.uint64, name);
++                        capacity = EmitSocketWord(args[custom ? 3 : 2], ValueKind.uint32, name);
++                    }
++                    emitter.MachineHttpsHeaders(token, header, buffer, capacity, threadGetId, httpsImports["WinHttpQueryHeaders"]);
++                }
++            }
++            return result;
++        }
++
+         private ValueKind EmitIpv6Intrinsic(FunctionalExpression call)
+         {
+             string name = call.NativeName;
+@@ -2778,6 +2896,7 @@ namespace STL.Compiler.Native
+             if (IsTcpIntrinsic(name)) return EmitTcpIntrinsic(call);
+             if (IsUdpIntrinsic(name)) return EmitUdpIntrinsic(call);
+             if (IsIpv6Intrinsic(name)) return EmitIpv6Intrinsic(call);
++            if (IsHttpsIntrinsic(name)) return EmitHttpsIntrinsic(call);
+             if (IsClockIntrinsic(name))
+             {
+                 if (args.Count != 0) throw BuiltinArity(name, 0);
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index d2a2181..46935ff 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -2674,7 +2674,7 @@ namespace STL.Compiler.Native
+             int registry = TcpRegistry();
+             Emit(0x48, 0x8B, 0x05); DataReference(registry);
+             Emit(0x48, 0xFF, 0xC0);
+-            CompareRaxConstant(0x3FFFFFFFFFFFFFFFUL);
++            CompareRaxConstant(0x1FFFFFFFFFFFFFFFUL);
+             RuntimeCheck(0x86, "tcp: token space exhausted");
+             Emit(0x48, 0x89, 0x05); DataReference(registry);
+             Emit(0x48, 0x0F, 0xBA, 0xE8, 0x3E, 0x48, 0x0F, 0xBA, 0xE8, 0x3F);
+@@ -3484,10 +3484,10 @@ namespace STL.Compiler.Native
+         public void EmitTcpRuntime(ForeignSignature close, ForeignSignature error)
+         {
+             int registry = TcpRegistry();
+-            // RCX=token; RAX=record or zero. Top two bits must be 11.
++            // RCX=token; RAX=record or zero. Top three bits must be 110.
+             Mark(tcpFind); BeginFrame(false);
+             var scan = new Label(); var found = new Label(); var miss = new Label();
+-            Emit(0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE8, 0x3E, 0x83, 0xF8, 0x03);
++            Emit(0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE8, 0x3D, 0x83, 0xF8, 0x06);
+             JumpCondition(0x85, miss);
+             Emit(0x48, 0x8D, 0x05); DataReference(registry + TcpHeaderSize);
+             Emit(0xBA); Int32(TcpCapacity);
+@@ -3551,6 +3551,529 @@ namespace STL.Compiler.Native
+             LoadSlot(closed); EndFrame(false);
+         }
+ 
++        // Synchronous, owner-only HTTPS requests. Each request owns one
++        // WinHTTP session, connection and request. No raw HINTERNET escapes.
++        // Header: sequence, live count, cached GetLastError DWORD, padding.
++        // Slot: token(0), session(8), connection(16), request(24),
++        // state DWORD(32): 1 open, 2 faulted/sending, 3 response, 4 EOF,
++        // 5 closing; HTTP status DWORD(36). Tokens have top three bits 111.
++        private const int HttpsCapacity = 32, HttpsSlotSize = 64, HttpsHeaderSize = 32;
++        private int httpsRegistry = -1;
++        private readonly Label httpsFind = new Label(), httpsRelease = new Label(),
++            httpsCloseSlot = new Label(), httpsCloseAll = new Label();
++
++        private int HttpsRegistry()
++        {
++            if (httpsRegistry < 0)
++                httpsRegistry = ReserveData(new byte[HttpsHeaderSize + HttpsCapacity * HttpsSlotSize], 16);
++            return httpsRegistry;
++        }
++
++        private void HttpsClearError()
++        {
++            Emit(0x31, 0xD2, 0x89, 0x15); DataReference(HttpsRegistry() + 16);
++        }
++
++        private void HttpsSaveError()
++        {
++            CallImport(PeWriter.GetLastErrorIat);
++            Emit(0x89, 0x05); DataReference(HttpsRegistry() + 16);
++        }
++
++        private void HttpsBoolResult()
++        {
++            var failed = new Label(); var done = new Label();
++            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
++            HttpsClearError(); LoadInteger(1); Jump(done);
++            Mark(failed); HttpsSaveError(); LoadInteger(0);
++            Mark(done);
++        }
++
++        private int HttpsFreeSlot()
++        {
++            Emit(0x48, 0x8D, 0x05); DataReference(HttpsRegistry() + HttpsHeaderSize);
++            Emit(0xBA); Int32(HttpsCapacity);
++            var scan = new Label(); var found = new Label();
++            Mark(scan);
++            Emit(0x48, 0x83, 0x38, 0); JumpCondition(0x84, found);
++            Emit(0x48, 0x83, 0xC0, HttpsSlotSize);
++            Emit(0xFF, 0xCA); JumpCondition(0x85, scan);
++            RuntimeFailure("https: limit of 32 live requests exceeded");
++            Mark(found); return SaveRax();
++        }
++
++        private void LoadHttpsRecord(int token, ForeignSignature owner)
++        {
++            CheckThreadOwner(owner);
++            LoadPointerRcx(token); CallRaw(httpsFind);
++            CheckRaxNonzero("https: invalid or closed token");
++        }
++
++        private void LoadHttpsRequest(int token, ForeignSignature owner, bool response)
++        {
++            LoadHttpsRecord(token, owner);
++            if (response)
++            {
++                Emit(0x83, 0x78, 0x20, 3);
++                var ready = new Label(); JumpCondition(0x84, ready);
++                Emit(0x83, 0x78, 0x20, 4);
++                RuntimeCheck(0x84, "https: response is not available");
++                Mark(ready);
++            }
++            else
++            {
++                Emit(0x83, 0x78, 0x20, 1);
++                RuntimeCheck(0x84, "https: request already sent or closing");
++            }
++            Emit(0x48, 0x8B, 0x48, 0x18); // request handle
++        }
++
++        private void CheckHttpsBuffer(int buffer, int count, bool allowEmpty, bool wide = false)
++        {
++            LoadSlot(count); ValueToRax();
++            CompareRaxConstant(2147483647UL);
++            RuntimeCheck(0x86, "https: length exceeds INT_MAX");
++            if (wide)
++            {
++                Emit(0x83, 0xF8, 2); RuntimeCheck(0x83, "https: header buffer must contain at least two bytes");
++                Emit(0xA8, 1); RuntimeCheck(0x84, "https: header buffer size must be even");
++            }
++            else if (!allowEmpty) CheckRaxNonzero("https: read length must be positive");
++            var empty = new Label();
++            if (allowEmpty)
++            {
++                Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, empty);
++            }
++            LoadSlot(count); MachineMemoryCheck(buffer, false);
++            Mark(empty);
++        }
++
++        // Host, method and path are UTF-16 strings borrowed from rooted
++        // native string conversion. Disallow control characters and require
++        // an origin-form path and plain host rather than an arbitrary URL.
++        private void CheckHttpsText(int slot, int kind)
++        {
++            LoadPointerRcx(slot);
++            Emit(0x66, 0x83, 0x39, 0); RuntimeCheck(0x85, "https: empty host, method or path");
++            if (kind == 2)
++            {
++                Emit(0x66, 0x83, 0x39, 0x2F); RuntimeCheck(0x84, "https: path must start with /");
++            }
++            var scan = new Label(); var done = new Label();
++            Mark(scan);
++            Emit(0x0F, 0xB7, 0x01, 0x85, 0xC0); JumpCondition(0x84, done);
++            if (kind == 1)
++            {
++                var letter = new Label();
++                Emit(0x83, 0xF8, 0x2D); JumpCondition(0x84, letter);
++                Emit(0x83, 0xF8, 0x41); RuntimeCheck(0x83, "https: method must use uppercase ASCII letters or hyphen");
++                Emit(0x83, 0xF8, 0x5A); RuntimeCheck(0x86, "https: method must use uppercase ASCII letters or hyphen");
++                Mark(letter);
++            }
++            else
++            {
++                Emit(0x83, 0xF8, kind == 0 ? (byte)33 : (byte)32);
++                RuntimeCheck(0x83, "https: control character in host or path");
++                Emit(0x83, 0xF8, 127); RuntimeCheck(0x85, "https: control character in host or path");
++                foreach (char c in kind == 0 ? "/\\@?#" : "#")
++                {
++                    Emit(0x83, 0xF8, (byte)c);
++                    RuntimeCheck(0x85, "https: host must be a plain name and path must not contain a fragment");
++                }
++            }
++            Emit(0x48, 0x83, 0xC1, 2); Jump(scan);
++            Mark(done);
++        }
++
++        // Single trusted header line. Reject framing and routing headers,
++        // CR/LF/control characters and ambiguous names before WinHTTP sees it.
++        private void CheckHttpsHeaderLine(int slot)
++        {
++            LoadPointerRcx(slot); Emit(0x31, 0xD2);
++            var scan = new Label(); var nameDone = new Label(); var allowed = new Label(); var alpha = new Label();
++            Mark(scan);
++            Emit(0x0F, 0xB7, 0x04, 0x51); // ax = UTF-16 name[rdx]
++            Emit(0x83, 0xF8, 0x3A); JumpCondition(0x84, nameDone);
++            Emit(0x83, 0xF8, 0x2D); JumpCondition(0x84, allowed);
++            Emit(0x83, 0xF8, 0x5F); JumpCondition(0x84, allowed);
++            Emit(0x83, 0xF8, 0x30); JumpCondition(0x82, alpha);
++            Emit(0x83, 0xF8, 0x39); JumpCondition(0x86, allowed);
++            Mark(alpha);
++            Emit(0x83, 0xC8, 0x20);
++            Emit(0x83, 0xF8, 0x61); RuntimeCheck(0x83, "https: invalid header name");
++            Emit(0x83, 0xF8, 0x7A); RuntimeCheck(0x86, "https: invalid header name");
++            Mark(allowed); Emit(0x48, 0xFF, 0xC2); Jump(scan);
++            Mark(nameDone);
++            Emit(0x48, 0x85, 0xD2); RuntimeCheck(0x85, "https: empty header name");
++            foreach (string forbidden in new[] { "host", "content-length", "transfer-encoding", "connection",
++                "proxy-connection", "proxy-authorization", "expect", "upgrade", "te", "trailer" })
++            {
++                var next = new Label();
++                Emit(0x81, 0xFA); Int32(forbidden.Length); JumpCondition(0x85, next);
++                for (int i = 0; i < forbidden.Length; i++)
++                {
++                    Emit(0x0F, 0xB7, 0x41, (byte)(2 * i), 0x83, 0xC8, 0x20);
++                    Emit(0x83, 0xF8, (byte)forbidden[i]); JumpCondition(0x85, next);
++                }
++                RuntimeFailure("https: header controlled by HTTP transport");
++                Mark(next);
++            }
++            var value = new Label(); var done = new Label();
++            Emit(0x48, 0xFF, 0xC2);
++            Mark(value);
++            Emit(0x0F, 0xB7, 0x04, 0x51, 0x85, 0xC0); JumpCondition(0x84, done);
++            Emit(0x83, 0xF8, 0x20); RuntimeCheck(0x83, "https: control character in header value");
++            Emit(0x83, 0xF8, 0x7E); RuntimeCheck(0x86, "https: header value must be printable ASCII");
++            Emit(0x48, 0xFF, 0xC2); Jump(value);
++            Mark(done);
++        }
++
++        private void HttpsSetOption(int record, int handleOffset, int option, int value,
++            int scratch, ForeignSignature setOption)
++        {
++            Emit(0xC7, 0x84, 0x24); Int32(scratch); Int32(value);
++            LoadPointerRcx(record);
++            Emit(0x48, 0x8B, 0x49, (byte)handleOffset);
++            Emit(0xBA); Int32(option);
++            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(scratch);
++            Emit(0x41, 0xB9); Int32(4);
++            CallImport(setOption.IatOffset);
++        }
++
++        public void MachineHttpsOpen(int host, int port, int method, int path,
++            ForeignSignature owner, IDictionary<string, ForeignSignature> imports)
++        {
++            CheckThreadOwner(owner);
++            LoadSlot(port); ValueToRax(); CheckRaxNonzero("https: port must be positive");
++            CheckHttpsText(host, 0); CheckHttpsText(method, 1); CheckHttpsText(path, 2);
++            int record = HttpsFreeSlot();
++            int setting = NewSlot(), savedError = NewSlot();
++            var failed = new Label(); var tlsReady = new Label(); var done = new Label();
++            // A direct synchronous session: no automatic proxy or callbacks.
++            int agent = ReserveData(Encoding.Unicode.GetBytes("STL Native HTTPS\0"), 2);
++            Emit(0x48, 0x8D, 0x0D); DataReference(agent);
++            Emit(0xBA); Int32(1); // WINHTTP_ACCESS_TYPE_NO_PROXY
++            Emit(0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0);
++            CallImport(imports["WinHttpOpen"].IatOffset);
++            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, failed);
++            LoadPointerRcx(record); Emit(0x48, 0x89, 0x41, 0x08);
++            // Explicit TLS 1.2 + 1.3; older WinHTTP may reject the TLS 1.3
++            // flag. Retry with TLS 1.2 only, never with older protocols.
++            HttpsSetOption(record, 8, 84, 0x2800, setting, imports["WinHttpSetOption"]);
++            Emit(0x85, 0xC0); JumpCondition(0x85, tlsReady);
++            HttpsSetOption(record, 8, 84, 0x0800, setting, imports["WinHttpSetOption"]);
++            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
++            Mark(tlsReady);
++            LoadPointerRcx(record); Emit(0x48, 0x8B, 0x49, 0x08);
++            Emit(0xBA); Int32(10000);
++            Emit(0x41, 0xB8); Int32(10000);
++            Emit(0x41, 0xB9); Int32(10000);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(10000);
++            CallImport(imports["WinHttpSetTimeouts"].IatOffset);
++            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
++            LoadPointerRcx(record); Emit(0x48, 0x8B, 0x49, 0x08);
++            LoadPointerRdx(host); LoadR8(port); Emit(0x45, 0x31, 0xC9);
++            CallImport(imports["WinHttpConnect"].IatOffset);
++            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, failed);
++            LoadPointerRcx(record); Emit(0x48, 0x89, 0x41, 0x10);
++            LoadPointerRcx(record); Emit(0x48, 0x8B, 0x49, 0x10);
++            LoadPointerRdx(method); LoadR8(path); Emit(0x45, 0x31, 0xC9);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0); // referrer
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0); // accept types
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x30); Int32(0x00800000); // WINHTTP_FLAG_SECURE
++            CallImport(imports["WinHttpOpenRequest"].IatOffset);
++            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, failed);
++            LoadPointerRcx(record); Emit(0x48, 0x89, 0x41, 0x18);
++            // Disable cookies, redirects and automatic OS authentication.
++            HttpsSetOption(record, 24, 63, 7, setting, imports["WinHttpSetOption"]);
++            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
++            // Require certificate revocation checking; no ignore/security flags.
++            HttpsSetOption(record, 24, 79, 1, setting, imports["WinHttpSetOption"]);
++            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
++            LoadPointerRcx(record);
++            Emit(0x48, 0xC7, 0x41, 0x20); Int32(1); // state + zero status
++            int registry = HttpsRegistry();
++            Emit(0x48, 0x8B, 0x05); DataReference(registry);
++            Emit(0x48, 0xFF, 0xC0);
++            CompareRaxConstant(0x1FFFFFFFFFFFFFFFUL);
++            RuntimeCheck(0x86, "https: token space exhausted");
++            Emit(0x48, 0x89, 0x05); DataReference(registry);
++            Emit(0x48, 0x0F, 0xBA, 0xE8, 0x3D, 0x48, 0x0F, 0xBA, 0xE8, 0x3E,
++                0x48, 0x0F, 0xBA, 0xE8, 0x3F);
++            Emit(0x48, 0x89, 0x01);
++            Emit(0x48, 0xFF, 0x05); DataReference(registry + 8);
++            HttpsClearError(); RaxToValue(); Jump(done);
++            Mark(failed);
++            HttpsSaveError();
++            Emit(0x89, 0x84, 0x24); Int32(savedError);
++            LoadPointerRcx(record); CallRaw(httpsRelease);
++            ValueToRax(); CheckRaxNonzero("https: failed to clean up incomplete open");
++            LoadPointerRcx(record); Emit(0x48, 0xC7, 0x41, 0x20); Int32(0);
++            Emit(0x8B, 0x84, 0x24); Int32(savedError);
++            Emit(0x89, 0x05); DataReference(registry + 16);
++            LoadInteger(0);
++            Mark(done);
++        }
++
++        public void MachineHttpsTimeouts(int token, int[] timeouts, ForeignSignature owner, ForeignSignature setTimeouts)
++        {
++            foreach (int time in timeouts)
++            {
++                LoadSlot(time); ValueToRax(); CheckRaxNonzero("https: timeout must be positive");
++                CompareRaxConstant(2147483647UL);
++                RuntimeCheck(0x86, "https: timeout exceeds INT_MAX");
++            }
++            LoadHttpsRequest(token, owner, false);
++            LoadPointerRdx(timeouts[0]); LoadR8(timeouts[1]); LoadR9(timeouts[2]);
++            Emit(0x48, 0x8B, 0x84, 0x24); Int32(timeouts[3]);
++            Emit(0x48, 0x89, 0x44, 0x24, 0x20);
++            CallImport(setTimeouts.IatOffset); HttpsBoolResult();
++        }
++
++        public void MachineHttpsAddHeader(int token, int header, ForeignSignature owner, ForeignSignature add)
++        {
++            CheckThreadOwner(owner); CheckHttpsHeaderLine(header);
++            LoadHttpsRequest(token, owner, false);
++            LoadPointerRdx(header);
++            Emit(0x41, 0xB8); Int32(-1); // NUL-terminated string
++            Emit(0x41, 0xB9); Int32(unchecked((int)0xA0000000)); // ADD | REPLACE
++            CallImport(add.IatOffset); HttpsBoolResult();
++        }
++
++        public void MachineHttpsSend(int token, int buffer, int count, ForeignSignature owner,
++            IDictionary<string, ForeignSignature> imports)
++        {
++            CheckThreadOwner(owner); CheckHttpsBuffer(buffer, count, true);
++            LoadHttpsRequest(token, owner, false);
++            Emit(0xC7, 0x40, 0x20); Int32(2); // cannot retry this request
++            int record = SaveRax(), cursor = NewSlot(), remaining = NewSlot(), written = NewSlot(), length = NewSlot();
++            LoadSlot(buffer); StoreSlot(cursor); LoadSlot(count); StoreSlot(remaining);
++            var failed = new Label(); var receive = new Label(); var loop = new Label();
++            var noProgress = new Label(); var done = new Label();
++            // Send no optional pointer, so WinHTTP never retains a caller
++            // buffer after the synchronous WinHttpWriteData call.
++            LoadPointerRcx(record); Emit(0x48, 0x8B, 0x49, 0x18);
++            Emit(0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0);
++            LoadSlot(count); ValueToRax(); Emit(0x48, 0x89, 0x44, 0x24, 0x28);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x30); Int32(0);
++            CallImport(imports["WinHttpSendRequest"].IatOffset);
++            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
++            LoadSlot(remaining); ValueToRax(); Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, receive);
++            Mark(loop);
++            ClearNamedRoot(written);
++            LoadPointerRcx(record); Emit(0x48, 0x8B, 0x49, 0x18);
++            LoadPointerRdx(cursor); LoadR8(remaining);
++            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(written);
++            CallImport(imports["WinHttpWriteData"].IatOffset);
++            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
++            Emit(0x8B, 0x84, 0x24); Int32(written);
++            Emit(0x85, 0xC0); JumpCondition(0x84, noProgress);
++            Emit(0x48, 0x3B, 0x84, 0x24); Int32(remaining);
++            RuntimeCheck(0x86, "https: invalid write count");
++            Emit(0x48, 0x01, 0x84, 0x24); Int32(cursor);
++            Emit(0x48, 0x29, 0x84, 0x24); Int32(remaining);
++            JumpCondition(0x85, loop);
++            Mark(receive);
++            LoadPointerRcx(record); Emit(0x48, 0x8B, 0x49, 0x18);
++            Emit(0x31, 0xD2); CallImport(imports["WinHttpReceiveResponse"].IatOffset);
++            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
++            // Query numeric status (DWORD, not text) before publishing response.
++            Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(4);
++            LoadPointerRcx(record); Emit(0x4C, 0x8D, 0x49, 0x24, 0x48, 0x8B, 0x49, 0x18);
++            Emit(0xBA); Int32(0x20000013); // STATUS_CODE | FLAG_NUMBER
++            Emit(0x45, 0x31, 0xC0);
++            Emit(0x48, 0x8D, 0x84, 0x24); Int32(length);
++            Emit(0x48, 0x89, 0x44, 0x24, 0x20);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0);
++            CallImport(imports["WinHttpQueryHeaders"].IatOffset);
++            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
++            Emit(0x83, 0xBC, 0x24); Int32(length); Emit(4);
++            RuntimeCheck(0x84, "https: invalid status size");
++            LoadPointerRcx(record); Emit(0xC7, 0x41, 0x20); Int32(3);
++            HttpsClearError(); LoadInteger(1); Jump(done);
++            Mark(noProgress);
++            Emit(0xB8); Int32(29); // ERROR_WRITE_FAULT
++            Emit(0x89, 0x05); DataReference(HttpsRegistry() + 16);
++            LoadInteger(0); Jump(done);
++            Mark(failed); HttpsSaveError(); LoadInteger(0);
++            Mark(done);
++        }
++
++        public void MachineHttpsStatus(int token, ForeignSignature owner)
++        {
++            LoadHttpsRecord(token, owner);
++            var ready = new Label(); var absent = new Label(); var done = new Label();
++            Emit(0x83, 0x78, 0x20, 3); JumpCondition(0x84, ready);
++            Emit(0x83, 0x78, 0x20, 4); JumpCondition(0x85, absent);
++            Mark(ready); Emit(0x8B, 0x40, 0x24); RaxToValue(); Jump(done);
++            Mark(absent); LoadInteger(ulong.MaxValue);
++            Mark(done);
++        }
++
++        public void MachineHttpsRead(int token, int buffer, int count, ForeignSignature owner, ForeignSignature read)
++        {
++            CheckThreadOwner(owner); CheckHttpsBuffer(buffer, count, false);
++            LoadHttpsRequest(token, owner, true);
++            var eof = new Label(); var failed = new Label(); var done = new Label();
++            Emit(0x83, 0x78, 0x20, 4); JumpCondition(0x84, eof);
++            int record = SaveRax(), bytes = NewSlot(); ClearNamedRoot(bytes);
++            LoadPointerRdx(buffer); LoadR8(count);
++            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(bytes);
++            CallImport(read.IatOffset);
++            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
++            Emit(0x8B, 0x84, 0x24); Int32(bytes);
++            Emit(0x48, 0x3B, 0x84, 0x24); Int32(count); RuntimeCheck(0x86, "https: invalid read count");
++            Emit(0x85, 0xC0); var data = new Label(); JumpCondition(0x85, data);
++            LoadPointerRcx(record); Emit(0xC7, 0x41, 0x20); Int32(4);
++            Mark(data); HttpsClearError(); RaxToValue(); Jump(done);
++            Mark(eof); HttpsClearError(); LoadInteger(0); Jump(done);
++            Mark(failed);
++            HttpsSaveError(); LoadPointerRcx(record); Emit(0xC7, 0x41, 0x20); Int32(2);
++            LoadInteger(ulong.MaxValue);
++            Mark(done);
++        }
++
++        public void MachineHttpsAvailable(int token, ForeignSignature owner, ForeignSignature available)
++        {
++            LoadHttpsRequest(token, owner, true);
++            var eof = new Label(); var failed = new Label(); var done = new Label();
++            Emit(0x83, 0x78, 0x20, 4); JumpCondition(0x84, eof);
++            int bytes = NewSlot(); ClearNamedRoot(bytes);
++            Emit(0x48, 0x8D, 0x94, 0x24); Int32(bytes);
++            CallImport(available.IatOffset);
++            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
++            Emit(0x8B, 0x84, 0x24); Int32(bytes);
++            HttpsClearError(); RaxToValue(); Jump(done);
++            Mark(eof); HttpsClearError(); LoadInteger(0); Jump(done);
++            Mark(failed); HttpsSaveError(); LoadInteger(ulong.MaxValue);
++            Mark(done);
++        }
++
++        public void MachineHttpsHeaders(int token, int name, int buffer, int capacity,
++            ForeignSignature owner, ForeignSignature query)
++        {
++            CheckThreadOwner(owner);
++            bool sizeOnly = buffer < 0;
++            if (!sizeOnly) CheckHttpsBuffer(buffer, capacity, false, true);
++            int bytes = NewSlot();
++            if (sizeOnly) ClearNamedRoot(bytes);
++            else { LoadSlot(capacity); StoreSlot(bytes); }
++            LoadHttpsRequest(token, owner, true);
++            Emit(0xBA); Int32(name < 0 ? 22 : 65535); // RAW_HEADERS_CRLF or CUSTOM
++            if (name < 0) Emit(0x45, 0x31, 0xC0); else LoadR8(name);
++            if (sizeOnly) Emit(0x45, 0x31, 0xC9); else LoadR9(buffer);
++            Emit(0x48, 0x8D, 0x84, 0x24); Int32(bytes);
++            Emit(0x48, 0x89, 0x44, 0x24, 0x20);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0);
++            CallImport(query.IatOffset);
++            var failed = new Label(); var realError = new Label(); var done = new Label();
++            Emit(0x85, 0xC0); JumpCondition(0x84, failed);
++            Emit(0x8B, 0x84, 0x24); Int32(bytes);
++            if (!sizeOnly)
++            {
++                Emit(0x48, 0x83, 0xC0, 2);
++                Emit(0x48, 0x3B, 0x84, 0x24); Int32(capacity);
++                RuntimeCheck(0x86, "https: invalid response header size");
++                Emit(0x48, 0x83, 0xE8, 2);
++            }
++            HttpsClearError(); RaxToValue(); Jump(done);
++            Mark(failed); HttpsSaveError();
++            if (sizeOnly)
++            {
++                // Null output is the documented sizing query: ERROR_INSUFFICIENT_BUFFER.
++                Emit(0x83, 0xF8, 122); JumpCondition(0x85, realError);
++                Emit(0x8B, 0x84, 0x24); Int32(bytes);
++                HttpsClearError(); RaxToValue(); Jump(done);
++            }
++            Mark(realError); LoadInteger(ulong.MaxValue);
++            Mark(done);
++        }
++
++        public void MachineHttpsStats(ForeignSignature owner, bool error)
++        {
++            CheckThreadOwner(owner);
++            if (error) { Emit(0x8B, 0x05); DataReference(HttpsRegistry() + 16); }
++            else { Emit(0x48, 0x8B, 0x05); DataReference(HttpsRegistry() + 8); }
++            RaxToValue();
++        }
++
++        public void MachineHttpsClose(int token, ForeignSignature owner)
++        {
++            LoadHttpsRecord(token, owner);
++            Emit(0x48, 0x89, 0xC1); CallRaw(httpsCloseSlot);
++        }
++
++        public void MachineHttpsCloseAll(ForeignSignature owner)
++        {
++            CheckThreadOwner(owner); CallRaw(httpsCloseAll);
++        }
++
++        public void EmitHttpsRuntime(ForeignSignature close)
++        {
++            int registry = HttpsRegistry();
++            Mark(httpsFind); BeginFrame(false);
++            var scan = new Label(); var miss = new Label(); var found = new Label();
++            Emit(0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE8, 0x3D, 0x83, 0xF8, 7);
++            JumpCondition(0x85, miss);
++            Emit(0x48, 0x8D, 0x05); DataReference(registry + HttpsHeaderSize);
++            Emit(0xBA); Int32(HttpsCapacity);
++            Mark(scan); Emit(0x48, 0x39, 0x08); JumpCondition(0x84, found);
++            Emit(0x48, 0x83, 0xC0, HttpsSlotSize);
++            Emit(0xFF, 0xCA); JumpCondition(0x85, scan);
++            Mark(miss); Emit(0x31, 0xC0);
++            Mark(found); EndFrame(false);
++
++            // Release handles in child-to-parent order. Unpublished failed
++            // opens use this helper too. The first failed close is retained.
++            Mark(httpsRelease); BeginFrame(false);
++            int record = NewSlot(); Emit(0x48, 0x89, 0x8C, 0x24); Int32(record);
++            var failed = new Label(); var released = new Label();
++            for (int offset = 24; offset >= 8; offset -= 8)
++            {
++                var skip = new Label();
++                LoadPointerRcx(record); Emit(0x48, 0x8B, 0x49, (byte)offset);
++                Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, skip);
++                CallImport(close.IatOffset);
++                Emit(0x85, 0xC0); JumpCondition(0x84, failed);
++                LoadPointerRcx(record); Emit(0x48, 0xC7, 0x41, (byte)offset); Int32(0);
++                Mark(skip);
++            }
++            LoadInteger(1); Jump(released);
++            Mark(failed); HttpsSaveError(); LoadInteger(0);
++            Mark(released); EndFrame(false);
++
++            Mark(httpsCloseSlot); BeginFrame(false);
++            int slot = NewSlot(); Emit(0x48, 0x89, 0x8C, 0x24); Int32(slot);
++            Emit(0xC7, 0x41, 0x20); Int32(5);
++            CallRaw(httpsRelease);
++            ValueToRax(); var closeDone = new Label();
++            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, closeDone);
++            LoadPointerRcx(slot);
++            Emit(0x48, 0xC7, 0x01); Int32(0);
++            Emit(0x48, 0xC7, 0x41, 0x20); Int32(0);
++            Emit(0x48, 0xFF, 0x0D); DataReference(registry + 8);
++            HttpsClearError(); LoadInteger(1);
++            Mark(closeDone); EndFrame(false);
++
++            Mark(httpsCloseAll); BeginFrame(false);
++            Emit(0x48, 0x8D, 0x05); DataReference(registry + HttpsHeaderSize);
++            int cursor = SaveRax(), remaining = NewSlot(), closed = NewSlot();
++            LoadInteger(HttpsCapacity); StoreSlot(remaining);
++            LoadInteger(0); StoreSlot(closed);
++            var next = new Label(); var skipClose = new Label();
++            Mark(next); LoadPointerRcx(cursor);
++            Emit(0x48, 0x83, 0x39, 0); JumpCondition(0x84, skipClose);
++            CallRaw(httpsCloseSlot);
++            ValueToRax(); CheckRaxNonzero("https: close-all failed");
++            Emit(0x48, 0xFF, 0x84, 0x24); Int32(closed);
++            Mark(skipClose);
++            Emit(0x48, 0x83, 0x84, 0x24); Int32(cursor); Emit(HttpsSlotSize);
++            Emit(0x48, 0xFF, 0x8C, 0x24); Int32(remaining); JumpCondition(0x85, next);
++            LoadSlot(closed); EndFrame(false);
++        }
++
+         // Use the process's default Windows thread pool. The work object is
+         // scoped to this invocation; the OS owns and can reuse worker threads.
+         private void CreateParallelWork(Label thunk, ForeignSignature create, int context, int work)
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index a03bbd0..14eb6ea 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -66,7 +66,7 @@ namespace STL.Editor
+         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount threadStart threadWait threadReady threadJoin threadJoinAll threadCount threadId threadSleep eventCreate eventSet eventReset semaphoreCreate semaphoreRelease mutexCreate mutexRelease syncWait syncPoll syncClose syncCount syncCloseAll clockTicks clockFrequency ipv4 tcpOpen tcpBind tcpConnect tcpListen tcpAccept tcpSend tcpReceive tcpShutdown tcpSetReceiveTimeout tcpSetSendTimeout tcpLocalPort tcpPeerPort tcpLocalAddress tcpPeerAddress tcpClose tcpCount tcpCloseAll tcpError tcpSetBlocking tcpPendingBytes tcpSocketError tcpPoll tcpPollMany tcpSetNoDelay tcpSetKeepAlive tcpResolve4 tcpResolveAll4 udpOpen udpBind udpConnect udpSend udpReceive udpSendTo udpReceiveFrom udpSenderAddress udpSenderPort udpLocalAddress udpLocalPort udpPeerAddress udpPeerPort udpSetBlocking udpSetReceiveTimeout udpSetSendTimeout udpSetBroadcast udpPendingBytes udpSocketError udpPoll udpPollMany netPollMany udpCount udpClose udpCloseAll udpError ipv6Endpoint ipv6Text netResolve6 tcpOpen6 udpOpen6 tcpBind6 tcpConnect6 udpBind6 udpConnect6 udpSendTo6 udpReceiveFrom6 tcpLocalEndpoint6 tcpPeerEndpoint6 udpLocalEndpoint6 udpPeerEndpoint6 udpSenderEndpoint6 netFamily netSetV6Only atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount threadStart threadWait threadReady threadJoin threadJoinAll threadCount threadId threadSleep eventCreate eventSet eventReset semaphoreCreate semaphoreRelease mutexCreate mutexRelease syncWait syncPoll syncClose syncCount syncCloseAll clockTicks clockFrequency ipv4 tcpOpen tcpBind tcpConnect tcpListen tcpAccept tcpSend tcpReceive tcpShutdown tcpSetReceiveTimeout tcpSetSendTimeout tcpLocalPort tcpPeerPort tcpLocalAddress tcpPeerAddress tcpClose tcpCount tcpCloseAll tcpError tcpSetBlocking tcpPendingBytes tcpSocketError tcpPoll tcpPollMany tcpSetNoDelay tcpSetKeepAlive tcpResolve4 tcpResolveAll4 udpOpen udpBind udpConnect udpSend udpReceive udpSendTo udpReceiveFrom udpSenderAddress udpSenderPort udpLocalAddress udpLocalPort udpPeerAddress udpPeerPort udpSetBlocking udpSetReceiveTimeout udpSetSendTimeout udpSetBroadcast udpPendingBytes udpSocketError udpPoll udpPollMany netPollMany udpCount udpClose udpCloseAll udpError ipv6Endpoint ipv6Text netResolve6 tcpOpen6 udpOpen6 tcpBind6 tcpConnect6 udpBind6 udpConnect6 udpSendTo6 udpReceiveFrom6 tcpLocalEndpoint6 tcpPeerEndpoint6 udpLocalEndpoint6 udpPeerEndpoint6 udpSenderEndpoint6 netFamily netSetV6Only httpsOpen httpsSetTimeouts httpsAddHeader httpsSend httpsStatus httpsRead httpsAvailable httpsHeadersSize httpsHeaderSize httpsHeaders httpsHeader httpsClose httpsCount httpsCloseAll httpsError atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+diff --git a/docs/STL-NATIVE-HTTPS.md b/docs/STL-NATIVE-HTTPS.md
+new file mode 100644
+index 0000000..afe61a0
+--- /dev/null
++++ b/docs/STL-NATIVE-HTTPS.md
+@@ -0,0 +1,157 @@
++# Native HTTPS (patch 25)
++
++The Windows x64 native backend provides blocking HTTPS requests using the
++system WinHTTP library. There is no additional runtime DLL to distribute.
++The interpreter and restricted native worker/callback expressions do
++not implement this API. It is not a general raw TLS or DTLS socket API.
++
++## Functions
++
++Arguments are separated by spaces, as in the rest of STL.
++
++| Function | Result |
++| --- | --- |
++| httpsOpen(host port method path) | uint64 request token, 0 on OS failure |
++| httpsSetTimeouts(s resolve connect send receive) | uint1 success |
++| httpsAddHeader(s line) | uint1 success; add or replace one request header |
++| httpsSend(s buffer count) | uint1 success; send the entire body and receive response headers |
++| httpsStatus(s) | int32 HTTP status, -1 when no usable response is available |
++| httpsAvailable(s) | int64 currently available body bytes, or -1 on failure; may block |
++| httpsRead(s buffer count) | int64 body bytes read, 0 at EOF, -1 on failure |
++| httpsHeadersSize(s) | int64 bytes needed for all response headers (including UTF-16 NUL), or -1 |
++| httpsHeaderSize(s name) | int64 bytes needed for named response header (including UTF-16 NUL), or -1 |
++| httpsHeaders(s buffer capacity) | int64 bytes written excluding NUL, or -1 |
++| httpsHeader(s name buffer capacity) | int64 bytes written excluding NUL, or -1 |
++| httpsClose(s) | uint1 success; failed close retains token for retry |
++| httpsCount() | uint64 live requests |
++| httpsCloseAll() | uint64 number closed; fatal if a close fails |
++| httpsError() | uint32 cached WinHTTP/Win32 error, zero after successful I/O/close |
++
++host, method, path, line and name are strings. Host is a plain hostname
++or IP address (no scheme, slash, credentials, query or fragment).
++Port is a positive uint16, normally 443. Methods are nonempty uppercase
++ASCII letters/hyphens (e.g. GET, POST, PUT, DELETE). Path starts with
++slash and can include a query but no fragment. The caller constructs and
++encodes the path/query. Header names consist of ASCII letters, digits,
++hyphens and underscores; values are printable ASCII. Line breaks,
++control characters and caller-controlled transport/framing headers
++(Host, Content-Length, Transfer-Encoding, Connection, Proxy-Connection,
++Proxy-Authorization, Expect, Upgrade, TE, Trailer) are rejected.
++WinHTTP takes care of content length and HTTP formatting.
++
++## Example
++
++```stl
++s = httpsOpen("example.com" 443 "GET" "/")
++if s != uint64 0 {
++    if httpsSend(s 0 0) == uint1 1 {
++        writeln httpsStatus(s)
++        p = memAlloc(4096)
++        n = httpsRead(s p 4096)
++        while n > int64 0 {
++            writeln n
++            n = httpsRead(s p 4096)
++        }
++        if n < int64 0 {
++            writeln httpsError()
++        }
++        memFree(p)
++    } else {
++        writeln httpsError()
++    }
++    httpsClose(s)
++} else {
++    writeln httpsError()
++}
++```
++
++For POST, write the encoded body into a live manual allocation and
++supply its address and byte count to httpsSend. For a bodyless request,
++pass 0 0. Read writes bytes into the caller's manual allocation and does
++not add a terminator. Header queries instead return NUL-terminated
++UTF-16LE strings; capacities must be even and at least 2 bytes. Query
++the required size before allocation. Named header queries return the
++first matching occurrence; raw headers include status and all headers
++in CRLF format. A missing header is an OS error (usually 12150).
++The caller owns and frees every buffer.
++
++## Security and behavior
++
++- Uses synchronous WinHTTP, WINHTTP_FLAG_SECURE, and explicitly enables
++  TLS 1.2/1.3. If the OS does not accept the combined protocol mask,
++  retries TLS 1.2 only. Never retries using an older protocol or HTTP.
++  Actual TLS versions depend on Windows and its Schannel configuration.
++- Uses Windows certificate validation (hostname, time, trusted chain),
++  with certificate revocation checking required. No bypass switch.
++  Automatic redirects, cookies and authentication are disabled. No
++  automatic proxy discovery or configured proxy; direct connection only.
++  Explicit user-provided authorization headers are possible.
++- Session defaults: 10000 ms each for DNS resolution, connect, send and
++  receive. httpsSetTimeouts accepts 1..2147483647 ms per phase before
++  send; these are not a total deadline. The API is blocking.
++- Open allocates handles; send initiates network traffic. Every request
++  is one-shot. A completed non-2xx status is not a transport error.
++  After a send or read failure close the request; do not reuse it.
++  httpsAvailable is not a total size/EOF guarantee. Only read zero
++  marks EOF; subsequent reads and availability queries return zero.
++- Body and read sizes are limited to INT_MAX and checked against a
++  live manual allocation. A positive body length requires a valid
++  buffer; zero-length bodies do not access the pointer. Send handles
++  partial writes and treats a successful zero-byte write as failure.
++- OS failure returns the function's documented failure sentinel. Read
++  httpsError immediately (before a successful operation clears it).
++  httpsStatus, httpsCount and httpsError do not clear the cached error.
++  Argument errors (type, bounds, invalid token, wrong state, registry
++  capacity, unsafe header) are fatal Native errors, not OS failures.
++
++## Lifetime
++
++Each of 32 request slots holds a session, connection and request
++handle. The main/owner thread alone can use the API. Tokens have high
++three bits 111 and a monotonically increasing low-61-bit sequence.
++TCP/UDP tokens now use high three bits 110; synchronization tokens
++still use high two bits 10 and thread tokens have their high bit clear.
++Tokens are process-local and not raw OS handles. A stale or cross-API
++token is rejected. Partial opens clean up their handles and preserve
++the original error; inability to release them terminates the process.
++Close releases request, connection, session in that order, retaining
++the token and unclosed handles on failure for retry. Normal program
++exit closes all HTTPS requests after joining native workers.
++
++## Validation
++
++On Windows x64, after building STL.exe (normal build, not a special
++single-file packaging step):
++
++```powershell
++powershell -ExecutionPolicy Bypass -File tests/NativeHttpsSmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++powershell -ExecutionPolicy Bypass -File tests/NativeHttpsSmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe -Online
++```
++
++The default suite tests local handle creation, policy, limits, bounds,
++stale/foreign tokens, compiler arity/type validation, interpreter
++rejection and a TLS handshake attempt against a local TCP listener
++that deliberately does not complete the handshake. It requires no
++external network. The opt-in online suite expects a valid response from
++example.com and a certificate validation error from expired.badssl.com
++and may fail if Internet access or PKI services are unavailable.
++
++The independent Linux x86-64 ABI mirror exercises full-width handles,
++Win64 stack arguments, TLS protocol flags/fallback, partial writes,
++zero progress and status query:
++
++```sh
++gcc -Wall -Wextra -Werror -O2 tests/NativeHttpsAbiFixture.c tests/NativeHttpsAbiFixture.S -o /tmp/stl-https-abi
++/tmp/stl-https-abi
++```
++
++The mirror mocks WinHTTP; it does not run the STL-generated Windows
++executable or demonstrate real certificate validation. Windows build
++and integration testing remain necessary.
++
++WinHTTP documentation:
++- https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags
++- https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpopenrequest
++- https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpsendrequest
++- https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpwritedata
++- https://learn.microsoft.com/en-us/windows/win32/api/winhttp/nf-winhttp-winhttpqueryheaders
+diff --git a/docs/STL-NATIVE-IPV6.md b/docs/STL-NATIVE-IPV6.md
+index 96fa32d..2b63cc3 100644
+--- a/docs/STL-NATIVE-IPV6.md
++++ b/docs/STL-NATIVE-IPV6.md
+@@ -168,7 +168,8 @@ sockets, full-width and zero-valued handles, Windows sockaddr_in6
+ layout and fifth/sixth arguments; it tests 64-slot registry indexing.
+ Neither test runs the C# compiler or emitted Windows PE.
+ 
+-Still pending: TLS/DTLS, asynchronous DNS, multicast join/leave and
++Patch 25 provides separate HTTPS requests via WinHTTP (see STL-NATIVE-HTTPS.md).
++Still pending: raw TLS/DTLS sockets, asynchronous DNS, multicast join/leave and
+ IOCP/thread-safe sockets. IPv6 networking alone is not encrypted or
+ authenticated.
+ 
+diff --git a/docs/STL-NATIVE-TCP-READY.md b/docs/STL-NATIVE-TCP-READY.md
+index d54cf87..6d0365c 100644
+--- a/docs/STL-NATIVE-TCP-READY.md
++++ b/docs/STL-NATIVE-TCP-READY.md
+@@ -178,7 +178,8 @@ remains TCP-only.
+ Patch 24 adds [IPv6 and dual-stack sockets](STL-NATIVE-IPV6.md); readiness
+ records may include IPv4 and IPv6 tokens.
+ 
+-Still pending: TLS, asynchronous DNS, cross-thread socket access,
++Patch 25 provides HTTPS through WinHTTP (see STL-NATIVE-HTTPS.md).
++Still pending: raw TLS sockets, asynchronous DNS, cross-thread socket access,
+ IOCP and full Windows integrated verification.
+ 
+ Microsoft API references:
+diff --git a/docs/STL-NATIVE-TCP.md b/docs/STL-NATIVE-TCP.md
+index afe39ae..ee9aed5 100644
+--- a/docs/STL-NATIVE-TCP.md
++++ b/docs/STL-NATIVE-TCP.md
+@@ -85,8 +85,9 @@ not replace validation of application-level messages received from a peer.
+ 
+ WSAStartup(0x0202, WSADATA*) runs once when a program uses socket APIs.
+ The opaque token is neither an operating-system SOCKET nor a pointer.
+-The high two bits of a TCP or UDP token are 11 with a unique low-62-bit sequence;
+-synchronization tokens are 10 and thread tokens have the high bit clear.
++Since patch 25, the high three bits of a TCP or UDP token are 110 with
++a unique low-61-bit sequence; HTTPS request tokens have high bits 111.
++Synchronization tokens have high two bits 10 and thread tokens have the high bit clear.
+ The 64 records are shared with UDP from patch 23 and are reused, but
+ their tokens never are. TCP calls reject UDP tokens and vice versa. Zero and foreign or
+ stale tokens are rejected before socket operations. Failed open/accept
+diff --git a/docs/STL-NATIVE-UDP.md b/docs/STL-NATIVE-UDP.md
+index d2b2fb8..f029076 100644
+--- a/docs/STL-NATIVE-UDP.md
++++ b/docs/STL-NATIVE-UDP.md
+@@ -66,7 +66,8 @@ The TCP and UDP APIs convert address and port to network order internally.
+   of zero cannot distinguish empty datagrams from an empty queue.
+ - Broadcast is off by default. Use loopback for local-only applications.
+   Binding every interface can expose a service to other machines; validate
+-  received input. IPv6 is available from patch 24; multicast, TLS/DTLS,
++  received input. IPv6 is available from patch 24; separate HTTPS requests from patch 25.
++  Multicast, raw TLS/DTLS,
+   asynchronous DNS and IOCP are not implemented here.
+ 
+ ## Lifetime, errors and mixed readiness
+diff --git a/tests/NativeHttpsAbiFixture.S b/tests/NativeHttpsAbiFixture.S
+new file mode 100644
+index 0000000..3c80735
+--- /dev/null
++++ b/tests/NativeHttpsAbiFixture.S
+@@ -0,0 +1,109 @@
++/* Independent SysV-to-Win64 ABI mirror, not execution of generated PE code.
++ * Slots and shadow-space arguments mirror MachineHttpsOpen/Send. */
++.intel_syntax noprefix
++.text
++/* open request: SysV connection, method, path */
++.globl mirror_open_request
++mirror_open_request:
++    sub rsp,56
++    mov r8,rdx
++    mov rcx,rdi
++    mov rdx,rsi
++    xor r9d,r9d
++    mov qword ptr [rsp+32],0
++    mov qword ptr [rsp+40],0
++    mov qword ptr [rsp+48],0x00800000
++    call fake_open_request
++    add rsp,56
++    ret
++
++/* TLS option fallback: SysV session */
++.globl mirror_tls
++mirror_tls:
++    sub rsp,56
++    mov [rsp+40],rdi
++    mov dword ptr [rsp+48],0x2800
++    mov rcx,rdi
++    mov edx,84
++    lea r8,[rsp+48]
++    mov r9d,4
++    call fake_set_option
++    test eax,eax
++    jne .tls_done
++    mov dword ptr [rsp+48],0x0800
++    mov rcx,[rsp+40]
++    mov edx,84
++    lea r8,[rsp+48]
++    mov r9d,4
++    call fake_set_option
++.tls_done:
++    add rsp,56
++    ret
++
++/* SysV request, body, count. DWORD out parameters get zeroed slots. */
++.globl mirror_send
++mirror_send:
++    sub rsp,88
++    mov [rsp+56],rdi
++    mov [rsp+64],rsi
++    mov [rsp+72],rdx
++    mov rcx,rdi
++    mov [rsp+40],rdx
++    xor edx,edx
++    xor r8d,r8d
++    xor r9d,r9d
++    mov qword ptr [rsp+32],0
++    mov qword ptr [rsp+48],0
++    call fake_send
++    test eax,eax
++    jz .failure
++.loop:
++    cmp qword ptr [rsp+72],0
++    je .receive
++    mov qword ptr [rsp+80],0
++    mov rcx,[rsp+56]
++    mov rdx,[rsp+64]
++    mov r8,[rsp+72]
++    lea r9,[rsp+80]
++    call fake_write
++    test eax,eax
++    jz .failure
++    mov eax,[rsp+80]
++    test eax,eax
++    jz .no_progress
++    cmp rax,[rsp+72]
++    ja .failure
++    add [rsp+64],rax
++    sub [rsp+72],rax
++    jmp .loop
++.receive:
++    mov rcx,[rsp+56]
++    xor edx,edx
++    call fake_receive
++    test eax,eax
++    jz .failure
++    mov qword ptr [rsp+72],4
++    mov qword ptr [rsp+80],0
++    mov rcx,[rsp+56]
++    mov edx,0x20000013
++    xor r8d,r8d
++    lea r9,[rsp+80]
++    lea rax,[rsp+72]
++    mov [rsp+32],rax
++    mov qword ptr [rsp+40],0
++    call fake_query
++    test eax,eax
++    jz .failure
++    cmp dword ptr [rsp+72],4
++    jne .failure
++    mov eax,[rsp+80]
++    jmp .done
++.no_progress:
++    mov eax,-29
++    jmp .done
++.failure:
++    mov eax,-1
++.done:
++    add rsp,88
++    ret
++.section .note.GNU-stack,"",@progbits
+diff --git a/tests/NativeHttpsAbiFixture.c b/tests/NativeHttpsAbiFixture.c
+new file mode 100644
+index 0000000..ee80a0a
+--- /dev/null
++++ b/tests/NativeHttpsAbiFixture.c
+@@ -0,0 +1,73 @@
++/* Independent Win64 ABI mirror with mocked WinHTTP API calls; Linux x86-64. */
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#define MS __attribute__((ms_abi))
++static const uint64_t session = UINT64_C(0x1234567887654321);
++static const uint64_t connection = UINT64_C(0x2345678998765432);
++static const uint64_t request = UINT64_C(0x3456789aa9876543);
++static const uint16_t method[] = {'P','O','S','T',0}, path[] = {'/',0};
++static const unsigned char body[] = {0,1,2,3,4,5,255};
++static unsigned calls, tls_mode, write_mode, sent, target;
++
++MS uint64_t fake_open_request(uint64_t handle, const uint16_t *verb,
++    const uint16_t *url, const void *version, const void *referrer,
++    const void *accept, uint32_t flags) {
++    assert(handle == connection && verb == method && url == path);
++    assert(!version && !referrer && !accept && flags == 0x00800000);
++    return request;
++}
++MS int fake_set_option(uint64_t handle, uint32_t option, uint32_t *value, uint32_t size) {
++    assert(handle == session && option == 84 && size == 4);
++    assert(*value == (calls++ ? 0x0800u : 0x2800u));
++    return tls_mode == 0 || (tls_mode == 1 && *value == 0x0800u);
++}
++MS int fake_send(uint64_t handle, const void *headers, uint32_t header_len,
++    const void *optional, uint32_t optional_len, uint32_t total_len, uintptr_t context) {
++    assert(handle == request && !headers && !header_len && !optional && !optional_len && !context);
++    assert(total_len == target);
++    sent = 0;
++    return write_mode != 3;
++}
++MS int fake_write(uint64_t handle, const unsigned char *p, uint32_t size, uint32_t *written) {
++    assert(handle == request && p == body+sent && size == target-sent && *written == 0);
++    if (write_mode == 1) return 1; /* successful call without progress */
++    if (write_mode == 2) return 0;
++    if (write_mode == 4) { *written = size+1; return 1; }
++    *written = size > 2 ? 2 : size;
++    sent += *written;
++    return 1;
++}
++MS int fake_receive(uint64_t handle, void *reserved) {
++    assert(handle == request && !reserved && sent == target);
++    return 1;
++}
++MS int fake_query(uint64_t handle, uint32_t level, const void *name,
++    uint32_t *buffer, uint32_t *size, uint32_t *index) {
++    assert(handle == request && level == 0x20000013 && !name && *size == 4 && !index);
++    *buffer = 201;
++    return 1;
++}
++extern uint64_t mirror_open_request(uint64_t, const uint16_t*, const uint16_t*);
++extern int mirror_tls(uint64_t);
++extern int mirror_send(uint64_t,const unsigned char*,uint64_t);
++
++int main(void) {
++    assert(mirror_open_request(connection,method,path) == request);
++    for(tls_mode=0; tls_mode<3; tls_mode++) {
++        calls=0;
++        assert(mirror_tls(session) == (tls_mode != 2));
++        assert(calls == (tls_mode == 0 ? 1u : 2u));
++    }
++    target=sizeof body;
++    write_mode=0; assert(mirror_send(request,body,target)==201 && sent==target);
++    write_mode=1; assert(mirror_send(request,body,target)==-29 && sent==0);
++    write_mode=2; assert(mirror_send(request,body,target)==-1);
++    write_mode=3; assert(mirror_send(request,body,target)==-1);
++    write_mode=4; assert(mirror_send(request,body,target)==-1);
++    target=0; write_mode=0; assert(mirror_send(request,NULL,0)==201);
++    puts("PASS HTTPS Win64 ABI mirror: secure flag, TLS fallback, 7 arguments, partial writes, errors, empty body, status");
++    return 0;
++}
+diff --git a/tests/NativeHttpsLifecycle.expected.txt b/tests/NativeHttpsLifecycle.expected.txt
+new file mode 100644
+index 0000000..89657d2
+--- /dev/null
++++ b/tests/NativeHttpsLifecycle.expected.txt
+@@ -0,0 +1,19 @@
++1
++1
++1
++2
++0
++-1
++1
++1
++1
++1
++1
++1
++0
++1
++0
++1
++1
++1
++0
+diff --git a/tests/NativeHttpsLifecycle.stl b/tests/NativeHttpsLifecycle.stl
+new file mode 100644
+index 0000000..82773f0
+--- /dev/null
++++ b/tests/NativeHttpsLifecycle.stl
+@@ -0,0 +1,23 @@
++// WinHttpOpen/Connect/OpenRequest do not send a network request.
++a = httpsOpen("localhost" 443 "GET" "/")
++b = httpsOpen("localhost" 443 "POST" "/api")
++writeln a != uint64 0
++writeln b != uint64 0
++writeln a != b
++writeln httpsCount()
++writeln httpsError()
++writeln httpsStatus(a)
++writeln httpsSetTimeouts(a 1000 1000 1000 1000)
++writeln httpsAddHeader(a "Accept: text/plain")
++writeln httpsAddHeader(b "Content-Type: application/octet-stream")
++writeln httpsAddHeader(b "X-STL-Demo: native")
++writeln httpsClose(a)
++writeln httpsCount()
++writeln httpsError()
++writeln httpsCloseAll()
++writeln httpsCount()
++c = httpsOpen("localhost" 443 "GET" "/")
++writeln c != a && c != b
++writeln httpsCount()
++writeln httpsClose(c)
++writeln httpsCount()
+diff --git a/tests/NativeHttpsOnline.expected.txt b/tests/NativeHttpsOnline.expected.txt
+new file mode 100644
+index 0000000..be96526
+--- /dev/null
++++ b/tests/NativeHttpsOnline.expected.txt
+@@ -0,0 +1,18 @@
++1
++1
++1
++1
++200
++0
++1
++1
++1
++1
++1
++1
++0
++1
++0
++0
++1
++0
+diff --git a/tests/NativeHttpsOnline.stl b/tests/NativeHttpsOnline.stl
+new file mode 100644
+index 0000000..4d833bc
+--- /dev/null
++++ b/tests/NativeHttpsOnline.stl
+@@ -0,0 +1,34 @@
++// Optional integration test; requires direct Internet access and valid PKI.
++s = httpsOpen("example.com" 443 "GET" "/")
++writeln s != uint64 0
++writeln httpsSetTimeouts(s 5000 5000 5000 5000)
++writeln httpsAddHeader(s "Accept: text/html")
++writeln httpsSend(s 0 0)
++writeln httpsStatus(s)
++writeln httpsError()
++size = httpsHeadersSize(s)
++writeln size > int64 2
++headers = memAlloc(size)
++writeln httpsHeaders(s headers size) > int64 0
++hs = httpsHeaderSize(s "Content-Type")
++writeln hs > int64 2
++h = memAlloc(hs)
++writeln httpsHeader(s "Content-Type" h hs) > int64 0
++writeln memLoad16(h) != uint16 0
++writeln httpsAvailable(s) >= int64 0
++p = memAlloc(4096)
++n = httpsRead(s p 4096)
++total = int64 0
++while n > int64 0 {
++    total += n
++    n = httpsRead(s p 4096)
++}
++writeln n
++writeln total > int64 0
++writeln httpsRead(s p 4096)
++writeln httpsAvailable(s)
++writeln httpsClose(s)
++memFree(p)
++memFree(h)
++memFree(headers)
++writeln memLiveCount()
+diff --git a/tests/NativeHttpsSmoke.ps1 b/tests/NativeHttpsSmoke.ps1
+new file mode 100644
+index 0000000..acbb936
+--- /dev/null
++++ b/tests/NativeHttpsSmoke.ps1
+@@ -0,0 +1,134 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath, [switch]$Online)
++$ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-native-https-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++function Test-Run([string]$source,[string]$expected,[int]$exitCode=0,[scriptblock]$OnStarted=$null) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if ($null -ne $OnStarted) { & $OnStarted }
++        if (!$p.WaitForExit(30000)) { throw 'Native HTTPS test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = $out.Result.Trim() -replace "`r`n","`n"
++        if ($p.ExitCode -ne $exitCode -or ($exitCode -eq 0 -and $actual -cne $expected) -or
++            ($exitCode -ne 0 -and !$actual.Contains($expected))) {
++            throw "Expected exit=$exitCode, output=$expected; got exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++function Test-Rejected([string]$bad) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $failed = $false
++    try { Invoke-StlCompile -Method $compile -Source $bad -OutputPath $exe -BaseDirectory $root }
++    catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++        $failed = $true
++    }
++    if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
++}
++
++try {
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeHttpsLifecycle.stl')
++    $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeHttpsLifecycle.expected.txt')).Trim() -replace "`r`n","`n"
++    Test-Run $source $expected
++    Write-Host 'PASS HTTPS handles, status, safe headers, timeouts, counts and selective cleanup'
++
++    # A local TCP listener deliberately does not implement TLS. Verify the
++    # first three bytes are a TLS handshake record, not a plaintext request.
++    # Then close it to exercise the error path without Internet or PKI changes.
++    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
++    $listener.Start()
++    try {
++        $port = ([Net.IPEndPoint]$listener.LocalEndpoint).Port
++        $snippet = 's=httpsOpen("127.0.0.1" '+$port+' "GET" "/") writeln s!=uint64 0 writeln httpsSetTimeouts(s 1000 1000 1000 1000) writeln httpsSend(s 0 0) writeln httpsError()>uint32 0 writeln httpsStatus(s) writeln httpsClose(s)'
++        Test-Run $snippet "1`n1`n0`n1`n-1`n1" 0 {
++            $accept = $listener.AcceptTcpClientAsync()
++            if (!$accept.Wait(5000)) { throw 'No TLS connection reached the loopback listener.' }
++            $client = $accept.Result
++            try {
++                $client.ReceiveTimeout = 3000
++                $stream = $client.GetStream()
++                $head = New-Object byte[] 3
++                $got = 0
++                while ($got -lt $head.Length) {
++                    $n = $stream.Read($head,$got,$head.Length-$got)
++                    if ($n -le 0) { throw 'Unexpected EOF before TLS record.' }
++                    $got += $n
++                }
++                if ($head[0] -ne 22 -or $head[1] -ne 3) { throw 'Expected TLS handshake record.' }
++            } finally { $client.Dispose(); $listener.Stop() }
++        }
++    } finally { $listener.Stop() }
++    Write-Host 'PASS secure-wire attempt and recoverable local handshake failure'
++
++    Test-Run 'i=0 while i<32 { httpsOpen("localhost" 443 "GET" "/") i=i+1 } writeln httpsCount() writeln httpsCloseAll() writeln httpsCount()' "32`n32`n0"
++    Test-Run 'i=0 while i<32 { httpsOpen("localhost" 443 "GET" "/") i=i+1 } httpsOpen("localhost" 443 "GET" "/")' 'limit of 32 live requests' 2
++    Test-Run 's=httpsOpen("localhost" 443 "GET" "/") httpsClose(s) httpsClose(s)' 'invalid or closed token' 2
++    Test-Run 's=httpsOpen("localhost" 443 "GET" "/") tcpClose(s)' 'invalid or closed token' 2
++    Test-Run 's=udpOpen6() httpsClose(s)' 'invalid or closed token' 2
++    Test-Run 'httpsOpen("http://localhost" 443 "GET" "/")' 'host must be a plain name' 2
++    Test-Run 'httpsOpen("localhost" 0 "GET" "/")' 'port must be positive' 2
++    Test-Run 'httpsOpen("localhost" 443 "get" "/")' 'method must use uppercase ASCII' 2
++    Test-Run 'httpsOpen("localhost" 443 "GET" "http://localhost")' 'path must start with /' 2
++    Test-Run 's=httpsOpen("localhost" 443 "GET" "/") httpsSetTimeouts(s 0 1000 1000 1000)' 'timeout must be positive' 2
++    Test-Run 's=httpsOpen("localhost" 443 "GET" "/") httpsAddHeader(s "cOnTeNt-LeNgTh: 1")' 'header controlled by HTTP transport' 2
++    Test-Run 's=httpsOpen("localhost" 443 "GET" "/") httpsAddHeader(s "Transfer-Encoding: chunked")' 'header controlled by HTTP transport' 2
++    Test-Run 's=httpsOpen("localhost" 443 "GET" "/") httpsAddHeader(s "Host: other.example")' 'header controlled by HTTP transport' 2
++    Test-Run 's=httpsOpen("localhost" 443 "GET" "/") httpsAddHeader(s "Bad Name: x")' 'invalid header name' 2
++    Test-Run 's=httpsOpen("localhost" 443 "GET" "/") p=memAlloc(1) httpsSend(s p 2)' 'range exceeds allocation' 2
++    Test-Run 's=httpsOpen("localhost" 443 "GET" "/") p=memAlloc(1) memFree(p) httpsSend(s p 1)' 'address not in a live STL allocation' 2
++    Test-Run 's=httpsOpen("localhost" 443 "GET" "/") p=memAlloc(1) httpsRead(s p 1)' 'response is not available' 2
++    Test-Run 's=httpsOpen("localhost" 443 "GET" "/") p=memAlloc(1) httpsRead(s p 0)' 'read length must be positive' 2
++    Test-Run 's=httpsOpen("localhost" 443 "GET" "/") p=memAlloc(3) httpsHeaders(s p 3)' 'header buffer size must be even' 2
++    Write-Host 'PASS stale/foreign tokens, capacity, invalid headers, bounds and state checks'
++    foreach ($bad in @(
++        'httpsOpen("localhost" 443 "GET")', 'httpsOpen(1 443 "GET" "/")',
++        'httpsAddHeader(1 2)', 'httpsSend(1 2)', 'httpsHeader(1 "Content-Type" 2)',
++        'httpsStatus()', 'httpsCount(1)',
++        'function bad() { httpsOpen("localhost" 443 "GET" "/") return uint64 1 } threadStart("bad")',
++        'function httpsCount() { return uint64 1 }',
++        'extern("httpsStatus" "kernel32.dll" "GetTickCount64" "uint64")'
++    )) { Test-Rejected $bad }
++    foreach ($snippet in @('httpsOpen("localhost" 443 "GET" "/")', 'httpsCount()', 'httpsRead(1 1 1)')) {
++        $result = Invoke-StlExecute -Service $service -Source $snippet -BaseDirectory $root -CurrentFile '<main>'
++        if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
++            throw "Interpreter accepted a Native-only HTTPS intrinsic: $snippet"
++        }
++    }
++    Write-Host 'PASS compile-time restrictions and interpreter rejection'
++    if ($Online) {
++        $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeHttpsOnline.stl')
++        $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeHttpsOnline.expected.txt')).Trim() -replace "`r`n","`n"
++        Test-Run $source $expected
++        Write-Host 'PASS verified public HTTPS response, header sizing, status, body and EOF'
++        # This public test endpoint intentionally has an expired certificate.
++        # A reachable endpoint must fail validation (ERROR_WINHTTP_SECURE_FAILURE).
++        Test-Run 's=httpsOpen("expired.badssl.com" 443 "GET" "/") httpsSetTimeouts(s 5000 5000 5000 5000) writeln httpsSend(s 0 0) writeln httpsError()' "0`n12175"
++        Write-Host 'PASS expired certificate rejected'
++    } else { Write-Host 'SKIP public network tests (use -Online)' }
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }
+diff --git a/tests/NativeIpv6AbiFixture.S b/tests/NativeIpv6AbiFixture.S
+index 476a99e..7d163ba 100644
+--- a/tests/NativeIpv6AbiFixture.S
++++ b/tests/NativeIpv6AbiFixture.S
+@@ -146,8 +146,8 @@ mirror_recv6:
+ .globl mirror_find6
+ mirror_find6:
+     mov rax,rdi
+-    shr rax,62
+-    cmp eax,3
++    shr rax,61
++    cmp eax,6
+     jne 3f
+     lea rax,[rip+slots]
+     mov ecx,64
+diff --git a/tests/NativeIpv6AbiFixture.c b/tests/NativeIpv6AbiFixture.c
+index 9caf62e..736a402 100644
+--- a/tests/NativeIpv6AbiFixture.c
++++ b/tests/NativeIpv6AbiFixture.c
+@@ -137,6 +137,7 @@ int main(void) {
+     for(unsigned i=0;i<64;i++) {
+         slots[i].token=TOKEN|(i+1); slots[i].kind=i%2+1; slots[i].family=i%3?23:2;
+         assert(mirror_find6(slots[i].token,0,0)==slots+i);
++        assert(!mirror_find6(slots[i].token | UINT64_C(0x2000000000000000),0,0));
+         assert(mirror_find6(slots[i].token,slots[i].kind,slots[i].family)==slots+i);
+         assert(!mirror_find6(slots[i].token,3-slots[i].kind,0));
+         assert(!mirror_find6(slots[i].token,0,slots[i].family==2?23:2));
+diff --git a/tests/NativeTcpAbiFixture.S b/tests/NativeTcpAbiFixture.S
+index 6263cf3..846144a 100644
+--- a/tests/NativeTcpAbiFixture.S
++++ b/tests/NativeTcpAbiFixture.S
+@@ -19,8 +19,8 @@ free_slot:
+ /* Private RCX=token; RAX=slot or zero. */
+ lookup:
+     mov rax,rcx
+-    shr rax,62
+-    cmp eax,3
++    shr rax,61
++    cmp eax,6
+     jne 2f
+     lea rax,[rip+table]
+     mov edx,64
+@@ -40,7 +40,7 @@ publish:
+     mov [rcx+8],rax
+     mov rax,[rip+sequence]
+     inc rax
+-    mov r10,0x3fffffffffffffff
++    mov r10,0x1fffffffffffffff
+     cmp rax,r10
+     ja open_fail
+     mov [rip+sequence],rax
+diff --git a/tests/NativeTcpAbiFixture.c b/tests/NativeTcpAbiFixture.c
+index 3663b6a..5d68520 100644
+--- a/tests/NativeTcpAbiFixture.c
++++ b/tests/NativeTcpAbiFixture.c
+@@ -96,6 +96,7 @@ int main(void) {
+     fail_open=0;
+     uint64_t server=mirror_open();
+     assert(server==UINT64_C(0xc000000000000001) && !mirror_error());
++    assert(!mirror_close(server | UINT64_C(0x2000000000000000)));
+     assert(mirror_address(server,IP,0,0) && mirror_control(server,4,0));
+     int64_t port=mirror_endpoint(server,0,1);
+     assert(port>0 && port<=65535 && mirror_endpoint(server,0,0)==IP);
+diff --git a/tests/NativeUdpAbiFixture.S b/tests/NativeUdpAbiFixture.S
+index fb5c920..7207325 100644
+--- a/tests/NativeUdpAbiFixture.S
++++ b/tests/NativeUdpAbiFixture.S
+@@ -76,12 +76,12 @@ unexpected:
+     add rsp,104
+     ret
+ 
+-/* RDI=token, ESI=kind (0 accepts both). 32-byte stride, tag 11. */
++/* RDI=token, ESI=kind (0 accepts both). 32-byte stride, tag 110. */
+ .globl mirror_lookup
+ mirror_lookup:
+     mov rax,rdi
+-    shr rax,62
+-    cmp eax,3
++    shr rax,61
++    cmp eax,6
+     jne 3f
+     lea rax,[rip+slots]
+     mov edx,64
+diff --git a/tests/NativeUdpAbiFixture.c b/tests/NativeUdpAbiFixture.c
+index b155758..b128db3 100644
+--- a/tests/NativeUdpAbiFixture.c
++++ b/tests/NativeUdpAbiFixture.c
+@@ -112,6 +112,7 @@ int main(void) {
+     puts("PASS Win64 sendto/recvfrom ABI, 64-bit/zero SOCKET, byte order, empty/truncated datagrams and sender invalidation");
+ 
+     assert(mirror_lookup(a->token,2)==a && mirror_lookup(a->token,0)==a);
++    assert(!mirror_lookup(a->token | UINT64_C(0x2000000000000000),0));
+     assert(!mirror_lookup(a->token,1) && !mirror_lookup(t->token,2) && !mirror_lookup(0,0));
+     uint64_t old=a->token;
+     fail_close=1;
+diff --git a/tests/RunNativeValidation.ps1 b/tests/RunNativeValidation.ps1
+index 298c27b..1ddb35c 100644
+--- a/tests/RunNativeValidation.ps1
++++ b/tests/RunNativeValidation.ps1
+@@ -72,6 +72,7 @@ try {
+     $results += Invoke-Suite 'native-tcp-ready' (Join-Path $PSScriptRoot 'NativeTcpReadySmoke.ps1') ''
+     $results += Invoke-Suite 'native-udp' (Join-Path $PSScriptRoot 'NativeUdpSmoke.ps1') ''
+     $results += Invoke-Suite 'native-ipv6' (Join-Path $PSScriptRoot 'NativeIpv6Smoke.ps1') ''
++    $results += Invoke-Suite 'native-https' (Join-Path $PSScriptRoot 'NativeHttpsSmoke.ps1') ''
+     if ($AggregateFixture) {
+         $fixture = (Resolve-Path -LiteralPath $AggregateFixture).Path
+         $results += Invoke-Suite 'aggregate-abi' (Join-Path $PSScriptRoot 'NativeAggregateABISmoke.ps1') (' -FixtureDll "' + $fixture + '"')

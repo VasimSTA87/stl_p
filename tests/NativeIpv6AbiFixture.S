@@ -146,8 +146,8 @@ mirror_recv6:
 .globl mirror_find6
 mirror_find6:
     mov rax,rdi
-    shr rax,62
-    cmp eax,3
+    shr rax,61
+    cmp eax,6
     jne 3f
     lea rax,[rip+slots]
     mov ecx,64

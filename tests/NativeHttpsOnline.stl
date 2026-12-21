@@ -1,0 +1,34 @@
+// Optional integration test; requires direct Internet access and valid PKI.
+s = httpsOpen("example.com" 443 "GET" "/")
+writeln s != uint64 0
+writeln httpsSetTimeouts(s 5000 5000 5000 5000)
+writeln httpsAddHeader(s "Accept: text/html")
+writeln httpsSend(s 0 0)
+writeln httpsStatus(s)
+writeln httpsError()
+size = httpsHeadersSize(s)
+writeln size > int64 2
+headers = memAlloc(size)
+writeln httpsHeaders(s headers size) > int64 0
+hs = httpsHeaderSize(s "Content-Type")
+writeln hs > int64 2
+h = memAlloc(hs)
+writeln httpsHeader(s "Content-Type" h hs) > int64 0
+writeln memLoad16(h) != uint16 0
+writeln httpsAvailable(s) >= int64 0
+p = memAlloc(4096)
+n = httpsRead(s p 4096)
+total = int64 0
+while n > int64 0 {
+    total += n
+    n = httpsRead(s p 4096)
+}
+writeln n
+writeln total > int64 0
+writeln httpsRead(s p 4096)
+writeln httpsAvailable(s)
+writeln httpsClose(s)
+memFree(p)
+memFree(h)
+memFree(headers)
+writeln memLiveCount()

@@ -254,6 +254,22 @@ namespace STL.Parser
             return new ValueExpression(new DoubleValue(1));
         }
 
+        // The initializer's assignment distinguishes a value-producing
+        // loop from an ordinary expression: i = start condition update value.
+        private Expression ParseArrayComprehension()
+        {
+            string variable = Consume(TokenType.Word).GetText();
+            Consume(TokenType.EQ);
+            Expression initial = Expression();
+            Expression condition = Expression();
+            var increment = AssigmentStatement() as AssigmentStatement;
+            if (increment == null || increment.NativeVariable != variable)
+                throw new StlException(StlErrorKind.Syntax,
+                    "Array comprehension update must assign its loop variable '" + variable + "'.", sourceFile, pos);
+            Expression selector = Expression();
+            return new ArrayComprehensionExpression(variable, initial, condition, increment, selector);
+        }
+
         private Statement IfElse()
         {
             Expression conditional = Expression();
@@ -583,7 +599,14 @@ namespace STL.Parser
 
         private Expression Expression()
         {
-            return LogicalOR();
+            // Ternary selection has lower precedence than || and is
+            // right-associative. The semicolon separates its two results.
+            Expression condition = LogicalOR();
+            if (!Match(TokenType.Question)) return condition;
+            Expression whenTrue = Expression();
+            Consume(TokenType.Semicolon);
+            Expression whenFalse = Expression();
+            return new TernaryExpression(condition, whenTrue, whenFalse);
         }
 
         private Expression LogicalOR()
@@ -764,6 +787,7 @@ namespace STL.Parser
 
         private Expression Unary()
         {
+            if (IsLambdaStart()) return ParseLambda();
             if (LookMatch(0, TokenType.Word) && SizedTypes.IsTypeName(Get(0).GetText()))
             {
                 string type = Consume(TokenType.Word).GetText();
@@ -793,8 +817,42 @@ namespace STL.Parser
             return Primary();
         }
         
+        // A parenthesized word list is a lambda only when followed by =>.
+        // Ordinary grouping and space-separated function arguments are unchanged.
+        private bool IsLambdaStart()
+        {
+            if (LookMatch(0, TokenType.Word) && LookMatch(1, TokenType.Arrow))
+                return true;
+            if (!Check(TokenType.LParen)) return false;
+            int offset = 1;
+            while (LookMatch(offset, TokenType.Word)) offset++;
+            return LookMatch(offset, TokenType.RParen) && LookMatch(offset + 1, TokenType.Arrow);
+        }
+
+        private Expression ParseLambda()
+        {
+            var parameters = new List<string>();
+            var names = new HashSet<string>(StringComparer.Ordinal);
+            bool parenthesized = Match(TokenType.LParen);
+            while (!parenthesized || !Check(TokenType.RParen))
+            {
+                string name = Consume(TokenType.Word).GetText();
+                if (SizedTypes.IsTypeName(name) || !names.Add(name))
+                    throw new StlException(StlErrorKind.Syntax,
+                        "Invalid or duplicate lambda parameter '" + name + "'.", sourceFile, pos);
+                parameters.Add(name);
+                if (!parenthesized) break;
+            }
+            if (parenthesized) Consume(TokenType.RParen);
+            Consume(TokenType.Arrow);
+            Statement body = Check(TokenType.LBrace) ? Block() : new ReturnStatement(Expression());
+            return new LambdaExpression(parameters, body);
+        }
+
         private Expression Primary()
         {
+            if (LookMatch(0, TokenType.Word) && LookMatch(1, TokenType.EQ))
+                return ParseArrayComprehension();
             if (Check(TokenType.Colon)) return new FunctionalExpression(DirectRegisterName());
             if (MachineBlockStart()) return MachineZeroBlock();
             Token current = Get(0);
@@ -814,7 +872,7 @@ namespace STL.Parser
             else if (Match(TokenType.LParen))
             {
                 Expression expression = Expression();
-                Match(TokenType.RParen);
+                Consume(TokenType.RParen);
                 return expression;
             }
             else if (LookMatch(0, TokenType.Word) && LookMatch(1, TokenType.LBracket))

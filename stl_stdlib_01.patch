@@ -1,0 +1,674 @@
+diff --git a/stdlib/stdlib_functional_smoke.stl b/stdlib/stdlib_functional_smoke.stl
+new file mode 100644
+index 0000000..956ef64
+--- /dev/null
++++ b/stdlib/stdlib_functional_smoke.stl
+@@ -0,0 +1,54 @@
++// Requires first-class function values, including the native closures patch.
++// Expected output: PASS STL functional library
++import stl stlfunctional
++
++function stdlibSquare(value) { return value * value }
++function stdlibAdd(accumulator value) { return accumulator + value }
++function stdlibPredicateFactory(limit) { return x => x > limit }
++
++function stdlibFunctionalTest() {
++    stlFnTestFailures = 0
++    stlFnTestInput = newArray(1 2 3 4 5)
++    stlFnTestMap = map(stlFnTestInput stdlibSquare)
++    if len(stlFnTestMap) != 5 { stlFnTestFailures++ }
++    if stlFnTestMap[4] != 25 { stlFnTestFailures++ }
++    stlFnTestInline = map(stlFnTestInput x => x + 1)
++    if stlFnTestInline[0] != 2 { stlFnTestFailures++ }
++
++    stlFnTestLimit = stdlibPredicateFactory(2)
++    stlFnTestFiltered = filter(stlFnTestInput stlFnTestLimit)
++    if len(stlFnTestFiltered) != 3 { stlFnTestFailures++ }
++    if stlFnTestFiltered[0] != 3 { stlFnTestFailures++ }
++    if stlFnTestFiltered[2] != 5 { stlFnTestFailures++ }
++    if reduce(stlFnTestInput stdlibAdd 0) != 15 { stlFnTestFailures++ }
++
++    stlFnTestLambda = (accumulator item) => accumulator + item
++    if reduce(stlFnTestInput stlFnTestLambda 10) != 25 { stlFnTestFailures++ }
++    stlFnTestEmpty = newArray(0)
++    if len(map(stlFnTestEmpty stdlibSquare)) != 0 { stlFnTestFailures++ }
++    if len(filter(stlFnTestEmpty stlFnTestLimit)) != 0 { stlFnTestFailures++ }
++    if reduce(stlFnTestEmpty stdlibAdd 123) != 123 { stlFnTestFailures++ }
++    if stlFnTestInput[0] != 1 { stlFnTestFailures++ }
++
++    stlFnTestCalls = 0
++    stlFnTestCounted = x => {
++        stlFnTestCalls++
++        return x > 3
++    }
++    stlFnTestResult = filter(stlFnTestInput stlFnTestCounted)
++    if len(stlFnTestResult) != 2 { stlFnTestFailures++ }
++    if stlFnTestCalls != 5 { stlFnTestFailures++ }
++
++    each(stlFnTestInput stlFnTestCounted)
++    if stlFnTestCalls != 10 { stlFnTestFailures++ }
++    if len(filter(stlFnTestEmpty stlFnTestCounted)) != 0 { stlFnTestFailures++ }
++    if stlFnTestCalls != 10 { stlFnTestFailures++ }
++    return stlFnTestFailures
++}
++
++stdlibFunctionalFailures = stdlibFunctionalTest()
++if stdlibFunctionalFailures == 0 {
++    writeln "PASS STL functional library"
++} else {
++    writeln "FAILURES " + stdlibFunctionalFailures
++}
+diff --git a/stdlib/stdlib_smoke.stl b/stdlib/stdlib_smoke.stl
+new file mode 100644
+index 0000000..ca088c8
+--- /dev/null
++++ b/stdlib/stdlib_smoke.stl
+@@ -0,0 +1,138 @@
++// Test both interpreter and Native x64. Run from this directory.
++// Expected output: PASS STL standard library
++import stl stlmath
++import stl stlcollections
++
++function stdlibCheck(ok message) {
++    if ok { return 0 }
++    writeln "FAIL " + message
++    return 1
++}
++
++function stdlibTestMathBasic() {
++    stdlibMathBasicFailures = 0
++    stdlibMathBasicFailures += stdlibCheck(mathAbs(float64 -3.5) == float64 3.5 "abs")
++    stdlibMathBasicFailures += stdlibCheck(mathMin(5 2) == float64 2 "min")
++    stdlibMathBasicFailures += stdlibCheck(mathMax(5 2) == float64 5 "max")
++    stdlibMathBasicFailures += stdlibCheck(mathClamp(12 1 10) == float64 10 "clamp upper")
++    stdlibMathBasicFailures += stdlibCheck(mathClamp(0 10 1) == float64 1 "reversed clamp")
++    stdlibMathBasicFailures += stdlibCheck(mathLerp(10 20 0.25) == float64 12.5 "lerp")
++    stdlibMathBasicFailures += stdlibCheck(mathTrunc(float64 -3.75) == int64 -3 "trunc")
++    stdlibMathBasicFailures += stdlibCheck(mathFloor(float64 -3.25) == int64 -4 "floor negative")
++    stdlibMathBasicFailures += stdlibCheck(mathCeil(float64 -3.25) == int64 -3 "ceil negative")
++    stdlibMathBasicFailures += stdlibCheck(mathFloor(int64 9007199254740993) == int64 9007199254740993 "floor exact int64")
++    stdlibMathBasicFailures += stdlibCheck(mathRound(float64 2.5) == int64 3 "round positive tie")
++    stdlibMathBasicFailures += stdlibCheck(mathRound(float64 -2.5) == int64 -3 "round negative tie")
++    return stdlibMathBasicFailures
++}
++
++function stdlibTestMathAdvanced() {
++    stdlibMathAdvancedFailures = 0
++    stdlibMathAdvancedFailures += stdlibCheck(mathAbs(mathSqrt(2) - float64 1.4142135623730951) < float64 0.00000000000001 "sqrt 2")
++    stdlibMathAdvancedFailures += stdlibCheck(mathSqrt(0) == float64 0 "sqrt 0")
++    stdlibMathAdvancedFailures += stdlibCheck(mathSqrt(float64 -4) == float64 -1 "sqrt invalid domain")
++    stdlibMathAdvancedFailures += stdlibCheck(mathSqrt(0.0000000000000004) > float64 0.0000000199 "sqrt tiny")
++    stdlibMathAdvancedFailures += stdlibCheck(mathSqrt(0.0000000000000004) < float64 0.0000000201 "sqrt tiny upper")
++    stdlibMathAdvancedFailures += stdlibCheck(mathPowInt(2 10) == float64 1024 "pow")
++    stdlibMathAdvancedFailures += stdlibCheck(mathPowInt(0 0) == float64 1 "pow zero")
++    stdlibMathAdvancedFailures += stdlibCheck(mathMod(uint64 18446744073709551615 uint64 2) == uint64 1 "exact modulo")
++    stdlibMathAdvancedFailures += stdlibCheck(mathGcd(84 126) == uint64 42 "gcd")
++    stdlibMathAdvancedFailures += stdlibCheck(mathGcd(0 42) == uint64 42 "gcd zero")
++    return stdlibMathAdvancedFailures
++}
++
++function stdlibTestMathIntegers() {
++    stdlibMathIntegersFailures = 0
++    stdlibMathIntegersFailures += stdlibCheck(mathLcm(12 18) == uint64 36 "lcm")
++    stdlibMathIntegersFailures += stdlibCheck(mathLcm(0 0) == uint64 0 "lcm zero")
++    stdlibMathIntegersFailures += stdlibCheck(mathFactorial(20) == uint64 2432902008176640000 "factorial 20")
++    stdlibMathIntegersFailures += stdlibCheck(mathFactorial(0) == uint64 1 "factorial zero")
++    stdlibMathIntegersFailures += stdlibCheck(mathIsPrime(97) == uint1 1 "prime")
++    stdlibMathIntegersFailures += stdlibCheck(mathIsPrime(91) == uint1 0 "composite")
++    stdlibMathIntegersFailures += stdlibCheck(mathIsPrime(1) == uint1 0 "one is not prime")
++    return stdlibMathIntegersFailures
++}
++
++function stdlibTestCollectionsSort() {
++    stdlibCollectionsSortFailures = 0
++    stdlibNumbers = newArray(5 1 3 3 2 4)
++    stdlibAlias = stdlibNumbers
++    collectionsSort(stdlibNumbers)
++    stdlibCollectionsSortFailures += stdlibCheck(stdlibAlias[0] == 1 "sort alias")
++    stdlibCollectionsSortFailures += stdlibCheck(stdlibNumbers[5] == 5 "sort last")
++    stdlibCollectionsSortFailures += stdlibCheck(collectionsBinarySearch(stdlibNumbers 3) == int64 2 "binary first duplicate")
++    stdlibCollectionsSortFailures += stdlibCheck(collectionsBinarySearch(stdlibNumbers 7) == int64 -1 "binary missing")
++    stdlibCollectionsSortFailures += stdlibCheck(collectionsIndexOf(stdlibNumbers 4) == int64 4 "linear search")
++    stdlibCollectionsSortFailures += stdlibCheck(collectionsCount(stdlibNumbers 3) == uint64 2 "count")
++    stdlibCollectionsSortFailures += stdlibCheck(collectionsContains(stdlibNumbers 6) == uint1 0 "contains")
++    stdlibCollectionsSortFailures += stdlibCheck(collectionsSum(stdlibNumbers) == float64 18 "sum")
++    stdlibCollectionsSortFailures += stdlibCheck(collectionsMean(stdlibNumbers) == float64 3 "mean")
++    return stdlibCollectionsSortFailures
++}
++
++function stdlibTestCollectionsCopy() {
++    stdlibCollectionsCopyFailures = 0
++    stdlibNumbers = newArray(1 2 3 3 4 5)
++    stdlibCopy = collectionsCopy(stdlibNumbers)
++    collectionsReverse(stdlibCopy)
++    stdlibCollectionsCopyFailures += stdlibCheck(stdlibCopy[0] == 5 "copy reverse")
++    stdlibCollectionsCopyFailures += stdlibCheck(stdlibNumbers[0] == 1 "independent copy")
++    stdlibSlice = collectionsSlice(stdlibNumbers 1 4)
++    stdlibCollectionsCopyFailures += stdlibCheck(len(stdlibSlice) == 3 "slice length")
++    stdlibCollectionsCopyFailures += stdlibCheck(stdlibSlice[0] == 2 "slice first")
++    stdlibCollectionsCopyFailures += stdlibCheck(stdlibSlice[2] == 3 "slice last")
++    stdlibJoin = collectionsConcat(stdlibSlice stdlibNumbers)
++    stdlibCollectionsCopyFailures += stdlibCheck(len(stdlibJoin) == 9 "concat length")
++    stdlibCollectionsCopyFailures += stdlibCheck(stdlibJoin[3] == 1 "concat boundary")
++    collectionsFill(stdlibSlice 7)
++    stdlibCollectionsCopyFailures += stdlibCheck(stdlibSlice[2] == 7 "fill")
++    stdlibCollectionsCopyFailures += stdlibCheck(stdlibNumbers[1] == 2 "slice independent")
++    return stdlibCollectionsCopyFailures
++}
++
++function stdlibTestCollectionsEmpty() {
++    stdlibCollectionsEmptyFailures = 0
++    stdlibNumbers = newArray(1 2 3 3 4 5)
++    stdlibEmpty = newArray(0)
++    collectionsSort(stdlibEmpty)
++    collectionsReverse(stdlibEmpty)
++    stdlibCollectionsEmptyFailures += stdlibCheck(collectionsIndexOf(stdlibEmpty 0) == int64 -1 "empty search")
++    stdlibCollectionsEmptyFailures += stdlibCheck(collectionsBinarySearch(stdlibEmpty 0) == int64 -1 "empty binary")
++    stdlibCollectionsEmptyFailures += stdlibCheck(len(collectionsCopy(stdlibEmpty)) == 0 "empty copy")
++    stdlibCollectionsEmptyFailures += stdlibCheck(len(collectionsSlice(stdlibNumbers 5 2)) == 0 "reversed slice")
++    stdlibCollectionsEmptyFailures += stdlibCheck(collectionsSum(stdlibEmpty) == float64 0 "empty sum")
++    return stdlibCollectionsEmptyFailures
++}
++
++function stdlibTestCollectionsTyped() {
++    stdlibCollectionsTypedFailures = 0
++    stdlibWide = newArray(uint64 9007199254740995 uint64 9007199254740993 uint64 9007199254740994)
++    collectionsSort(stdlibWide)
++    stdlibCollectionsTypedFailures += stdlibCheck(stdlibWide[0] == uint64 9007199254740993 "exact packed sort")
++    stdlibCollectionsTypedFailures += stdlibCheck(stdlibWide[2] == uint64 9007199254740995 "exact packed ascending")
++    stdlibCollectionsTypedFailures += stdlibCheck(collectionsSumUInt64(stdlibWide) == uint64 27021597764222982 "exact packed sum")
++    collectionsReverse(stdlibWide)
++    stdlibCollectionsTypedFailures += stdlibCheck(stdlibWide[0] == uint64 9007199254740995 "exact packed reverse")
++    stdlibCollectionsTypedFailures += stdlibCheck(collectionsIndexOf(stdlibWide uint64 9007199254740993) == int64 2 "exact packed search")
++    stdlibSigned = newArray(int8 -3 int8 5 int8 -1 int8 0)
++    collectionsSort(stdlibSigned)
++    stdlibCollectionsTypedFailures += stdlibCheck(stdlibSigned[0] == int8 -3 "signed sort first")
++    stdlibCollectionsTypedFailures += stdlibCheck(stdlibSigned[3] == int8 5 "signed sort last")
++    collectionsFill(stdlibSigned int8 -2)
++    stdlibCollectionsTypedFailures += stdlibCheck(stdlibSigned[2] == int8 -2 "typed fill")
++    return stdlibCollectionsTypedFailures
++}
++
++stdlibFailures = 0
++stdlibFailures += stdlibTestMathBasic()
++stdlibFailures += stdlibTestMathAdvanced()
++stdlibFailures += stdlibTestMathIntegers()
++stdlibFailures += stdlibTestCollectionsSort()
++stdlibFailures += stdlibTestCollectionsCopy()
++stdlibFailures += stdlibTestCollectionsEmpty()
++stdlibFailures += stdlibTestCollectionsTyped()
++if stdlibFailures == 0 {
++    writeln "PASS STL standard library"
++} else {
++    writeln "FAILURES " + stdlibFailures
++}
+diff --git a/stdlib/stlcollections.stl b/stdlib/stlcollections.stl
+new file mode 100644
+index 0000000..f8cc65d
+--- /dev/null
++++ b/stdlib/stlcollections.stl
+@@ -0,0 +1,197 @@
++// STL standard library: one-dimensional numeric array algorithms.
++// Import with: import stl stlcollections
++// Numeric search and in-place operations support ordinary numeric arrays
++// and packed numeric arrays. For typed arrays, pass a compatible value.
++// Names beginning with stlCol identify module-local working variables.
++
++// Reverse the original array, preserving its representation and aliases.
++public function collectionsReverse(array) {
++    stlColRevSize = uint64 len(array)
++    if stlColRevSize < uint64 2 { return array }
++    stlColRevLeft = uint64 0
++    stlColRevRight = stlColRevSize - uint64 1
++    stlColRevSaved = array[stlColRevLeft]
++    while stlColRevLeft < stlColRevRight {
++        stlColRevSaved = array[stlColRevLeft]
++        array[stlColRevLeft] = array[stlColRevRight]
++        array[stlColRevRight] = stlColRevSaved
++        stlColRevLeft += uint64 1
++        stlColRevRight -= uint64 1
++    }
++    return array
++}
++
++// In-place ascending heapsort: O(n log n) time, O(1) auxiliary space.
++// No recursion, additional arrays, or conversion of element values.
++public function collectionsSort(array) {
++    stlColSortSize = uint64 len(array)
++    if stlColSortSize < uint64 2 { return array }
++    stlColSortStart = stlColSortSize / uint64 2
++    stlColSortEnd = stlColSortSize
++    stlColSortRoot = uint64 0
++    stlColSortChild = uint64 0
++    stlColSortNext = uint64 0
++    stlColSortSaved = array[uint64 0]
++    while stlColSortEnd > uint64 1 {
++        if stlColSortStart > uint64 0 {
++            stlColSortStart -= uint64 1
++            stlColSortRoot = stlColSortStart
++        } else {
++            stlColSortEnd -= uint64 1
++            stlColSortSaved = array[uint64 0]
++            array[uint64 0] = array[stlColSortEnd]
++            array[stlColSortEnd] = stlColSortSaved
++            stlColSortRoot = uint64 0
++        }
++        // Sift down in the half-open heap [0,end).
++        while stlColSortRoot < stlColSortEnd / uint64 2 {
++            stlColSortChild = stlColSortRoot * uint64 2 + uint64 1
++            stlColSortNext = stlColSortChild + uint64 1
++            if stlColSortNext < stlColSortEnd {
++                if array[stlColSortChild] < array[stlColSortNext] {
++                    stlColSortChild = stlColSortNext
++                }
++            }
++            if array[stlColSortRoot] >= array[stlColSortChild] { break }
++            stlColSortSaved = array[stlColSortRoot]
++            array[stlColSortRoot] = array[stlColSortChild]
++            array[stlColSortChild] = stlColSortSaved
++            stlColSortRoot = stlColSortChild
++        }
++    }
++    return array
++}
++
++// First matching index or -1; exact int64 index.
++public function collectionsIndexOf(array value) {
++    stlColFindIndex = uint64 0
++    stlColFindEnd = uint64 len(array)
++    while stlColFindIndex < stlColFindEnd {
++        if array[stlColFindIndex] == value { return int64 stlColFindIndex }
++        stlColFindIndex += uint64 1
++    }
++    return int64 -1
++}
++
++// First matching index in an ascending sorted array, or -1.
++public function collectionsBinarySearch(array value) {
++    stlColBinaryLow = uint64 0
++    stlColBinaryHigh = uint64 len(array)
++    stlColBinaryEnd = stlColBinaryHigh
++    while stlColBinaryLow < stlColBinaryHigh {
++        stlColBinaryMiddle = stlColBinaryLow + (stlColBinaryHigh - stlColBinaryLow) / uint64 2
++        if array[stlColBinaryMiddle] < value {
++            stlColBinaryLow = stlColBinaryMiddle + uint64 1
++        } else {
++            stlColBinaryHigh = stlColBinaryMiddle
++        }
++    }
++    if stlColBinaryLow < stlColBinaryEnd {
++        if array[stlColBinaryLow] == value { return int64 stlColBinaryLow }
++    }
++    return int64 -1
++}
++
++public function collectionsContains(array value) {
++    if collectionsIndexOf(array value) >= int64 0 { return uint1 1 }
++    return uint1 0
++}
++
++public function collectionsCount(array value) {
++    stlColCountIndex = uint64 0
++    stlColCountEnd = uint64 len(array)
++    stlColCountResult = uint64 0
++    while stlColCountIndex < stlColCountEnd {
++        if array[stlColCountIndex] == value { stlColCountResult += uint64 1 }
++        stlColCountIndex += uint64 1
++    }
++    return stlColCountResult
++}
++
++// Fill in place. The caller must provide a compatible element value.
++public function collectionsFill(array value) {
++    stlColFillIndex = uint64 0
++    stlColFillEnd = uint64 len(array)
++    while stlColFillIndex < stlColFillEnd {
++        array[stlColFillIndex] = value
++        stlColFillIndex += uint64 1
++    }
++    return array
++}
++
++// Sum as float64. Very large integer values can round in this conversion.
++public function collectionsSum(array) {
++    stlColSumIndex = uint64 0
++    stlColSumEnd = uint64 len(array)
++    stlColSumResult = float64 0
++    while stlColSumIndex < stlColSumEnd {
++        stlColSumResult += float64 array[stlColSumIndex]
++        stlColSumIndex += uint64 1
++    }
++    return stlColSumResult
++}
++
++// Exact unsigned sum; rejects overflow by the normal STL rules.
++public function collectionsSumUInt64(array) {
++    stlColSumUIndex = uint64 0
++    stlColSumUEnd = uint64 len(array)
++    stlColSumUResult = uint64 0
++    stlColSumUElement = uint64 0
++    while stlColSumUIndex < stlColSumUEnd {
++        stlColSumUElement = array[stlColSumUIndex]
++        stlColSumUResult += stlColSumUElement
++        stlColSumUIndex += uint64 1
++    }
++    return stlColSumUResult
++}
++
++// Mean of a nonempty numeric array; empty input is a division-by-zero error.
++public function collectionsMean(array) {
++    return collectionsSum(array) / float64 len(array)
++}
++
++// Copy the half-open interval [start,stop) of an ordinary numeric array.
++// Bounds are clamped to the array; a reversed interval returns an empty array.
++// Packed numeric arrays should use the type-preserving in-place functions.
++public function collectionsSlice(array start stop) {
++    stlColSliceStartChecked = uint64 0
++    stlColSliceStopChecked = uint64 0
++    stlColSliceStartChecked = start
++    stlColSliceStopChecked = stop
++    start = uint64 stlColSliceStartChecked
++    stop = uint64 stlColSliceStopChecked
++    stlColSliceEnd = uint64 len(array)
++    if start > stlColSliceEnd { start = stlColSliceEnd }
++    if stop > stlColSliceEnd { stop = stlColSliceEnd }
++    if stop < start { stop = start }
++    stlColSliceSize = stop - start
++    stlColSliceResult = newArray(stlColSliceSize)
++    stlColSliceIndex = uint64 0
++    while stlColSliceIndex < stlColSliceSize {
++        stlColSliceResult[stlColSliceIndex] = array[start + stlColSliceIndex]
++        stlColSliceIndex += uint64 1
++    }
++    return stlColSliceResult
++}
++
++public function collectionsCopy(array) {
++    return collectionsSlice(array uint64 0 uint64 len(array))
++}
++
++// Concatenate ordinary numeric arrays without changing either input.
++public function collectionsConcat(left right) {
++    stlColConcatLeft = uint64 len(left)
++    stlColConcatRight = uint64 len(right)
++    stlColConcatResult = newArray(stlColConcatLeft + stlColConcatRight)
++    stlColConcatIndex = uint64 0
++    while stlColConcatIndex < stlColConcatLeft {
++        stlColConcatResult[stlColConcatIndex] = left[stlColConcatIndex]
++        stlColConcatIndex += uint64 1
++    }
++    stlColConcatIndex = uint64 0
++    while stlColConcatIndex < stlColConcatRight {
++        stlColConcatResult[stlColConcatLeft + stlColConcatIndex] = right[stlColConcatIndex]
++        stlColConcatIndex += uint64 1
++    }
++    return stlColConcatResult
++}
+diff --git a/stdlib/stlfunctional.stl b/stdlib/stlfunctional.stl
+new file mode 100644
+index 0000000..30b4248
+--- /dev/null
++++ b/stdlib/stlfunctional.stl
+@@ -0,0 +1,68 @@
++// STL standard library: higher-order operations on arrays.
++// Import with: import stl stlfunctional
++// Requires first-class function values (native closures patch for Native x64).
++// Argument order: array, callback, then initial value for reduce.
++// map/filter output ordinary numeric arrays in Native x64. Use plain
++// numeric callbacks with map and ordinary numeric input with filter.
++// Names beginning with stlFn identify module-local working variables.
++
++// One callback invocation per element, in index order.
++public function map(array callback) {
++    stlFnMapEnd = uint64 len(array)
++    stlFnMapResult = newArray(stlFnMapEnd)
++    stlFnMapIndex = uint64 0
++    while stlFnMapIndex < stlFnMapEnd {
++        stlFnMapResult[stlFnMapIndex] = callback(array[stlFnMapIndex])
++        stlFnMapIndex += uint64 1
++    }
++    return stlFnMapResult
++}
++
++// Stable filter. Each predicate runs exactly once; selected values retain
++// their order. Uses a temporary array of at most the input length.
++public function filter(array callback) {
++    stlFnFilterEnd = uint64 len(array)
++    stlFnFilterBuffer = newArray(stlFnFilterEnd)
++    stlFnFilterIndex = uint64 0
++    stlFnFilterCount = uint64 0
++    while stlFnFilterIndex < stlFnFilterEnd {
++        stlFnFilterValue = array[stlFnFilterIndex]
++        if callback(stlFnFilterValue) {
++            stlFnFilterBuffer[stlFnFilterCount] = stlFnFilterValue
++            stlFnFilterCount += uint64 1
++        }
++        stlFnFilterIndex += uint64 1
++    }
++    stlFnFilterResult = newArray(stlFnFilterCount)
++    stlFnFilterIndex = uint64 0
++    while stlFnFilterIndex < stlFnFilterCount {
++        stlFnFilterResult[stlFnFilterIndex] = stlFnFilterBuffer[stlFnFilterIndex]
++        stlFnFilterIndex += uint64 1
++    }
++    return stlFnFilterResult
++}
++
++// Left fold: callback(accumulator element), including the first element.
++// Empty arrays return the original initial value and never call callback.
++// Keep the accumulator's type stable in Native x64.
++public function reduce(array callback initial) {
++    stlFnReduceEnd = uint64 len(array)
++    stlFnReduceIndex = uint64 0
++    while stlFnReduceIndex < stlFnReduceEnd {
++        initial = callback(initial array[stlFnReduceIndex])
++        stlFnReduceIndex += uint64 1
++    }
++    return initial
++}
++
++// Invoke callback on each element for effects; return input array unchanged
++// by this routine itself (the callback may choose to mutate objects).
++public function each(array callback) {
++    stlFnEachEnd = uint64 len(array)
++    stlFnEachIndex = uint64 0
++    while stlFnEachIndex < stlFnEachEnd {
++        callback(array[stlFnEachIndex])
++        stlFnEachIndex += uint64 1
++    }
++    return array
++}
+diff --git a/stdlib/stlmath.stl b/stdlib/stlmath.stl
+new file mode 100644
+index 0000000..f10f6a5
+--- /dev/null
++++ b/stdlib/stlmath.stl
+@@ -0,0 +1,187 @@
++// STL standard library: mathematics, implemented entirely in STL.
++// Import with: import stl stlmath
++// Real-valued functions use float64. Integer functions use uint64 or int64.
++// Names beginning with stlMath identify module-local working variables.
++
++public function mathAbs(x) {
++    x = float64 x
++    if x < float64 0 { return -x }
++    return x
++}
++
++public function mathMin(a b) {
++    a = float64 a
++    b = float64 b
++    if a < b { return a }
++    return b
++}
++
++public function mathMax(a b) {
++    a = float64 a
++    b = float64 b
++    if a > b { return a }
++    return b
++}
++
++// Reversed bounds are accepted and normalized.
++public function mathClamp(x low high) {
++    x = float64 x
++    low = float64 low
++    high = float64 high
++    if low > high {
++        stlMathClampSwap = low
++        low = high
++        high = stlMathClampSwap
++    }
++    if x < low { return low }
++    if x > high { return high }
++    return x
++}
++
++// Linear interpolation; t outside [0,1] extrapolates.
++public function mathLerp(a b t) {
++    a = float64 a
++    b = float64 b
++    t = float64 t
++    return a * (float64 1 - t) + b * t
++}
++
++// Rounding to a signed 64-bit integer; input and result must fit int64.
++public function mathTrunc(x) {
++    return int64 x
++}
++
++public function mathFloor(x) {
++    stlMathFloorWhole = int64 x
++    x = float64 x
++    if x < float64 stlMathFloorWhole {
++        stlMathFloorWhole -= int64 1
++    }
++    return stlMathFloorWhole
++}
++
++public function mathCeil(x) {
++    stlMathCeilWhole = int64 x
++    x = float64 x
++    if x > float64 stlMathCeilWhole {
++        stlMathCeilWhole += int64 1
++    }
++    return stlMathCeilWhole
++}
++
++// Round nearest; ties go away from zero.
++public function mathRound(x) {
++    stlMathRoundWhole = int64 x
++    x = float64 x
++    stlMathRoundPart = x - float64 stlMathRoundWhole
++    if stlMathRoundPart >= float64 0.5 {
++        stlMathRoundWhole += int64 1
++    }
++    if stlMathRoundPart <= float64 -0.5 {
++        stlMathRoundWhole -= int64 1
++    }
++    return stlMathRoundWhole
++}
++
++// Square root by normalized Newton iteration.
++// Negative real inputs return -1. Zero returns zero.
++// Scaling into [1,4) keeps iteration stable for tiny and large inputs.
++public function mathSqrt(x) {
++    x = float64 x
++    if x < float64 0 { return float64 -1 }
++    if x == float64 0 { return float64 0 }
++    stlMathSqrtScale = float64 1
++    while x >= float64 4 {
++        x = x / float64 4
++        stlMathSqrtScale = stlMathSqrtScale * float64 2
++    }
++    while x < float64 1 {
++        x = x * float64 4
++        stlMathSqrtScale = stlMathSqrtScale / float64 2
++    }
++    stlMathSqrtGuess = float64 2
++    stlMathSqrtStep = 0
++    while stlMathSqrtStep < 16 {
++        stlMathSqrtGuess = (stlMathSqrtGuess + x / stlMathSqrtGuess) / float64 2
++        stlMathSqrtStep++
++    }
++    return stlMathSqrtGuess * stlMathSqrtScale
++}
++
++// An implicit assignment to a uint64 cell checks nonnegativity, integrality
++// and range without converting exact integers through binary64.
++public function mathCheckedUInt64(value) {
++    stlMathCheckedResult = uint64 0
++    stlMathCheckedResult = value
++    return stlMathCheckedResult
++}
++
++// Integer exponent >= 0. Exponentiation by squaring: O(log exponent).
++// 0^0 is defined as 1. Float overflow follows STL numeric rules.
++public function mathPowInt(base exponent) {
++    base = float64 base
++    exponent = uint64 mathCheckedUInt64(exponent)
++    stlMathPowResult = float64 1
++    while exponent > uint64 0 {
++        stlMathPowHalf = exponent / uint64 2
++        if exponent - stlMathPowHalf * uint64 2 != uint64 0 {
++            stlMathPowResult = stlMathPowResult * base
++        }
++        exponent = stlMathPowHalf
++        if exponent > uint64 0 { base = base * base }
++    }
++    return stlMathPowResult
++}
++
++// Unsigned integer functions require nonnegative integral inputs.
++// Fractional, negative or out-of-range inputs fail checked conversion.
++// Division by zero and uint64 overflow follow STL's checked arithmetic.
++public function mathMod(a b) {
++    a = uint64 mathCheckedUInt64(a)
++    b = uint64 mathCheckedUInt64(b)
++    return a - (a / b) * b
++}
++
++public function mathGcd(a b) {
++    a = uint64 mathCheckedUInt64(a)
++    b = uint64 mathCheckedUInt64(b)
++    while b != uint64 0 {
++        stlMathGcdRemainder = a - (a / b) * b
++        a = b
++        b = stlMathGcdRemainder
++    }
++    return a
++}
++
++public function mathLcm(a b) {
++    a = uint64 mathCheckedUInt64(a)
++    b = uint64 mathCheckedUInt64(b)
++    if a == uint64 0 { return uint64 0 }
++    if b == uint64 0 { return uint64 0 }
++    return (a / mathGcd(a b)) * b
++}
++
++// Exact result for 0..20; larger results overflow uint64.
++public function mathFactorial(n) {
++    n = uint64 mathCheckedUInt64(n)
++    stlMathFactResult = uint64 1
++    while n > uint64 1 {
++        stlMathFactResult = stlMathFactResult * n
++        n -= uint64 1
++    }
++    return stlMathFactResult
++}
++
++// Trial division. Uses n/d rather than d*d to avoid uint64 overflow.
++public function mathIsPrime(n) {
++    n = uint64 mathCheckedUInt64(n)
++    if n < uint64 2 { return uint1 0 }
++    if n == uint64 2 { return uint1 1 }
++    if n - (n / uint64 2) * uint64 2 == uint64 0 { return uint1 0 }
++    stlMathPrimeDivisor = uint64 3
++    while stlMathPrimeDivisor <= n / stlMathPrimeDivisor {
++        if n - (n / stlMathPrimeDivisor) * stlMathPrimeDivisor == uint64 0 { return uint1 0 }
++        stlMathPrimeDivisor += uint64 2
++    }
++    return uint1 1
++}

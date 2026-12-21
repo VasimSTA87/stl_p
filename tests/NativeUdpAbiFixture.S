@@ -76,12 +76,12 @@ unexpected:
     add rsp,104
     ret
 
-/* RDI=token, ESI=kind (0 accepts both). 32-byte stride, tag 11. */
+/* RDI=token, ESI=kind (0 accepts both). 32-byte stride, tag 110. */
 .globl mirror_lookup
 mirror_lookup:
     mov rax,rdi
-    shr rax,62
-    cmp eax,3
+    shr rax,61
+    cmp eax,6
     jne 3f
     lea rax,[rip+slots]
     mov edx,64

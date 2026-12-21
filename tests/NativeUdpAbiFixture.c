@@ -112,6 +112,7 @@ int main(void) {
     puts("PASS Win64 sendto/recvfrom ABI, 64-bit/zero SOCKET, byte order, empty/truncated datagrams and sender invalidation");
 
     assert(mirror_lookup(a->token,2)==a && mirror_lookup(a->token,0)==a);
+    assert(!mirror_lookup(a->token | UINT64_C(0x2000000000000000),0));
     assert(!mirror_lookup(a->token,1) && !mirror_lookup(t->token,2) && !mirror_lookup(0,0));
     uint64_t old=a->token;
     fail_close=1;

@@ -42,6 +42,8 @@ namespace STL.Expressions
             }
             Value foreignValue;
             if (STL.Compiler.Native.ForeignInterpreter.TryInvoke(name, values, out foreignValue, this)) return foreignValue;
+            LambdaValue lambda = Variables.FindLambda(name);
+            if (lambda != null) return lambda.Execute(values);
             Function function = Functions.Get(name);
             if (function is ArrayFunction && size > 1 && arguments[0] is ExplicitTypeExpression)
                 return ArrayValue.FromTypedInitializers(values);

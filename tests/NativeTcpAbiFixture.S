@@ -19,8 +19,8 @@ free_slot:
 /* Private RCX=token; RAX=slot or zero. */
 lookup:
     mov rax,rcx
-    shr rax,62
-    cmp eax,3
+    shr rax,61
+    cmp eax,6
     jne 2f
     lea rax,[rip+table]
     mov edx,64
@@ -40,7 +40,7 @@ publish:
     mov [rcx+8],rax
     mov rax,[rip+sequence]
     inc rax
-    mov r10,0x3fffffffffffffff
+    mov r10,0x1fffffffffffffff
     cmp rax,r10
     ja open_fail
     mov [rip+sequence],rax

@@ -1,0 +1,441 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 4637fb8..cced3f5 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -1111,6 +1111,14 @@ namespace STL.Compiler.Native
+             var comparison = expression as ConditionalExpression;
+             if (comparison != null)
+             { RequireWorkerExpression(comparison.NativeLeft, nativeThread); RequireWorkerExpression(comparison.NativeRight, nativeThread); return; }
++            var ternary = expression as TernaryExpression;
++            if (ternary != null)
++            {
++                RequireWorkerExpression(ternary.Condition, nativeThread);
++                RequireWorkerExpression(ternary.WhenTrue, nativeThread);
++                RequireWorkerExpression(ternary.WhenFalse, nativeThread);
++                return;
++            }
+             var unary = expression as UnaryExpression;
+             if (unary != null) { RequireWorkerExpression(unary.NativeOperand, nativeThread); return; }
+             if (nativeThread)
+@@ -1388,6 +1396,24 @@ namespace STL.Compiler.Native
+                 if (!explicitInteger.NativeHasLiteral) InferExpression(explicitInteger.NativeOperand, locals);
+                 return target;
+             }
++            var ternary = expression as TernaryExpression;
++            if (ternary != null)
++            {
++                ValueKind? conditionKind = InferExpression(ternary.Condition, locals);
++                if (conditionKind.HasValue && !IsNumericKind(conditionKind.Value) &&
++                    !IsSizedNumeric(conditionKind.Value) && conditionKind.Value != ValueKind.RuntimeNumeric)
++                    throw new CompilerException("Native: ternary condition must be numeric.", 0);
++                ValueKind? whenTrue = InferExpression(ternary.WhenTrue, locals);
++                ValueKind? whenFalse = InferExpression(ternary.WhenFalse, locals);
++                if (whenTrue == ValueKind.RuntimeNumeric || whenFalse == ValueKind.RuntimeNumeric)
++                    throw new CompilerException("Native: explicitly convert runtime-typed ternary results.", 0);
++                if (whenTrue.HasValue && whenFalse.HasValue && whenTrue.Value != whenFalse.Value)
++                    throw new CompilerException("Native: ternary results must have the same type (" +
++                        whenTrue.Value + " versus " + whenFalse.Value + "). Use explicit conversions.", 0);
++                // A known branch can seed recursive return-type inference.
++                // Every pass rechecks the other branch once it is known.
++                return whenTrue ?? whenFalse;
++            }
+             var literal = expression as ValueExpression;
+             if (literal != null)
+             {
+@@ -3529,6 +3555,9 @@ namespace STL.Compiler.Native
+ 
+         private bool IsKnownText(Expression expression)
+         {
++            var ternary = expression as TernaryExpression;
++            if (ternary != null)
++                return IsKnownText(ternary.WhenTrue) && IsKnownText(ternary.WhenFalse);
+             var literal = expression as ValueExpression;
+             if (literal != null) return literal.NativeValue is StringValue;
+             var variable = expression as VariableExpression;
+@@ -4259,8 +4288,38 @@ namespace STL.Compiler.Native
+             return (expression is ConditionalExpression || (unary != null && unary.NativeOperator == '!')) && ContainsRuntimeNumeric(expression);
+         }
+ 
++        private ValueKind EmitTernary(TernaryExpression expression)
++        {
++            var otherwise = new X64Emitter.Label();
++            var end = new X64Emitter.Label();
++
++            // Evaluate the condition once. Execute exactly one value branch;
++            // both paths produce the selected raw value in XMM0.
++            int conditionSlots = emitter.SlotCount;
++            RequireCondition(expression.Condition);
++            emitter.ClearTemporariesSince(conditionSlots);
++            emitter.JumpIfFalse(otherwise);
++
++            int trueSlots = emitter.SlotCount;
++            ValueKind trueKind = EmitExpression(expression.WhenTrue);
++            emitter.ClearTemporariesSince(trueSlots);
++            emitter.Jump(end);
++
++            emitter.Mark(otherwise);
++            int falseSlots = emitter.SlotCount;
++            ValueKind falseKind = EmitExpression(expression.WhenFalse);
++            emitter.ClearTemporariesSince(falseSlots);
++            if (trueKind != falseKind)
++                throw new CompilerException("Native: ternary results must have the same type (" +
++                    trueKind + " versus " + falseKind + "). Use explicit conversions.", 0);
++            emitter.Mark(end);
++            return trueKind;
++        }
++
+         private ValueKind EmitExpression(Expression expression)
+         {
++            var ternary = expression as TernaryExpression;
++            if (ternary != null) return EmitTernary(ternary);
+             if (IsStableRuntimeBoolean(expression))
+             {
+                 RuntimeCell result;
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index a03bbd0..1b834e6 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -70,7 +70,7 @@ namespace STL.Editor
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+-            @"(?<comment>//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))|(?<str>""(?:\\[\s\S]|[^""\\])*?(?:""|\z))|(?<reg>:(?:[er]?(?:[abcd]x|si|di)|[abcd]l|[sd]il|r(?:[89]|1[0-5])[bwd]?|xmm[0-5])\b)|(?<num>\#[0-9a-fA-F]+|\b\d+(?:\.\d*)?)|(?<word>\b[\p{L}_][\p{L}\p{Nd}_]*\b)|(?<op>[+\-*/=<>!&|^~\[\]{}(),.`])",
++            @"(?<comment>//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))|(?<str>""(?:\\[\s\S]|[^""\\])*?(?:""|\z))|(?<reg>:(?:[er]?(?:[abcd]x|si|di)|[abcd]l|[sd]il|r(?:[89]|1[0-5])[bwd]?|xmm[0-5])\b)|(?<num>\#[0-9a-fA-F]+|\b\d+(?:\.\d*)?)|(?<word>\b[\p{L}_][\p{L}\p{Nd}_]*\b)|(?<op>[+\-*/=<>!&|^~\[\]{}(),.`?;])",
+             RegexOptions.Compiled);
+ 
+         private static HashSet<string> Words(string text)
+diff --git a/STL/Expressions/TernaryExpression.cs b/STL/Expressions/TernaryExpression.cs
+new file mode 100644
+index 0000000..9d9fae9
+--- /dev/null
++++ b/STL/Expressions/TernaryExpression.cs
+@@ -0,0 +1,31 @@
++using STL.LIb;
++using STL.Parser;
++
++namespace STL.Expressions
++{
++    // A value-producing choice, not a statement or a callable lambda.
++    internal sealed class TernaryExpression : Expression
++    {
++        internal Expression Condition { get; private set; }
++        internal Expression WhenTrue { get; private set; }
++        internal Expression WhenFalse { get; private set; }
++
++        internal TernaryExpression(Expression condition, Expression whenTrue, Expression whenFalse)
++        {
++            Condition = condition;
++            WhenTrue = whenTrue;
++            WhenFalse = whenFalse;
++        }
++
++        public Value Eval()
++        {
++            Value condition = Condition.Eval();
++            if (!(condition is DoubleValue) && !(condition is SizedNumber) && !(condition is NullValue))
++                throw new StlException(StlErrorKind.Runtime, "Ternary condition must be numeric.");
++            // Use STL's truth conversion: explicitly sized values must be 0
++            // or 1, while legacy numbers use zero/nonzero. Never evaluate
++            // the unselected result, including calls and side effects.
++            return condition.ToBool() ? WhenTrue.Eval() : WhenFalse.Eval();
++        }
++    }
++}
+diff --git a/STL/Parser/Lexer.cs b/STL/Parser/Lexer.cs
+index 4c8d278..71d4980 100644
+--- a/STL/Parser/Lexer.cs
++++ b/STL/Parser/Lexer.cs
+@@ -6,7 +6,7 @@ namespace STL.Parser
+ {
+     internal class Lexer
+     {
+-        private static readonly string operatorChars = "+-*/()=<>!&|^~{},[]`.:";
++        private static readonly string operatorChars = "+-*/()=<>!&|^~{},[]`.:?;";
+ 
+         private static Dictionary<string, TokenType> operators;
+         private readonly string input;
+@@ -44,6 +44,8 @@ namespace STL.Parser
+                 {"<", TokenType.LT },
+                 {">", TokenType.GT },
+                 {",", TokenType.Comma },
++                {"?", TokenType.Question },
++                {";", TokenType.Semicolon },
+                 {"`", TokenType.Point },
+                 {".", TokenType.Point },
+ 
+diff --git a/STL/Parser/Parser.cs b/STL/Parser/Parser.cs
+index 26c81d9..9c7e822 100644
+--- a/STL/Parser/Parser.cs
++++ b/STL/Parser/Parser.cs
+@@ -583,7 +583,14 @@ namespace STL.Parser
+ 
+         private Expression Expression()
+         {
+-            return LogicalOR();
++            // Ternary selection has lower precedence than || and is
++            // right-associative. The semicolon separates its two results.
++            Expression condition = LogicalOR();
++            if (!Match(TokenType.Question)) return condition;
++            Expression whenTrue = Expression();
++            Consume(TokenType.Semicolon);
++            Expression whenFalse = Expression();
++            return new TernaryExpression(condition, whenTrue, whenFalse);
+         }
+ 
+         private Expression LogicalOR()
+diff --git a/STL/Parser/TokenType.cs b/STL/Parser/TokenType.cs
+index a6d3ea0..ea55d13 100644
+--- a/STL/Parser/TokenType.cs
++++ b/STL/Parser/TokenType.cs
+@@ -46,6 +46,8 @@
+         LTEQ,
+         GT,
+         GTEQ,
++        Question,
++        Semicolon,
+ 
+         LParen,
+         RParen,
+diff --git a/STL/STL.csproj b/STL/STL.csproj
+index 218014c..b5de9f6 100644
+--- a/STL/STL.csproj
++++ b/STL/STL.csproj
+@@ -148,6 +148,7 @@
+     <Compile Include="Editor\StlExecutionService.cs" />
+     <Compile Include="Expressions\ArrayAccesExpression.cs" />
+     <Compile Include="Expressions\ContitionalExpression.cs" />
++    <Compile Include="Expressions\TernaryExpression.cs" />
+     <Compile Include="Expressions\BinaryExpression.cs" />
+     <Compile Include="Expressions\Expression.cs" />
+     <Compile Include="Expressions\StructureExpression.cs" />
+diff --git a/docs/STL-TERNARY.md b/docs/STL-TERNARY.md
+new file mode 100644
+index 0000000..a24090e
+--- /dev/null
++++ b/docs/STL-TERNARY.md
+@@ -0,0 +1,43 @@
++# Тернарний оператор STL
++
++Тернарний оператор повертає одне з двох значень залежно від умови:
++
++```stl
++a = 10 > 4 ? "true" ; "false"
++writeln a
++```
++
++Форма: `condition ? whenTrue ; whenFalse`. Символ `;` є
++роздільником двох результатів тернарного виразу, а не обов'язковим
++завершенням інструкції STL. Вираз можна присвоювати змінній, передавати
++як аргумент, повертати з функції та вкладати в інший вираз.
++
++```stl
++maxValue = 10 > 20 ? 10 ; 20
++writeln (maxValue > 10 ? 100 ; 0) + 1
++
++function signText(n) {
++    return n > 0 ? "positive" ; n < 0 ? "negative" ; "zero"
++}
++
++writeln signText(0)
++```
++
++Оператор має нижчий пріоритет, ніж логічні та арифметичні оператори,
++і правоасоціативний. Умова обчислюється один раз. Обчислюється лише
++одна з гілок, тому виклики та побічні ефекти іншої не виконуються.
++Умова допускає числа STL або null (хибне значення). Числа з явно
++заданим типом в логічному контексті мають дорівнювати 0 або 1.
++
++Інтерпретатор повертає саме обране значення; наявні правила типізації
++присвоєння залишаються чинними. Нативний x64-компілятор вимагає
++однакового типу результатів обох гілок, зокрема одного й того ж
++явного цілого типу або типу масиву. Для різних числових типів виконайте
++явне перетворення гілок. RuntimeNumeric-результати також потребують явного
++перетворення.
++
++Тестування після збирання STL у Windows:
++
++```powershell
++powershell -ExecutionPolicy Bypass -File tests/TernarySmoke.ps1 -AssemblyPath STL/bin/x64/Release/STL.exe
++```
+diff --git a/tests/RunNativeValidation.ps1 b/tests/RunNativeValidation.ps1
+index 298c27b..5827aa2 100644
+--- a/tests/RunNativeValidation.ps1
++++ b/tests/RunNativeValidation.ps1
+@@ -60,6 +60,7 @@ try {
+     $results += Invoke-Suite 'editor-worker' (Join-Path $PSScriptRoot 'EditorWorkerSmoke.ps1') '' 'Exe'
+     $results += Invoke-Suite 'no-emulated-lowlevel' (Join-Path $PSScriptRoot 'NoEmulatedLowLevelSmoke.ps1') '' 'Exe'
+     $results += Invoke-Suite 'typed-bitwise' (Join-Path $PSScriptRoot 'TypedBitwiseSmoke.ps1') ''
++    $results += Invoke-Suite 'ternary' (Join-Path $PSScriptRoot 'TernarySmoke.ps1') ''
+     $results += Invoke-Suite 'array-memory' (Join-Path $PSScriptRoot 'NativeArrayMemorySmoke.ps1') ''
+     $results += Invoke-Suite 'binary-files' (Join-Path $PSScriptRoot 'NativeBinaryFilesSmoke.ps1') ''
+     $results += Invoke-Suite 'raw-structures' (Join-Path $PSScriptRoot 'NativeRawStructuresSmoke.ps1') ''
+diff --git a/tests/Ternary.expected.txt b/tests/Ternary.expected.txt
+new file mode 100644
+index 0000000..a7f6d7b
+--- /dev/null
++++ b/tests/Ternary.expected.txt
+@@ -0,0 +1,19 @@
++true
++false
++101
++2
++4
++21
++3
++9007199254740993
++9007199254740994
++2
++condition
++yes
++21
++no
++42
++7
++120
++ok
++8
+diff --git a/tests/Ternary.stl b/tests/Ternary.stl
+new file mode 100644
+index 0000000..2668782
+--- /dev/null
++++ b/tests/Ternary.stl
+@@ -0,0 +1,42 @@
++// String selection, precedence and nested expressions.
++a = 10 > 4 ? "true" ; "false"
++writeln a
++a = 10 < 4 ? "true" ; "false"
++writeln a
++writeln 1 + 2 * 3 == 7 ? 101 ; 0
++writeln false ? 1 ; true ? 2 ; 3
++writeln true ? false ? 0 ; 4 ; 5
++writeln (false ? 10 ; 20) + 1
++writeln len(10 > 4 ? "abc" ; "x")
++writeln true ? uint64 9007199254740993 ; uint64 9007199254740994
++writeln false ? uint64 9007199254740993 ; uint64 9007199254740994
++
++array = true ? newArray(1 2) ; newArray(3 4)
++writeln array[1]
++
++function predicate() {
++    writeln "condition"
++    return 1
++}
++function yes() {
++    writeln "yes"
++    return 21
++}
++function no() {
++    writeln "no"
++    return 42
++}
++
++writeln predicate() ? yes() ; no()
++writeln false ? yes() ; no()
++writeln true ? int8 7 ; (int8 1 / int8 0)
++
++function factorial(n) {
++    return n == 0 ? 1 ; n * factorial(n - 1)
++}
++writeln factorial(5)
++writeln uint1 0 ? "bad" ; "ok"
++
++if (1 == 1 ? 1 ; 0) {
++    writeln 8
++}
+diff --git a/tests/TernarySmoke.ps1 b/tests/TernarySmoke.ps1
+new file mode 100644
+index 0000000..ba623bb
+--- /dev/null
++++ b/tests/TernarySmoke.ps1
+@@ -0,0 +1,91 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$serviceType = $assembly.GetType('STL.Editor.StlExecutionService', $true)
++$service = [Activator]::CreateInstance($serviceType, $true)
++$execute = $serviceType.GetMethod('Execute')
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-ternary-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++
++function Normalize([string]$text) { return ($text -replace "`r`n", "`n").TrimEnd([char]10) }
++
++function Test-Interpreter([string]$source, [string]$expected) {
++    $result = $execute.Invoke($service, [object[]]@($source, $root, '<main>', $false))
++    $failure = $result.GetType().GetProperty('Error').GetValue($result, $null)
++    $output = $result.GetType().GetProperty('Output').GetValue($result, $null)
++    if ($null -ne $failure) { throw ('Interpreter failed: ' + $failure) }
++    if ((Normalize $output) -cne $expected) {
++        throw "Interpreter expected '$expected', got '$output'"
++    }
++}
++
++function Reject-Interpreter([string]$source, [string]$diagnostic) {
++    $result = $execute.Invoke($service, [object[]]@($source, $root, '<main>', $false))
++    $failure = $result.GetType().GetProperty('Error').GetValue($result, $null)
++    if ($null -eq $failure -or !$failure.Message.Contains($diagnostic)) {
++        throw "Expected interpreter error '$diagnostic' for '$source', got '$failure'"
++    }
++}
++
++function Test-Native([string]$source, [string]$expected) {
++    $exe = Join-Path $root 'ternary.exe'
++    $compile.Invoke($null, [object[]]@($source, $exe, $root, $null)) | Out-Null
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(10000)) { throw 'Native ternary timed out.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timed out.' }
++        if ($p.ExitCode -ne 0 -or (Normalize $out.Result) -cne $expected) {
++            throw "Native expected '$expected', got '$($out.Result)' (exit=$($p.ExitCode), stderr=$($err.Result))"
++        }
++    }
++    finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++function Reject-Native([string]$source, [string]$diagnostic) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $rejected = $false
++    try { $compile.Invoke($null, [object[]]@($source, $exe, $root, $null)) | Out-Null }
++    catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException' -or !$e.Message.Contains($diagnostic)) { throw }
++        $rejected = $true
++    }
++    if (!$rejected -or (Test-Path -LiteralPath $exe)) { throw "Expected compiler error '$diagnostic' for '$source'" }
++}
++
++try {
++    $program = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'Ternary.stl')
++    $expected = Normalize (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'Ternary.expected.txt'))
++    Test-Interpreter $program $expected
++    Test-Native $program $expected
++
++    Test-Interpreter 'writeln false ? 12 ; "mixed"' 'mixed'
++    Test-Interpreter 'writeln true ? 12 ; "mixed"' '12'
++    Reject-Interpreter 'a = 1 ? 2' 'Expected Semicolon'
++    Reject-Interpreter 'a = 1 ? 2 ;' 'EOF'
++    Reject-Interpreter 'a = "true" ? 1 ; 0' 'Ternary condition must be numeric'
++    Reject-Interpreter 'a = uint8 2 ? 1 ; 0' 'must be 0 or 1'
++    Reject-Native 'a = true ? 12 ; "mixed" writeln a' 'ternary results must have the same type'
++    Reject-Native 'a = "true" ? 1 ; 0 writeln a' 'ternary condition must be numeric'
++    Write-Host 'PASS: ternary selection, branch laziness, nesting, typed values, recursion and diagnostics.'
++}
++finally { Remove-Item -LiteralPath $root -Recurse -Force }

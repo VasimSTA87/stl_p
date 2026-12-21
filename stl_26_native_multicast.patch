@@ -1,0 +1,1228 @@
+diff --git a/ROADMAP.md b/ROADMAP.md
+index bb513eb..41c0147 100644
+--- a/ROADMAP.md
++++ b/ROADMAP.md
+@@ -117,3 +117,16 @@
+   mirror. Потрібна перевірка Windows після звичайного збирання.
+   Сирі TLS/DTLS-сокети, multicast, асинхронне DNS, IOCP та потокобезпечний
+   мережевий доступ залишаються у плані; етап 0.3 не завершено.
++
++## Multicast (0.3, патч 26)
++- Додано 28 функцій Native x64 для IPv4/IPv6 multicast: join/leave,
++  source-specific membership, block/unblock, вихідні інтерфейси,
++  TTL/hops, loopback, reuse/exclusive та читання налаштувань.
++- Використано чинні токени UDP, перевірені буфери, Win64 ip_mreq,
++  ip_mreq_source, ipv6_mreq і GROUP_SOURCE_REQ. Відсутні нові
++  зовнішні залежності; ОС керує членством та звільняє його при close.
++- Додано Windows smoke/опційний локальний мережевий тест, виконання
++  ізольованих машинних послідовностей і Linux Win64 ABI mirror.
++  Справжні Winsock IPv6 source filters і повна інтеграція Windows
++  потребують перевірки. Наступні задачі: сирі TLS/DTLS-сокети,
++  асинхронне DNS, IOCP та потокобезпечний мережевий доступ.
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 65bc15a..3e1f392 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -415,6 +415,69 @@ namespace STL.Compiler.Native
+             }
+         }
+ 
++        // Membership option numbers are Windows ws2ipdef.h constants.
++        private static int MulticastMembershipOption(string name)
++        {
++            switch (name)
++            {
++                case "udpJoin4": case "udpJoin6": return 12;
++                case "udpLeave4": case "udpLeave6": return 13;
++                case "udpJoinSource4": return 15;
++                case "udpLeaveSource4": return 16;
++                case "udpBlockSource4": return 17;
++                case "udpUnblockSource4": return 18;
++                case "udpBlockSource6": return 43;
++                case "udpUnblockSource6": return 44;
++                case "udpJoinSource6": return 45;
++                case "udpLeaveSource6": return 46;
++                default: return 0;
++            }
++        }
++
++        private static bool TryMulticastOption(string name, out int family, out int level,
++            out int option, out ValueKind argument)
++        {
++            family = name.EndsWith("6", StringComparison.Ordinal) ? 23 : 2;
++            level = family == 23 ? 41 : 0;
++            argument = ValueKind.uint1;
++            switch (name)
++            {
++                case "udpSetMulticastInterface4": case "udpMulticastInterface4":
++                case "udpSetMulticastInterface6": case "udpMulticastInterface6":
++                    option = 9; argument = ValueKind.uint32; return true;
++                case "udpSetMulticastTtl4": case "udpMulticastTtl4":
++                case "udpSetMulticastHops6": case "udpMulticastHops6":
++                    option = 10; argument = ValueKind.uint8; return true;
++                case "udpSetMulticastLoop4": case "udpMulticastLoop4":
++                case "udpSetMulticastLoop6": case "udpMulticastLoop6":
++                    option = 11; return true;
++                case "udpSetReuseAddress": case "udpReuseAddress":
++                    family = 0; level = 0xFFFF; option = 4; return true;
++                case "udpSetExclusiveAddressUse": case "udpExclusiveAddressUse":
++                    family = 0; level = 0xFFFF; option = ~4; return true;
++                default: option = 0; return false;
++            }
++        }
++
++        private static bool IsMulticastIntrinsic(string name)
++        {
++            int family, level, option; ValueKind argument;
++            return MulticastMembershipOption(name) != 0 ||
++                TryMulticastOption(name, out family, out level, out option, out argument);
++        }
++
++        private static ValueKind MulticastResultKind(string name, int count)
++        {
++            int membership = MulticastMembershipOption(name);
++            bool ipv6 = name.EndsWith("6", StringComparison.Ordinal);
++            bool setter = name.StartsWith("udpSet", StringComparison.Ordinal);
++            int arity = membership == 0 ? (setter ? 2 : 1) :
++                ipv6 ? (membership <= 13 ? 2 : 3) : (membership <= 13 ? 3 : 4);
++            if (count != arity) throw BuiltinArity(name, arity);
++            // Getters preserve all DWORD values and reserve -1 for OS errors.
++            return membership != 0 || setter ? ValueKind.uint1 : ValueKind.int64;
++        }
++
+         private static bool IsIpv6Intrinsic(string name)
+         {
+             switch (name)
+@@ -1533,6 +1596,11 @@ namespace STL.Compiler.Native
+                     httpsUsed = true;
+                     return HttpsResultKind(call.NativeName, args.Count);
+                 }
++                if (IsMulticastIntrinsic(call.NativeName))
++                {
++                    tcpApiUsed = true;
++                    return MulticastResultKind(call.NativeName, args.Count);
++                }
+                 if (IsIpv6Intrinsic(call.NativeName))
+                 {
+                     tcpApiUsed = true;
+@@ -2404,7 +2472,7 @@ namespace STL.Compiler.Native
+         {
+             if (name.StartsWith(":", StringComparison.Ordinal) || IsArrayMemoryIntrinsic(name) ||
+                 IsRawStructureIntrinsic(name) || IsThreadIntrinsic(name) || IsSyncIntrinsic(name) ||
+-                IsClockIntrinsic(name) || IsTcpIntrinsic(name) || IsUdpIntrinsic(name) || IsIpv6Intrinsic(name) || IsHttpsIntrinsic(name)) return true;
++                IsClockIntrinsic(name) || IsTcpIntrinsic(name) || IsUdpIntrinsic(name) || IsIpv6Intrinsic(name) || IsHttpsIntrinsic(name) || IsMulticastIntrinsic(name)) return true;
+             bool store, bigEndian; ValueKind kind;
+             if (TryMemoryAccess(name, out store, out kind, out bigEndian)) return true;
+             string operation; int width, arity;
+@@ -2557,6 +2625,51 @@ namespace STL.Compiler.Native
+             return result;
+         }
+ 
++        private ValueKind EmitMulticastIntrinsic(FunctionalExpression call)
++        {
++            string name = call.NativeName;
++            var args = call.NativeArguments;
++            ValueKind result = MulticastResultKind(name, args.Count);
++            ForeignSignature error = tcpImports["WSAGetLastError"];
++            int token = EmitSocketWord(args[0], ValueKind.uint64, name);
++            int membership = MulticastMembershipOption(name);
++            if (membership != 0)
++            {
++                bool ipv6 = name.EndsWith("6", StringComparison.Ordinal);
++                bool filtered = membership > 13;
++                if (ipv6)
++                {
++                    int group = EmitSocketWord(args[1], ValueKind.uint64, name);
++                    int source = filtered ? EmitSocketWord(args[2], ValueKind.uint64, name) : -1;
++                    emitter.MachineUdpMembership6(token, group, source, membership,
++                        threadGetId, tcpImports["setsockopt"], error);
++                }
++                else
++                {
++                    int group = EmitSocketWord(args[1], ValueKind.uint32, name);
++                    int source = filtered ? EmitSocketWord(args[2], ValueKind.uint32, name) : -1;
++                    int local = EmitSocketWord(args[filtered ? 3 : 2], ValueKind.uint32, name);
++                    emitter.MachineUdpMembership4(token, group, source, local, membership,
++                        threadGetId, tcpImports["setsockopt"], error);
++                }
++            }
++            else
++            {
++                int family, level, option; ValueKind argument;
++                if (!TryMulticastOption(name, out family, out level, out option, out argument))
++                    throw new CompilerException("Native: unknown multicast operation.", 0);
++                if (name.StartsWith("udpSet", StringComparison.Ordinal))
++                {
++                    int value = EmitSocketWord(args[1], argument, name);
++                    emitter.MachineUdpMulticastSet(token, value, level, option, family,
++                        threadGetId, tcpImports["setsockopt"], error);
++                }
++                else emitter.MachineUdpMulticastGet(token, level, option, family, argument == ValueKind.uint1,
++                    threadGetId, tcpImports["getsockopt"], error);
++            }
++            return result;
++        }
++
+         private ValueKind EmitIpv6Intrinsic(FunctionalExpression call)
+         {
+             string name = call.NativeName;
+@@ -2896,6 +3009,7 @@ namespace STL.Compiler.Native
+             if (IsTcpIntrinsic(name)) return EmitTcpIntrinsic(call);
+             if (IsUdpIntrinsic(name)) return EmitUdpIntrinsic(call);
+             if (IsIpv6Intrinsic(name)) return EmitIpv6Intrinsic(call);
++            if (IsMulticastIntrinsic(name)) return EmitMulticastIntrinsic(call);
+             if (IsHttpsIntrinsic(name)) return EmitHttpsIntrinsic(call);
+             if (IsClockIntrinsic(name))
+             {
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 46935ff..df4018b 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -3082,16 +3082,158 @@ namespace STL.Compiler.Native
+ 
+         public void MachineTcpSetOption(int token, int value, int level, int option,
+             ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind = 1, int family = 0)
++        {
++            SocketSetOptionBuffer(token, value, 4, level, option, owner, operation, error, kind, family);
++        }
++
++        // Multicast uses private Winsock option buffers. No raw SOCKET
++        // escapes; owner, protocol, family and tracked pointers are checked.
++        private void SocketSetOptionBuffer(int token, int address, int length, int level, int option,
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind, int family)
+         {
+             LoadTcpSocket(token, owner, kind, family);
+             Emit(0xBA); Int32(level);
+             Emit(0x41, 0xB8); Int32(option);
+-            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(value); // DWORD*
+-            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(4);
++            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(address);
++            Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(length);
+             CallImport(operation.IatOffset);
+             TcpBoolResult(error);
+         }
+ 
++        // STL IPv4 words are host-order 0xAABBCCDD. All IN_ADDR fields
++        // (including the IPv4 encoded interface selector) are network-order.
++        private void WriteMulticastIpv4(int value, int address)
++        {
++            Emit(0x8B, 0x84, 0x24); Int32(value);
++            Emit(0x0F, 0xC8);
++            Emit(0x89, 0x84, 0x24); Int32(address);
++        }
++
++        public void MachineUdpMembership4(int token, int group, int source, int local, int option,
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
++        {
++            CheckThreadOwner(owner);
++            LoadSlot(group); ValueToRax();
++            Emit(0xC1, 0xE8, 0x1C, 0x83, 0xF8, 0x0E); // 224.0.0.0/4
++            RuntimeCheck(0x84, "multicast: IPv4 group must be in 224.0.0.0/4");
++            if (source >= 0)
++            {
++                LoadSlot(source); ValueToRax();
++                Emit(0xC1, 0xE8, 0x18, 0x85, 0xC0);
++                RuntimeCheck(0x85, "multicast: IPv4 source must be unicast");
++                Emit(0x3D); Int32(224);
++                RuntimeCheck(0x82, "multicast: IPv4 source must be unicast");
++            }
++            // Windows ip_mreq is {group, interface}; ip_mreq_source is
++            // {group, source, interface} (Linux's structure order differs).
++            int request = TcpSockaddr(source < 0 ? 8 : 16);
++            WriteMulticastIpv4(group, request);
++            if (source >= 0) WriteMulticastIpv4(source, request + 4);
++            WriteMulticastIpv4(local, request + (source < 0 ? 4 : 8));
++            SocketSetOptionBuffer(token, request, source < 0 ? 8 : 12, 0, option,
++                owner, operation, error, 2, 2);
++        }
++
++        // RDX points to a checked STL IPv6 endpoint. Port is ignored for
++        // membership. Copy 16 network-order address bytes + host scope ID.
++        private void WriteMulticastMreq6(int address)
++        {
++            Emit(0x48, 0x8B, 0x02, 0x48, 0x89, 0x84, 0x24); Int32(address);
++            Emit(0x48, 0x8B, 0x42, 0x08, 0x48, 0x89, 0x84, 0x24); Int32(address + 8);
++            Emit(0x8B, 0x42, 0x14, 0x89, 0x84, 0x24); Int32(address + 16);
++        }
++
++        // RDX -> endpoint; address -> zero-filled 128-byte SOCKADDR_STORAGE.
++        // The sockaddr_in6 port/flowinfo and storage padding remain zero.
++        private void WriteMulticastSockaddr6(int address)
++        {
++            Emit(0x66, 0xC7, 0x84, 0x24); Int32(address); Emit(0x17, 0);
++            Emit(0x48, 0x8B, 0x02, 0x48, 0x89, 0x84, 0x24); Int32(address + 8);
++            Emit(0x48, 0x8B, 0x42, 0x08, 0x48, 0x89, 0x84, 0x24); Int32(address + 16);
++            Emit(0x8B, 0x42, 0x14, 0x89, 0x84, 0x24); Int32(address + 24);
++        }
++
++        private void CheckMulticastEndpoint6(int endpoint)
++        {
++            LoadPointerRdx(endpoint);
++            Emit(0x66, 0x83, 0x7A, 0x12, 0);
++            RuntimeCheck(0x84, "ipv6: endpoint reserved word must be zero");
++        }
++
++        public void MachineUdpMembership6(int token, int group, int source, int option,
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
++        {
++            CheckThreadOwner(owner);
++            CheckIpv6EndpointBuffer(group);
++            if (source >= 0) CheckIpv6EndpointBuffer(source);
++            // ipv6_mreq = 20 bytes. GROUP_SOURCE_REQ (Win64) = 264:
++            // index DWORD, padding DWORD, group STORAGE, source STORAGE.
++            int request = TcpSockaddr(source < 0 ? 24 : 264);
++            CheckMulticastEndpoint6(group);
++            Emit(0x80, 0x3A, 0xFF);
++            RuntimeCheck(0x84, "multicast: IPv6 group must start with ff");
++            if (source < 0)
++            {
++                WriteMulticastMreq6(request);
++                SocketSetOptionBuffer(token, request, 20, 41, option, owner, operation, error, 2, 23);
++            }
++            else
++            {
++                Emit(0x8B, 0x42, 0x14, 0x89, 0x84, 0x24); Int32(request);
++                WriteMulticastSockaddr6(request + 8);
++                CheckMulticastEndpoint6(source);
++                Emit(0x80, 0x3A, 0xFF);
++                RuntimeCheck(0x85, "multicast: IPv6 source must be unicast");
++                Emit(0x48, 0x8B, 0x02, 0x48, 0x0B, 0x42, 0x08);
++                CheckRaxNonzero("multicast: IPv6 source must be unicast");
++                Emit(0x8B, 0x42, 0x14, 0x85, 0xC0);
++                var scopeOk = new Label(); JumpCondition(0x84, scopeOk);
++                Emit(0x3B, 0x84, 0x24); Int32(request);
++                RuntimeCheck(0x84, "multicast: IPv6 source scope must match group interface");
++                Mark(scopeOk);
++                WriteMulticastSockaddr6(request + 136);
++                SocketSetOptionBuffer(token, request, 264, 41, option, owner, operation, error, 2, 23);
++            }
++        }
++
++        public void MachineUdpMulticastSet(int token, int value, int level, int option, int family,
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
++        {
++            if (family == 2 && level == 0 && option == 9)
++            {
++                int network = NewSlot(); ClearNamedRoot(network);
++                WriteMulticastIpv4(value, network);
++                value = network;
++            }
++            SocketSetOptionBuffer(token, value, 4, level, option, owner, operation, error, 2, family);
++        }
++
++        public void MachineUdpMulticastGet(int token, int level, int option, int family, bool boolean,
++            ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
++        {
++            int value = NewSlot(), length = NewSlot();
++            ClearNamedRoot(value);
++            Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(4);
++            LoadTcpSocket(token, owner, 2, family);
++            Emit(0xBA); Int32(level);
++            Emit(0x41, 0xB8); Int32(option);
++            Emit(0x4C, 0x8D, 0x8C, 0x24); Int32(value);
++            Emit(0x48, 0x8D, 0x84, 0x24); Int32(length);
++            Emit(0x48, 0x89, 0x44, 0x24, 0x20);
++            CallImport(operation.IatOffset);
++            var failed = new Label(); var done = new Label();
++            Emit(0x85, 0xC0); JumpCondition(0x85, failed);
++            Emit(0x83, 0xBC, 0x24); Int32(length); Emit(4);
++            RuntimeCheck(0x84, "multicast: unexpected socket option length");
++            Emit(0x8B, 0x84, 0x24); Int32(value);
++            // Winsock IP_MULTICAST_IF getter returns a host-order interface
++            // index, not the address accepted by the setter. Do not swap.
++            if (boolean) Emit(0x85, 0xC0, 0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0);
++            TcpClearError(); RaxToValue(); Jump(done);
++            Mark(failed); TcpSaveError(error); LoadInteger(ulong.MaxValue);
++            Mark(done);
++        }
++
+         private readonly Label tcpPollRuntime = new Label();
+         private readonly Label tcpResolveRuntime = new Label();
+         private readonly Label ipv6ResolveRuntime = new Label();
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index 14eb6ea..c6cbff4 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -67,7 +67,8 @@ namespace STL.Editor
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+         private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount threadStart threadWait threadReady threadJoin threadJoinAll threadCount threadId threadSleep eventCreate eventSet eventReset semaphoreCreate semaphoreRelease mutexCreate mutexRelease syncWait syncPoll syncClose syncCount syncCloseAll clockTicks clockFrequency ipv4 tcpOpen tcpBind tcpConnect tcpListen tcpAccept tcpSend tcpReceive tcpShutdown tcpSetReceiveTimeout tcpSetSendTimeout tcpLocalPort tcpPeerPort tcpLocalAddress tcpPeerAddress tcpClose tcpCount tcpCloseAll tcpError tcpSetBlocking tcpPendingBytes tcpSocketError tcpPoll tcpPollMany tcpSetNoDelay tcpSetKeepAlive tcpResolve4 tcpResolveAll4 udpOpen udpBind udpConnect udpSend udpReceive udpSendTo udpReceiveFrom udpSenderAddress udpSenderPort udpLocalAddress udpLocalPort udpPeerAddress udpPeerPort udpSetBlocking udpSetReceiveTimeout udpSetSendTimeout udpSetBroadcast udpPendingBytes udpSocketError udpPoll udpPollMany netPollMany udpCount udpClose udpCloseAll udpError ipv6Endpoint ipv6Text netResolve6 tcpOpen6 udpOpen6 tcpBind6 tcpConnect6 udpBind6 udpConnect6 udpSendTo6 udpReceiveFrom6 tcpLocalEndpoint6 tcpPeerEndpoint6 udpLocalEndpoint6 udpPeerEndpoint6 udpSenderEndpoint6 netFamily netSetV6Only httpsOpen httpsSetTimeouts httpsAddHeader httpsSend httpsStatus httpsRead httpsAvailable httpsHeadersSize httpsHeaderSize httpsHeaders httpsHeader httpsClose httpsCount httpsCloseAll httpsError atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+-        private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins);
++        private const string MulticastBuiltins = "udpJoin4 udpJoin6 udpLeave4 udpLeave6 udpJoinSource4 udpLeaveSource4 udpBlockSource4 udpUnblockSource4 udpBlockSource6 udpUnblockSource6 udpJoinSource6 udpLeaveSource6 udpSetMulticastInterface4 udpMulticastInterface4 udpSetMulticastInterface6 udpMulticastInterface6 udpSetMulticastTtl4 udpMulticastTtl4 udpSetMulticastHops6 udpMulticastHops6 udpSetMulticastLoop4 udpMulticastLoop4 udpSetMulticastLoop6 udpMulticastLoop6 udpSetReuseAddress udpReuseAddress udpSetExclusiveAddressUse udpExclusiveAddressUse";
++        private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins + " " + MulticastBuiltins);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+         private static readonly Regex Tokens = new Regex(
+             @"(?<comment>//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))|(?<str>""(?:\\[\s\S]|[^""\\])*?(?:""|\z))|(?<reg>:(?:[er]?(?:[abcd]x|si|di)|[abcd]l|[sd]il|r(?:[89]|1[0-5])[bwd]?|xmm[0-5])\b)|(?<num>\#[0-9a-fA-F]+|\b\d+(?:\.\d*)?)|(?<word>\b[\p{L}_][\p{L}\p{Nd}_]*\b)|(?<op>[+\-*/=<>!&|^~\[\]{}(),.`])",
+@@ -830,7 +831,7 @@ namespace STL.Editor
+             Match containing = Tokens.Matches(source).Cast<Match>().FirstOrDefault(m => m.Index < end && m.Index + m.Length >= end && (m.Groups["str"].Success || m.Groups["comment"].Success));
+             if (containing != null) return;
+             string prefix = c.GetTextRange(start, end - start);
+-            var candidates = Words(Keywords + " " + Types + " " + Builtins + " pi e zero");
++            var candidates = Words(Keywords + " " + Types + " " + Builtins + " " + MulticastBuiltins + " pi e zero");
+             foreach (Match m in Tokens.Matches(source)) if (m.Groups["word"].Success) candidates.Add(m.Value);
+             var matches = candidates.Where(x => x.StartsWith(prefix, StringComparison.Ordinal) && x != prefix).OrderBy(x => x, StringComparer.Ordinal).Take(200).ToArray();
+             if (matches.Length > 0) c.AutoCShow(end - start, string.Join(" ", matches)); else c.AutoCCancel();
+diff --git a/docs/STL-NATIVE-IPV6.md b/docs/STL-NATIVE-IPV6.md
+index 2b63cc3..1ff7c38 100644
+--- a/docs/STL-NATIVE-IPV6.md
++++ b/docs/STL-NATIVE-IPV6.md
+@@ -169,8 +169,8 @@ layout and fifth/sixth arguments; it tests 64-slot registry indexing.
+ Neither test runs the C# compiler or emitted Windows PE.
+ 
+ Patch 25 provides separate HTTPS requests via WinHTTP (see STL-NATIVE-HTTPS.md).
+-Still pending: raw TLS/DTLS sockets, asynchronous DNS, multicast join/leave and
+-IOCP/thread-safe sockets. IPv6 networking alone is not encrypted or
++Patch 26 adds multicast membership, source filters and options (see STL-NATIVE-MULTICAST.md).
++Still pending: raw TLS/DTLS sockets, asynchronous DNS and IOCP/thread-safe sockets. IPv6 networking alone is not encrypted or
+ authenticated.
+ 
+ Microsoft API references:
+diff --git a/docs/STL-NATIVE-MULTICAST.md b/docs/STL-NATIVE-MULTICAST.md
+new file mode 100644
+index 0000000..53933f6
+--- /dev/null
++++ b/docs/STL-NATIVE-MULTICAST.md
+@@ -0,0 +1,188 @@
++# Native multicast (patch 26)
++
++Native Windows x64 UDP sockets now support group membership, per-source
++filters, interface selection, hop limits, local delivery settings and
++port sharing. All 28 new intrinsics use the existing Winsock registry
++and cached udpError(). No external library installation is needed.
++They are owner-thread-only; the interpreter and restricted native
++worker/callback expressions do not implement these intrinsics.
++
++## Membership (12 functions)
++
++All return uint1: 1 for success, 0 for an OS failure.
++
++| IPv4 | Meaning |
++|---|---|
++| udpJoin4(s group local) | Join all sources in an IPv4 multicast group |
++| udpLeave4(s group local) | Leave that membership |
++| udpJoinSource4(s group source local) | Join only the indicated source |
++| udpLeaveSource4(s group source local) | Leave the source-specific membership |
++| udpBlockSource4(s group source local) | Block a source in an all-sources membership |
++| udpUnblockSource4(s group source local) | Remove the block |
++
++group, source and local are uint32 IPv4 words (use ipv4 to construct
++them). group must be in 224.0.0.0/4. source must start with an octet
++in 1..223 (the OS can reject addresses not valid on that network).
++local is a local IPv4 address, 0 for OS default, or a positive
++24-bit interface index: Windows interprets a nonzero 0.x.x.x value
++as an encoded interface index. Always use the same membership selector
++when joining/leaving; explicit interfaces avoid ambiguity.
++
++| IPv6 | Meaning |
++|---|---|
++| udpJoin6(s groupEndpoint) | Join all sources in an IPv6 multicast group |
++| udpLeave6(s groupEndpoint) | Leave that membership |
++| udpJoinSource6(s groupEndpoint sourceEndpoint) | Join a source-specific group |
++| udpLeaveSource6(s groupEndpoint sourceEndpoint) | Leave the source-specific membership |
++| udpBlockSource6(s groupEndpoint sourceEndpoint) | Block a source |
++| udpUnblockSource6(s groupEndpoint sourceEndpoint) | Remove the block |
++
++Each endpoint argument is a tracked pointer to the existing 24-byte
++IPv6 endpoint (see STL-NATIVE-IPV6.md). The group must start with ff;
++the scope field (offset 20) selects a host-order interface index,
++0 meaning OS default. Source must not be multicast or all-zero;
++its scope must be 0 or equal to the group's interface index.
++Port is ignored for membership (and set to 0 in source-filter requests).
++The reserved 16-bit field must be zero. For link-local groups, select
++the interface explicitly. Do not mutate buffers concurrently with calls.
++
++Membership is maintained by Winsock, not a duplicate STL table.
++Repeated joins, leaves of absent groups, unsupported source filters,
++conflicting INCLUDE/EXCLUDE modes, invalid interfaces, etc. follow
++the OS result. Close releases the socket and its memberships. An
++all-sources join followed by block/unblock is distinct from a
++source-specific join/leave. Membership is not authentication or
++encryption and does not guarantee delivery.
++
++## Socket options (16 functions)
++
++Setters return uint1 (1 success, 0 OS error).
++Getters return int64 (nonnegative value, or -1 OS error), preserving
++the entire DWORD range without losing a failure sentinel. Boolean
++getters normalize nonzero to 1.
++
++| Set | Get | Input / returned value |
++|---|---|---|
++| udpSetMulticastInterface4(s local) | udpMulticastInterface4(s) | Set address/encoded index/default 0; get host-order interface index |
++| udpSetMulticastTtl4(s ttl) | udpMulticastTtl4(s) | uint8 (0..255) |
++| udpSetMulticastLoop4(s enabled) | udpMulticastLoop4(s) | uint1 (0/1) |
++| udpSetMulticastInterface6(s index) | udpMulticastInterface6(s) | uint32 host-order index; 0 default |
++| udpSetMulticastHops6(s hops) | udpMulticastHops6(s) | uint8 (0..255) |
++| udpSetMulticastLoop6(s enabled) | udpMulticastLoop6(s) | uint1 (0/1) |
++| udpSetReuseAddress(s enabled) | udpReuseAddress(s) | uint1 (both families) |
++| udpSetExclusiveAddressUse(s enabled) | udpExclusiveAddressUse(s) | uint1 (both families) |
++
++Interface setters select outgoing multicast traffic, not membership
++interfaces. Windows' IPv4 interface getter returns a numeric interface
++index in host order even when the setter was given an IPv4 address.
++TTL/hops 0 limits traffic to the local host; 1 limits it to the link.
++Windows loopback control applies to the receiving membership socket
++(unlike the POSIX IPv4 sender-side option).
++Enable address reuse **before bind** only when intentionally sharing
++a multicast port. Reuse can allow other sockets to bind and interfere
++with unicast traffic; it is disabled by default. For a private unicast
++UDP port, use exclusive address use before bind instead; do not enable
++both. This API never changes either option implicitly.
++
++Existing udpBind/udpBind6, udpSendTo/udpSendTo6, udpPoll and
++udpReceiveFrom/udpReceiveFrom6 are used for multicast I/O. Bind a
++receiver to the intended local port (usually the wildcard address,
++not the group) before joining. Sender need not join. A receive timeout
++or poll is recommended. Use a group appropriate to your network;
++this example chooses an administratively scoped group.
++
++## Example — receive one local IPv4 multicast datagram
++
++```stl
++group = ipv4(239 255 27 26)
++local = uint32 0
++s = udpOpen()
++if s != uint64 0 {
++    if udpBind(s 0 5000) == uint1 1 {
++        if udpJoin4(s group local) == uint1 1 {
++            p = memAlloc(1024)
++            if udpPoll(s 1 3000) == int32 1 {
++                writeln udpReceiveFrom(s p 1024)
++            }
++            memFree(p)
++            udpLeave4(s group local)
++        } else {
++            writeln udpError()
++        }
++    }
++    udpClose(s)
++}
++```
++
++Equivalent sender: open UDP, set outgoing interface and TTL, allocate a
++byte buffer, call udpSendTo(s p size group 5000), free the buffer and
++close. For IPv6 use ipv6Endpoint("ff02::26" 5000 index endpoint),
++udpSendTo6 and the matching interface/hop setters. Use an actual local
++interface index (Windows: Get-NetIPInterface).
++
++## Implementation and error handling
++
++- All setters/membership operations pass a private, aligned, zeroed
++  Win64 buffer and exact argument length to setsockopt. The getter
++  checks the returned length (4 bytes) and uses getsockopt.
++- ip_mreq = 8 bytes, ip_mreq_source = 12 (Windows order: group, source,
++  interface), ipv6_mreq = 20, Win64 GROUP_SOURCE_REQ = 264 (interface
++  DWORD, padding DWORD, two 128-byte SOCKADDR_STORAGE records).
++  IN_ADDRs are network-order; IPv6 address bytes stay network-order,
++  interface/scope indices and numeric options are host-order.
++- Source filters use IP_ADD/DROP_SOURCE_MEMBERSHIP, IP_BLOCK/UNBLOCK_SOURCE
++  for IPv4 and MCAST_* source-filter options for IPv6 at IPPROTO_IPV6.
++- A stale, foreign, TCP or wrong-family token, incorrect argument type,
++  unsafe endpoint buffer, invalid multicast group/source, nonzero
++  reserved field or out-of-range TTL/boolean is a fatal programming
++  error. OS failures return the documented sentinel and set udpError.
++  Read the cached error before the next successful network operation.
++
++## Validation
++
++After the normal Windows x64 developer build:
++
++```powershell
++powershell -ExecutionPolicy Bypass -File tests/NativeMulticastSmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++```
++
++The default suite exercises option round-trips, error/cache handling,
++type/arity, token/family/source/scope/length guards and cleanup.
++No external host or network packet is required. IPv6 must be enabled.
++
++Optional real multicast tests require a multicast-capable interface,
++local firewall permission and valid local address/index. List them
++with Get-NetIPConfiguration or Get-NetIPInterface, then pass the actual
++values, for example:
++
++```powershell
++powershell -ExecutionPolicy Bypass -File tests/NativeMulticastSmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe -IPv4Interface 192.168.1.23 -IPv6Interface 12
++```
++
++The test sends only TTL=0 local IPv4 datagrams; it checks fan-out,
++blocking/unblocking and source-specific join/leave. The optional IPv6
++test checks scoped join/leave (not actual IPv6 packet delivery). The
++specific address/index above are examples, not defaults. Source-filter
++support can vary by Windows network configuration.
++
++Independent Linux x86-64 tests:
++
++```sh
++python3 tests/verify_multicast_layout.py
++gcc -std=c11 -Wall -Wextra -Werror -O2 tests/NativeMulticastAbiFixture.c tests/NativeMulticastAbiFixture.S -o /tmp/stl-multicast-abi
++/tmp/stl-multicast-abi
++```
++
++Python executes extracted emitter stores for four Win64 option layouts
++on randomized inputs and checks canaries. The assembly/C mirror verifies
++Win64 argument placement with mock IPv6 calls and translated real IPv4
++multicast on Linux loopback. These do not run the C# compiler or
++generated Windows PE, nor validate Windows IPv6 source filter behavior.
++Windows integration remains to be tested.
++
++References:
++- https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ip-socket-options
++- https://learn.microsoft.com/en-us/windows/win32/winsock/ipproto-ipv6-socket-options
++- https://learn.microsoft.com/en-us/windows/win32/api/ws2ipdef/ns-ws2ipdef-ip_mreq_source
++- https://learn.microsoft.com/en-us/windows/win32/api/ws2ipdef/ns-ws2ipdef-group_source_req
++- https://learn.microsoft.com/en-us/windows/win32/winsock/using-so-reuseaddr-and-so-exclusiveaddruse
+diff --git a/docs/STL-NATIVE-UDP.md b/docs/STL-NATIVE-UDP.md
+index f029076..a50aeb0 100644
+--- a/docs/STL-NATIVE-UDP.md
++++ b/docs/STL-NATIVE-UDP.md
+@@ -67,7 +67,7 @@ The TCP and UDP APIs convert address and port to network order internally.
+ - Broadcast is off by default. Use loopback for local-only applications.
+   Binding every interface can expose a service to other machines; validate
+   received input. IPv6 is available from patch 24; separate HTTPS requests from patch 25.
+-  Multicast, raw TLS/DTLS,
++  Multicast is available from patch 26 (see STL-NATIVE-MULTICAST.md). Raw TLS/DTLS,
+   asynchronous DNS and IOCP are not implemented here.
+ 
+ ## Lifetime, errors and mixed readiness
+diff --git a/tests/NativeMulticastAbiFixture.S b/tests/NativeMulticastAbiFixture.S
+new file mode 100644
+index 0000000..9df76b8
+--- /dev/null
++++ b/tests/NativeMulticastAbiFixture.S
+@@ -0,0 +1,27 @@
++/* SysV adapters mirroring setsockopt/getsockopt Win64 argument placement.
++ * Input: RDI=64-bit socket, ESI=level, EDX=option, RCX=buffer, R8=len/len pointer. */
++.intel_syntax noprefix
++.text
++.globl mirror_multicast_set
++mirror_multicast_set:
++    sub rsp,40
++    mov qword ptr [rsp+32],r8
++    mov r9,rcx
++    mov r8d,edx
++    mov edx,esi
++    mov rcx,rdi
++    call fake_multicast_set
++    add rsp,40
++    ret
++.globl mirror_multicast_get
++mirror_multicast_get:
++    sub rsp,40
++    mov [rsp+32],r8
++    mov r9,rcx
++    mov r8d,edx
++    mov edx,esi
++    mov rcx,rdi
++    call fake_multicast_get
++    add rsp,40
++    ret
++.section .note.GNU-stack,"",@progbits
+diff --git a/tests/NativeMulticastAbiFixture.c b/tests/NativeMulticastAbiFixture.c
+new file mode 100644
+index 0000000..0fb325a
+--- /dev/null
++++ b/tests/NativeMulticastAbiFixture.c
+@@ -0,0 +1,167 @@
++#define _GNU_SOURCE
++/* Linux x86-64: Win64 shims validate WinSock layouts and translate IPv4
++ * options into real local POSIX multicast. IPv6 source filter calls are
++ * checked structurally (mock), not claimed as tested on WinSock. */
++#include <arpa/inet.h>
++#include <assert.h>
++#include <errno.h>
++#include <net/if.h>
++#include <poll.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#define ABI __attribute__((ms_abi))
++#define TAG UINT64_C(0x1234567800000000)
++#define MOCK UINT64_C(0x8765432112345678)
++typedef struct { uint32_t group, source, local; } WinMreqSource;
++typedef struct { unsigned char group[16]; uint32_t index; } WinMreq6;
++typedef struct {
++    uint16_t family, port;
++    uint32_t flow;
++    unsigned char addr[16];
++    uint32_t scope;
++    unsigned char padding[100];
++} WinStorage6;
++typedef struct {
++    uint32_t interface, padding;
++    WinStorage6 group, source;
++} WinGroupSource6;
++_Static_assert(sizeof(WinMreqSource)==12 && sizeof(WinMreq6)==20, "membership layout");
++_Static_assert(sizeof(WinStorage6)==128 && sizeof(WinGroupSource6)==264, "source filter layout");
++static uint32_t mock_value, mock_option;
++static unsigned mock_calls;
++extern int mirror_multicast_set(uint64_t,int,int,const void*,uint64_t);
++extern int mirror_multicast_get(uint64_t,int,int,void*,uint32_t*);
++
++static int fd_of(uint64_t s) {
++    assert((s & UINT64_C(0xffffffff00000000))==TAG);
++    return (int)(uint32_t)s;
++}
++static int is_zero(const unsigned char *p,size_t n) {
++    for(size_t i=0;i<n;i++) if(p[i]) return 0;
++    return 1;
++}
++ABI int fake_multicast_set(uint64_t s, int level, int option, const void *p, int len) {
++    if(s==MOCK) {
++        assert(level==41);
++        mock_calls++;
++        if(option==12 || option==13) {
++            const WinMreq6 *m=p;
++            assert(len==20 && m->group[0]==0xff && m->group[15]==0x26 && m->index==77);
++        } else if(option>=43 && option<=46) {
++            const WinGroupSource6 *m=p;
++            assert(len==264 && m->interface==77 && !m->padding);
++            assert(m->group.family==23 && m->source.family==23 && !m->group.port && !m->source.port);
++            assert(!m->group.flow && !m->source.flow && m->group.scope==77 && m->source.scope==77);
++            assert(m->group.addr[0]==0xff && m->group.addr[15]==0x26 && m->source.addr[0]==0xfe);
++            assert(is_zero(m->group.padding,100) && is_zero(m->source.padding,100));
++        } else {
++            assert(len==4 && (option==9 || option==10 || option==11));
++            memcpy(&mock_value,p,4); mock_option=(uint32_t)option;
++        }
++        return 0;
++    }
++    int fd=fd_of(s);
++    if(level==0xffff) {
++        assert(option==4 && len==4);
++        return setsockopt(fd,SOL_SOCKET,SO_REUSEADDR,p,len);
++    }
++    assert(level==0);
++    switch(option) {
++        case 9: assert(len==4); return setsockopt(fd,IPPROTO_IP,IP_MULTICAST_IF,p,len);
++        case 10: assert(len==4); return setsockopt(fd,IPPROTO_IP,IP_MULTICAST_TTL,p,len);
++        case 11: assert(len==4); return setsockopt(fd,IPPROTO_IP,IP_MULTICAST_LOOP,p,len);
++        case 12: case 13:
++            assert(len==8);
++            return setsockopt(fd,IPPROTO_IP,option==12?IP_ADD_MEMBERSHIP:IP_DROP_MEMBERSHIP,p,len);
++        case 15: case 16: case 17: case 18: {
++            static const int linux_options[]={IP_ADD_SOURCE_MEMBERSHIP,IP_DROP_SOURCE_MEMBERSHIP,IP_BLOCK_SOURCE,IP_UNBLOCK_SOURCE};
++            const WinMreqSource *m=p;
++            assert(len==12);
++            struct ip_mreq_source linux_mreq={.imr_multiaddr.s_addr=m->group,
++                .imr_sourceaddr.s_addr=m->source,.imr_interface.s_addr=m->local};
++            return setsockopt(fd,IPPROTO_IP,linux_options[option-15],&linux_mreq,sizeof linux_mreq);
++        }
++        default: assert(0); return -1;
++    }
++}
++ABI int fake_multicast_get(uint64_t s,int level,int option,void *p,uint32_t *len) {
++    assert(*len==4);
++    if(s==MOCK) {
++        assert(level==41 && (uint32_t)option==mock_option);
++        memcpy(p,&mock_value,4);
++        return 0;
++    }
++    assert(level==0 && option==10);
++    socklen_t size=*len;
++    int result=getsockopt(fd_of(s),IPPROTO_IP,IP_MULTICAST_TTL,p,&size);
++    *len=size;
++    return result;
++}
++
++static uint64_t open_udp(void) {
++    int fd=socket(AF_INET,SOCK_DGRAM,0);
++    assert(fd>=0);
++    return TAG|(uint32_t)fd;
++}
++static void read_packet(uint64_t receiver, unsigned char expected) {
++    struct pollfd p={.fd=fd_of(receiver),.events=POLLIN};
++    assert(poll(&p,1,1000)==1 && (p.revents&POLLIN));
++    unsigned char ch=0;
++    assert(recv(p.fd,&ch,1,0)==1 && ch==expected);
++}
++static void no_packet(uint64_t receiver) {
++    struct pollfd p={.fd=fd_of(receiver),.events=POLLIN};
++    assert(poll(&p,1,100)==0);
++}
++static void send_packet(uint64_t tx, struct sockaddr_in *destination, unsigned char ch) {
++    assert(sendto(fd_of(tx),&ch,1,0,(struct sockaddr*)destination,sizeof *destination)==1);
++}
++int main(void) {
++    WinMreq6 m6={.group={0xff,2},.index=77}; m6.group[15]=0x26;
++    assert(!mirror_multicast_set(MOCK,41,12,&m6,20));
++    assert(!mirror_multicast_set(MOCK,41,13,&m6,20));
++    WinGroupSource6 gs={.interface=77,.group={.family=23,.scope=77},.source={.family=23,.scope=77}};
++    memcpy(gs.group.addr,m6.group,16); gs.source.addr[0]=0xfe; gs.source.addr[1]=0x80; gs.source.addr[15]=1;
++    for(int op=43;op<=46;op++) assert(!mirror_multicast_set(MOCK,41,op,&gs,264));
++    uint32_t setting=77, result=0, length=4;
++    assert(!mirror_multicast_set(MOCK,41,9,&setting,4));
++    assert(!mirror_multicast_get(MOCK,41,9,&result,&length) && result==77 && length==4);
++    assert(mock_calls==7);
++    puts("PASS Win64 multicast ABI mirror: full handle, 20/264-byte IPv6 requests, option/length arguments");
++
++    uint64_t a=open_udp(), b=open_udp(), tx=open_udp();
++    uint32_t one=1, ttl=0, iface=htonl(INADDR_LOOPBACK);
++    assert(!mirror_multicast_set(a,0xffff,4,&one,4) && !mirror_multicast_set(b,0xffff,4,&one,4));
++    assert(!mirror_multicast_set(tx,0,9,&iface,4) && !mirror_multicast_set(tx,0,10,&ttl,4));
++    assert(!mirror_multicast_set(tx,0,11,&one,4));
++    result=123; length=4;
++    assert(!mirror_multicast_get(tx,0,10,&result,&length) && result==0 && length==4);
++    struct sockaddr_in endpoint={.sin_family=AF_INET};
++    socklen_t size=sizeof endpoint;
++    assert(bind(fd_of(a),(struct sockaddr*)&endpoint,size)==0);
++    assert(getsockname(fd_of(a),(struct sockaddr*)&endpoint,&size)==0);
++    assert(bind(fd_of(b),(struct sockaddr*)&endpoint,size)==0);
++    endpoint.sin_addr.s_addr=inet_addr("239.255.27.26");
++    struct {uint32_t group,local;} membership={endpoint.sin_addr.s_addr,iface};
++    assert(!mirror_multicast_set(a,0,12,&membership,8) && !mirror_multicast_set(b,0,12,&membership,8));
++    send_packet(tx,&endpoint,42); read_packet(a,42); read_packet(b,42);
++    WinMreqSource filter={.group=membership.group,.source=iface,.local=iface};
++    assert(!mirror_multicast_set(a,0,17,&filter,12));
++    send_packet(tx,&endpoint,43); read_packet(b,43); no_packet(a);
++    assert(!mirror_multicast_set(a,0,18,&filter,12));
++    send_packet(tx,&endpoint,44); read_packet(a,44); read_packet(b,44);
++    assert(!mirror_multicast_set(a,0,13,&membership,8));
++    assert(!mirror_multicast_set(a,0,15,&filter,12));
++    send_packet(tx,&endpoint,45); read_packet(a,45); read_packet(b,45);
++    assert(!mirror_multicast_set(a,0,16,&filter,12));
++    assert(mirror_multicast_set(a,0,16,&filter,12)==-1);
++    assert(!mirror_multicast_set(b,0,13,&membership,8));
++    send_packet(tx,&endpoint,46); no_packet(a); no_packet(b);
++    close(fd_of(a)); close(fd_of(b)); close(fd_of(tx));
++    puts("PASS real local IPv4 multicast: shared port, TTL, fan-out, block/unblock, source join/leave, OS error");
++    return 0;
++}
+diff --git a/tests/NativeMulticastLocal4.expected.txt b/tests/NativeMulticastLocal4.expected.txt
+new file mode 100644
+index 0000000..9252eed
+--- /dev/null
++++ b/tests/NativeMulticastLocal4.expected.txt
+@@ -0,0 +1,35 @@
++1
++1
++1
++1
++1
++1
++1
++1
++1
++1
++1
++1
++1
++1
++1
++42
++1
++42
++1
++1
++1
++1
++43
++0
++1
++1
++1
++1
++1
++1
++44
++1
++1
++3
++0
+diff --git a/tests/NativeMulticastLocal4.stl b/tests/NativeMulticastLocal4.stl
+new file mode 100644
+index 0000000..481474b
+--- /dev/null
++++ b/tests/NativeMulticastLocal4.stl
+@@ -0,0 +1,48 @@
++// The Windows runner substitutes an explicitly selected local interface.
++// TTL=0 restricts traffic to this host. Receiver loopback stays enabled.
++local = ipv4(127 0 0 1)
++group = ipv4(239 255 27 26)
++a = udpOpen()
++b = udpOpen()
++tx = udpOpen()
++writeln udpSetReuseAddress(a 1)
++writeln udpSetReuseAddress(b 1)
++writeln udpBind(a 0 0)
++port = udpLocalPort(a)
++writeln udpBind(b 0 port)
++writeln udpSetMulticastLoop4(a 1)
++writeln udpSetMulticastLoop4(b 1)
++writeln udpBind(tx local 0)
++writeln udpSetMulticastInterface4(tx local)
++writeln udpSetMulticastTtl4(tx 0)
++writeln udpJoin4(a group local)
++writeln udpJoin4(b group local)
++p = memAlloc(1)
++memStore8(p uint8 42)
++writeln udpSendTo(tx p 1 group port)
++writeln udpPoll(a 1 1000)
++writeln udpPoll(b 1 1000)
++writeln udpReceiveFrom(a p 1)
++writeln memLoad8(p)
++writeln udpReceiveFrom(b p 1)
++writeln memLoad8(p)
++writeln udpBlockSource4(a group local local)
++memStore8(p uint8 43)
++writeln udpSendTo(tx p 1 group port)
++writeln udpPoll(b 1 1000)
++writeln udpReceiveFrom(b p 1)
++writeln memLoad8(p)
++writeln udpPoll(a 1 100)
++writeln udpUnblockSource4(a group local local)
++writeln udpLeave4(a group local)
++writeln udpJoinSource4(a group local local)
++memStore8(p uint8 44)
++writeln udpSendTo(tx p 1 group port)
++writeln udpPoll(a 1 1000)
++writeln udpReceiveFrom(a p 1)
++writeln memLoad8(p)
++writeln udpLeaveSource4(a group local local)
++writeln udpLeave4(b group local)
++writeln udpCloseAll()
++memFree(p)
++writeln memLiveCount()
+diff --git a/tests/NativeMulticastOptions.expected.txt b/tests/NativeMulticastOptions.expected.txt
+new file mode 100644
+index 0000000..c65b9c6
+--- /dev/null
++++ b/tests/NativeMulticastOptions.expected.txt
+@@ -0,0 +1,43 @@
++1
++1
++1
++1
++0
++1
++1
++1
++0
++1
++7
++1
++255
++1
++0
++1
++1
++1
++1
++1
++9
++1
++255
++1
++0
++1
++1
++1
++1
++1
++0
++1
++255
++0
++1
++1
++1
++0
++1
++255
++0
++3
++0
+diff --git a/tests/NativeMulticastOptions.stl b/tests/NativeMulticastOptions.stl
+new file mode 100644
+index 0000000..5eb9eb5
+--- /dev/null
++++ b/tests/NativeMulticastOptions.stl
+@@ -0,0 +1,51 @@
++// Deterministic option round-trips; no packets or external network.
++a = udpOpen()
++b = udpOpen6()
++c = udpOpen()
++writeln a != uint64 0 && b != uint64 0 && c != uint64 0
++writeln udpSetReuseAddress(a 1)
++writeln udpReuseAddress(a)
++writeln udpSetReuseAddress(a 0)
++writeln udpReuseAddress(a)
++writeln udpSetExclusiveAddressUse(c 1)
++writeln udpExclusiveAddressUse(c)
++writeln udpSetExclusiveAddressUse(c 0)
++writeln udpExclusiveAddressUse(c)
++writeln udpSetMulticastTtl4(a 7)
++writeln udpMulticastTtl4(a)
++writeln udpSetMulticastTtl4(a 255)
++writeln udpMulticastTtl4(a)
++writeln udpSetMulticastLoop4(a 0)
++writeln udpMulticastLoop4(a)
++writeln udpSetMulticastLoop4(a 1)
++writeln udpMulticastLoop4(a)
++writeln udpSetMulticastInterface4(a 0)
++writeln udpMulticastInterface4(a) >= int64 0
++writeln udpSetMulticastHops6(b 9)
++writeln udpMulticastHops6(b)
++writeln udpSetMulticastHops6(b 255)
++writeln udpMulticastHops6(b)
++writeln udpSetMulticastLoop6(b 0)
++writeln udpMulticastLoop6(b)
++writeln udpSetMulticastLoop6(b 1)
++writeln udpMulticastLoop6(b)
++writeln udpSetMulticastInterface6(b 0)
++writeln udpMulticastInterface6(b) >= int64 0
++// Leaving a membership that was never joined is an OS error, not a trap.
++writeln udpBind(a 0 0)
++g = ipv4(239 255 27 26)
++writeln udpLeave4(a g 0)
++writeln udpError() > int32 0
++writeln udpMulticastTtl4(a)
++writeln udpError()
++ep = memAlloc(24)
++writeln ipv6Endpoint("::" 0 0 ep)
++writeln udpBind6(b ep)
++writeln ipv6Endpoint("ff02::26" 0 0 ep)
++writeln udpLeave6(b ep)
++writeln udpError() > int32 0
++writeln udpMulticastHops6(b)
++writeln udpError()
++writeln udpCloseAll()
++memFree(ep)
++writeln memLiveCount()
+diff --git a/tests/NativeMulticastSmoke.ps1 b/tests/NativeMulticastSmoke.ps1
+new file mode 100644
+index 0000000..2796b19
+--- /dev/null
++++ b/tests/NativeMulticastSmoke.ps1
+@@ -0,0 +1,113 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath, [string]$IPv4Interface, [uint32]$IPv6Interface = 0)
++$ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-native-multicast-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++function Test-Run([string]$source,[string]$expected,[int]$exitCode=0) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(30000)) { throw 'Native multicast test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = $out.Result.Trim() -replace "`r`n","`n"
++        if ($p.ExitCode -ne $exitCode -or ($exitCode -eq 0 -and $actual -cne $expected) -or
++            ($exitCode -ne 0 -and !$actual.Contains($expected))) {
++            throw "Expected exit=$exitCode, output=$expected; got exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++function Test-Rejected([string]$bad) {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    $failed = $false
++    try { Invoke-StlCompile -Method $compile -Source $bad -OutputPath $exe -BaseDirectory $root }
++    catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++        $failed = $true
++    }
++    if (!$failed -or (Test-Path -LiteralPath $exe)) { throw "Unexpected success: $bad" }
++}
++
++try {
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeMulticastOptions.stl')
++    $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeMulticastOptions.expected.txt')).Trim() -replace "`r`n","`n"
++    Test-Run $source $expected
++    Write-Host 'PASS IPv4/IPv6 option round-trips, reuse/exclusive, error cache and cleanup'
++
++    Test-Run 's=udpOpen() udpJoin4(s ipv4(127 0 0 1) 0)' 'IPv4 group must be in 224.0.0.0/4' 2
++    Test-Run 's=udpOpen() udpLeave4(s ipv4(240 0 0 1) 0)' 'IPv4 group must be in 224.0.0.0/4' 2
++    Test-Run 's=udpOpen() udpJoinSource4(s ipv4(239 255 1 2) 0 0)' 'IPv4 source must be unicast' 2
++    Test-Run 's=udpOpen() udpBlockSource4(s ipv4(239 255 1 2) ipv4(224 1 1 1) 0)' 'IPv4 source must be unicast' 2
++    Test-Run 's=udpOpen6() udpJoin4(s ipv4(239 255 1 2) 0)' 'incompatible address family' 2
++    Test-Run 's=tcpOpen() udpJoin4(s ipv4(239 255 1 2) 0)' 'incompatible socket kind' 2
++    Test-Run 's=udpOpen6() udpSetMulticastTtl4(s 1)' 'incompatible address family' 2
++    Test-Run 's=udpOpen() udpMulticastHops6(s)' 'incompatible address family' 2
++    Test-Run 's=tcpOpen() udpSetReuseAddress(s 1)' 'incompatible socket kind' 2
++    Test-Run 's=udpOpen() udpSetMulticastTtl4(s 256)' 'integer overflow' 2
++    Test-Run 's=udpOpen() udpSetMulticastLoop4(s 2)' 'integer overflow' 2
++    Test-Run 's=udpOpen6() p=memAlloc(23) udpJoin6(s p)' 'range exceeds allocation' 2
++    Test-Run 's=udpOpen6() p=memAlloc(24) memFree(p) udpLeave6(s p)' 'address not in a live STL allocation' 2
++    Test-Run 's=udpOpen6() p=memAlloc(24) ipv6Endpoint("::1" 0 0 p) udpJoin6(s p)' 'IPv6 group must start with ff' 2
++    Test-Run 's=udpOpen6() p=memAlloc(24) ipv6Endpoint("ff02::26" 0 1 p) memStore16(memSlice(p 18 2) uint16 1) udpJoin6(s p)' 'reserved word must be zero' 2
++    Test-Run 's=udpOpen6() p=memAlloc(24) q=memAlloc(23) ipv6Endpoint("ff02::26" 0 1 p) udpJoinSource6(s p q)' 'range exceeds allocation' 2
++    Test-Run 's=udpOpen6() p=memAlloc(24) q=memAlloc(24) ipv6Endpoint("ff02::26" 0 1 p) ipv6Endpoint("ff02::1" 0 1 q) udpBlockSource6(s p q)' 'IPv6 source must be unicast' 2
++    Test-Run 's=udpOpen6() p=memAlloc(24) q=memAlloc(24) ipv6Endpoint("ff02::26" 0 1 p) ipv6Endpoint("::" 0 0 q) udpLeaveSource6(s p q)' 'IPv6 source must be unicast' 2
++    Test-Run 's=udpOpen6() p=memAlloc(24) q=memAlloc(24) ipv6Endpoint("ff02::26" 0 1 p) ipv6Endpoint("fe80::1" 0 2 q) udpUnblockSource6(s p q)' 'IPv6 source scope must match group interface' 2
++    Test-Run 's=udpOpen() udpClose(s) udpMulticastLoop4(s)' 'invalid or closed token' 2
++    Test-Run 's=httpsOpen("localhost" 443 "GET" "/") udpMulticastTtl4(s)' 'invalid or closed token' 2
++    Write-Host 'PASS group/source/family/protocol/range/scope/stale-token checks'
++    foreach ($bad in @(
++        'udpJoin4(1 2)', 'udpJoin6(1)', 'udpJoinSource4(1 2 3)', 'udpJoinSource6(1 2)',
++        'udpSetMulticastTtl4(1 "bad")', 'udpMulticastLoop6(1 2)', 'udpSetReuseAddress(1)',
++        'function bad() { udpJoin4(1 2 3) return uint64 1 } threadStart("bad")',
++        'function udpMulticastLoop6(x) { return x }',
++        'extern("udpReuseAddress" "kernel32.dll" "GetTickCount64" "uint64")'
++    )) { Test-Rejected $bad }
++    foreach ($snippet in @('udpJoin4(1 2 3)', 'udpSetMulticastHops6(1 2)', 'udpReuseAddress(1)')) {
++        $result = Invoke-StlExecute -Service $service -Source $snippet -BaseDirectory $root -CurrentFile '<main>'
++        if ($null -eq $result.GetType().GetProperty('Error').GetValue($result,$null)) {
++            throw "Interpreter accepted Native-only intrinsic: $snippet"
++        }
++    }
++    Write-Host 'PASS compiler and interpreter restrictions'
++
++    # Real multicast is opt-in: the selected NIC, driver and local firewall
++    # must support multicast. Only local, TTL=0 datagrams are exchanged.
++    if ($IPv4Interface) {
++        $ip = [Net.IPAddress]::Parse($IPv4Interface)
++        if ($ip.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork) { throw 'IPv4Interface must be a local IPv4 address.' }
++        $literal = 'ipv4(' + ($ip.GetAddressBytes() -join ' ') + ')'
++        $source = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeMulticastLocal4.stl')).Replace('ipv4(127 0 0 1)',$literal)
++        $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeMulticastLocal4.expected.txt')).Trim() -replace "`r`n","`n"
++        Test-Run $source $expected
++        Write-Host 'PASS real IPv4 multicast and source-specific membership'
++    } else { Write-Host 'SKIP real IPv4 multicast (pass -IPv4Interface LOCAL_ADDRESS)' }
++    if ($IPv6Interface -ne 0) {
++        $source = 's=udpOpen6() p=memAlloc(24) writeln ipv6Endpoint("::" 0 0 p) writeln udpBind6(s p) writeln udpSetMulticastInterface6(s '+$IPv6Interface+') writeln udpMulticastInterface6(s)==int64 '+$IPv6Interface+' writeln ipv6Endpoint("ff02::26:2718" 0 '+$IPv6Interface+' p) writeln udpJoin6(s p) writeln udpLeave6(s p) writeln udpClose(s) memFree(p)'
++        Test-Run $source "1`n1`n1`n1`n1`n1`n1`n1"
++        Write-Host 'PASS real scoped IPv6 membership'
++    } else { Write-Host 'SKIP real IPv6 membership (pass -IPv6Interface INDEX)' }
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }
+diff --git a/tests/RunNativeValidation.ps1 b/tests/RunNativeValidation.ps1
+index 1ddb35c..feb1e19 100644
+--- a/tests/RunNativeValidation.ps1
++++ b/tests/RunNativeValidation.ps1
+@@ -73,6 +73,7 @@ try {
+     $results += Invoke-Suite 'native-udp' (Join-Path $PSScriptRoot 'NativeUdpSmoke.ps1') ''
+     $results += Invoke-Suite 'native-ipv6' (Join-Path $PSScriptRoot 'NativeIpv6Smoke.ps1') ''
+     $results += Invoke-Suite 'native-https' (Join-Path $PSScriptRoot 'NativeHttpsSmoke.ps1') ''
++    $results += Invoke-Suite 'native-multicast' (Join-Path $PSScriptRoot 'NativeMulticastSmoke.ps1') ''
+     if ($AggregateFixture) {
+         $fixture = (Resolve-Path -LiteralPath $AggregateFixture).Path
+         $results += Invoke-Suite 'aggregate-abi' (Join-Path $PSScriptRoot 'NativeAggregateABISmoke.ps1') (' -FixtureDll "' + $fixture + '"')
+diff --git a/tests/verify_multicast_layout.py b/tests/verify_multicast_layout.py
+new file mode 100644
+index 0000000..fe38738
+--- /dev/null
++++ b/tests/verify_multicast_layout.py
+@@ -0,0 +1,98 @@
++"""Run actual isolated multicast layout opcodes from X64Emitter.
++Linux x86-64 only. The surrounding adapter and zeroing are not generated STL.
++"""
++import ctypes
++import mmap
++from pathlib import Path
++import random
++import re
++import struct
++
++root = Path(__file__).resolve().parents[1]
++source = (root / "STL/Compiler/Native/X64Emitter.cs").read_text()
++compiler = (root / "STL/Compiler/Native/NativeCompiler.cs").read_text()
++
++def method(name, following):
++    return source.split(name, 1)[1].split(following, 1)[0]
++
++def emit_bytes(body, **values):
++    code = bytearray()
++    for name, args in re.findall(r"(Emit|Int32)\(([^;]+?)\);", body):
++        if name == "Emit":
++            code.extend(int(arg.strip(), 0) for arg in args.split(","))
++        else:
++            m = re.fullmatch(r"(\w+)(?: \+ (\d+))?", args.strip())
++            assert m and m[1] in values, args
++            code.extend(struct.pack("<i", values[m[1]] + int(m[2] or 0)))
++    return bytes(code)
++
++def u32(value):
++    return struct.pack("<I", value)
++
++def native(code, length, input_bytes=0, third=False):
++    # Reserve 320 stack bytes, zero the whole private region, copy input
++    # if needed; expose exactly length bytes in the caller's output.
++    start = bytes.fromhex("4881ec") + u32(320)
++    for i in range(0, 320, 8):
++        start += bytes.fromhex("48c78424") + u32(i) + u32(0)
++    if third:
++        start += bytes.fromhex("4989d0")  # r8 = second input (SysV rdx)
++    start += bytes.fromhex("4889fa")      # rdx = first input (SysV rdi)
++    for i in range(0, input_bytes, 4):
++        start += bytes.fromhex("8b82") + u32(i)
++        start += bytes.fromhex("898424") + u32(288 + i)
++    end = bytes.fromhex("4889f74889e6b9") + u32(length) + bytes.fromhex("f3a44881c4") + u32(320) + b"\xc3"
++    body = start + code + end
++    page = mmap.mmap(-1, len(body), prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
++    page.write(body)
++    ptr = ctypes.addressof(ctypes.c_char.from_buffer(page))
++    return page, ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(ptr)
++
++ipv4 = method("private void WriteMulticastIpv4(int value, int address)", "public void MachineUdpMembership4")
++mreq6 = method("private void WriteMulticastMreq6(int address)", "private void WriteMulticastSockaddr6")
++sock6 = method("private void WriteMulticastSockaddr6(int address)", "private void CheckMulticastEndpoint6")
++join6 = method("public void MachineUdpMembership6(", "public void MachineUdpMulticastSet")
++index = re.search(r"Emit\(0x8B, 0x42, 0x14, 0x89, 0x84, 0x24\); Int32\(request\);",join6)
++assert index
++# Three IPv4 fields in Windows order: group, source, interface.
++a_region,a = native(emit_bytes(ipv4,value=288,address=0) +
++                    emit_bytes(ipv4,value=296,address=4),8,input_bytes=12)
++b_region,b = native(b"".join(emit_bytes(ipv4,value=288+i*4,address=i*4)
++                             for i in range(3)),12,input_bytes=12)
++c_region,c = native(emit_bytes(mreq6,address=0),24)
++d_region,d = native(emit_bytes(index[0],request=0) +
++                    emit_bytes(sock6,address=8) +
++                    bytes.fromhex("4c89c2") + emit_bytes(sock6,address=136),264,third=True)
++rng = random.Random(26)
++for _ in range(4096):
++    group,src,local = [rng.randrange(1 << 32) for _ in range(3)]
++    values = ctypes.create_string_buffer(struct.pack("<III",group,src,local))
++    out = ctypes.create_string_buffer(b"z"*32)
++    a(values,out,None)
++    assert out.raw[:8] == struct.pack(">II",group,local) and out.raw[8:32] == b"z"*24
++    b(values,out,None)
++    assert out.raw[:12] == struct.pack(">III",group,src,local) and out.raw[12:32] == b"z"*20
++    g = rng.randbytes(16); ip = rng.randbytes(16)
++    scope = rng.randrange(1<<32); scope2 = rng.randrange(1<<32)
++    ge = ctypes.create_string_buffer(g + struct.pack("<HHI",123,0,scope))
++    se = ctypes.create_string_buffer(ip + struct.pack("<HHI",456,0,scope2))
++    c(ge,out,None)
++    assert out.raw[:24] == g + struct.pack("<I",scope) + b"\0"*4
++    assert out.raw[24:32] == b"z"*8
++    result = ctypes.create_string_buffer(b"z"*272)
++    d(ge,result,se)
++    def storage(addr, index):
++        return struct.pack("<H",23)+b"\0"*6+addr+struct.pack("<I",index)+b"\0"*100
++    assert result.raw[:264] == struct.pack("<II",scope,0)+storage(g,scope)+storage(ip,scope2)
++    assert result.raw[264:272] == b"z"*8
++
++# Verify API lengths and dispatch use the Windows constants, separate from
++# the executable layout check. Real Winsock calls still require Windows.
++assert "SocketSetOptionBuffer(token, request, source < 0 ? 8 : 12, 0, option" in source
++assert "SocketSetOptionBuffer(token, request, 20, 41, option" in source
++assert "SocketSetOptionBuffer(token, request, 264, 41, option" in source
++names = set(re.findall(r'case "(udp[^"]+)"',compiler.split("private static int MulticastMembershipOption",1)[1].split("private static bool IsMulticastIntrinsic",1)[0]))
++assert len(names) == 28
++editor = (root / "STL/Editor/Editor.cs").read_text()
++assert all(n in editor for n in names)
++print("PASS 16384 extracted multicast layout checks (IPv4/IPv6, source filters, scope, padding, canaries)")

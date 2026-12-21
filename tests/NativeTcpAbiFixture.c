@@ -96,6 +96,7 @@ int main(void) {
     fail_open=0;
     uint64_t server=mirror_open();
     assert(server==UINT64_C(0xc000000000000001) && !mirror_error());
+    assert(!mirror_close(server | UINT64_C(0x2000000000000000)));
     assert(mirror_address(server,IP,0,0) && mirror_control(server,4,0));
     int64_t port=mirror_endpoint(server,0,1);
     assert(port>0 && port<=65535 && mirror_endpoint(server,0,0)==IP);
