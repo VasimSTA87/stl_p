@@ -1,0 +1,51 @@
+// Give each worker its own token before launch. The owner may release
+// the original while both workers wait at the gate.
+function increment(view gate) {
+    if syncWait(gate 10000) != uint8 1 {
+        sharedRelease(view)
+        return uint64 0
+    }
+    i = uint64 0
+    while i < uint64 10000 {
+        sharedFetchAdd64(view 0 1)
+        i = i + uint64 1
+    }
+    return uint64 sharedRelease(view)
+}
+
+root = sharedAlloc(32)
+counter = sharedSlice(root 8 8)
+gate = eventCreate(1 0)
+left = sharedRetain(counter)
+right = sharedRetain(counter)
+a = threadStart("increment" left gate)
+b = threadStart("increment" right gate)
+writeln sharedRefs(root)
+writeln sharedRelease(root)
+writeln sharedValid(root)
+gcCollect()
+eventSet(gate)
+writeln threadJoin(a)
+writeln threadJoin(b)
+syncClose(gate)
+writeln sharedLoad64(counter 0)
+writeln sharedRefs(counter)
+writeln sharedSize(counter)
+writeln sharedBytes()
+writeln sharedCount()
+writeln sharedHandles()
+writeln sharedContains(counter 7 2)
+snapshot = sharedClone(counter)
+writeln sharedCompareExchange64(counter 0 20000 uint64 18446744073709551615)
+writeln sharedLoad64(counter 0)
+writeln sharedLoad64(snapshot 0)
+writeln sharedFetchAdd64(counter 0 1)
+writeln sharedLoad64(counter 0)
+writeln sharedCopy(counter 0 snapshot 0 8)
+writeln sharedLoad64(counter 0)
+writeln sharedRelease(snapshot)
+writeln sharedRelease(snapshot)
+writeln sharedRelease(counter)
+writeln sharedBytes()
+writeln sharedCount()
+writeln sharedHandles()

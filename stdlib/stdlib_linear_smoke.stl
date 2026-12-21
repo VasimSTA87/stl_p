@@ -1,0 +1,82 @@
+// Requires package 01. Expected output: PASS STL linear algebra.
+import stl stllinear
+import stl stlvector
+
+function checkMatrixOps() {
+    stlMatA = newMatrix(2 3 float64 0)
+    matrixSet(stlMatA 0 0 float64 2)
+    matrixSet(stlMatA 0 2 float64 3)
+    matrixSet(stlMatA 1 2 float64 4)
+    stlMatB = matTranspose(stlMatA)
+    stlMatC = newMatrix(2 2 float64 7)
+    if matMulInto(stlMatA stlMatA stlMatC) { return 1 }
+    if matrixGet(stlMatC 1 0) != float64 7 { return 2 }
+    if !matMulInto(stlMatA stlMatB stlMatC) { return 3 }
+    if matrixGet(stlMatC 0 0) != float64 13 { return 4 }
+    if matrixGet(stlMatC 1 0) != float64 12 { return 5 }
+    if !matMulInto(stlMatC stlMatC stlMatC) { return 6 }
+    if matrixGet(stlMatC 1 1) != float64 400 { return 7 }
+    stlMatD = matScale(stlMatA float64 2)
+    matSubInto(stlMatD stlMatA stlMatD)
+    if matrixGet(stlMatD 1 2) != float64 4 { return 8 }
+    matAddInto(stlMatD stlMatA stlMatD)
+    if matrixGet(stlMatD 0 2) != float64 6 { return 9 }
+    return 0
+}
+
+function checkLinearSolve() {
+    stlCoeff = newMatrix(2 2 float64 0)
+    matrixSet(stlCoeff 0 1 float64 2)
+    matrixSet(stlCoeff 1 0 float64 1)
+    matrixSet(stlCoeff 1 1 float64 3)
+    stlRhs = newMatrix(2 1 float64 0)
+    matrixSet(stlRhs 0 0 float64 8)
+    matrixSet(stlRhs 1 0 float64 17)
+    if !matSolveInto(stlCoeff stlRhs stlRhs) { return 10 }
+    if matrixGet(stlRhs 0 0) != float64 5 { return 11 }
+    if matrixGet(stlRhs 1 0) != float64 4 { return 12 }
+    stlInv = matCopy(stlCoeff)
+    if !matInverseInto(stlInv stlInv) { return 13 }
+    if !matMulInto(stlCoeff stlInv stlInv) { return 14 }
+    if matrixGet(stlInv 0 0) != float64 1 { return 15 }
+    if matrixGet(stlInv 1 0) != float64 0 { return 16 }
+    stlSingular = newMatrix(2 2 float64 1)
+    if matSolveInto(stlSingular stlRhs stlRhs) { return 17 }
+    if matrixGet(stlRhs 0 0) != float64 5 { return 18 }
+    matrixSet(stlSingular 1 1 float64 1.00000001)
+    if matSolveTolInto(stlSingular stlRhs float64 0.000001 stlRhs) { return 19 }
+    return 0
+}
+
+function checkVectors() {
+    stlVecA = newNDArray(3 float64 0)
+    stlVecB = newNDArray(3 float64 0)
+    stlVecA[0] = float64 3
+    stlVecA[1] = float64 4
+    stlVecB[2] = float64 2
+    if vecNorm(stlVecA) != float64 5 { return 20 }
+    stlVecOut = vecOuter(stlVecA stlVecB)
+    if matrixGet(stlVecOut 1 2) != float64 8 { return 21 }
+    if !vecCrossInto(stlVecA stlVecB stlVecA) { return 22 }
+    if stlVecA[0] != float64 8 || stlVecA[1] != float64 -6 { return 23 }
+    if !vecNormalizeInto(stlVecA stlVecA) { return 24 }
+    if mathAbs(vecNorm(stlVecA) - float64 1) > float64 0.000001 { return 25 }
+    if !matVecInto(stlVecOut stlVecB stlVecB) { return 26 }
+    if stlVecB[0] != float64 12 || stlVecB[1] != float64 16 { return 27 }
+    stlVecZero = newNDArray(3 float64 0)
+    if vecNormalizeInto(stlVecZero stlVecB) { return 28 }
+    if !vecDotInto(stlVecB stlVecB stlVecZero) { return 29 }
+    if stlVecZero[0] != float64 400 { return 30 }
+    return 0
+}
+
+stlMatStatus = checkMatrixOps()
+stlSolveStatus = checkLinearSolve()
+stlVecStatus = checkVectors()
+if stlMatStatus + stlSolveStatus + stlVecStatus == 0 {
+    writeln "PASS STL linear algebra"
+} else {
+    writeln stlMatStatus
+    writeln stlSolveStatus
+    writeln stlVecStatus
+}

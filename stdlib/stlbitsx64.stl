@@ -1,0 +1,170 @@
+// STL standard library: x86-64 register implementations.
+// Import with: import stl stlbitsx64
+// Native x64 only. Uses STL direct registers and asm64, not a DLL.
+// Inputs must fit their unsigned word widths. Wrapping arithmetic
+// deliberately keeps the low bits instead of trapping on overflow.
+
+// Register arithmetic wraps at 64 bits, unlike ordinary checked STL math.
+public function bitsX64WrappingAdd(a b) {
+    :rax = a
+    :rbx = b
+    :rax + :rbx
+    return :rax
+}
+
+public function bitsX64WrappingSub(a b) {
+    :rax = a
+    :rbx = b
+    :rax - :rbx
+    return :rax
+}
+
+public function bitsX64WrappingMul(a b) {
+    :rax = a
+    :rbx = b
+    :rax * :rbx
+    return :rax
+}
+
+// 8-bit versions exercise the real low-byte register operations.
+public function bitsX64WrappingAdd8(a b) {
+    :al = a
+    :bl = b
+    :al + :bl
+    return :al
+}
+
+public function bitsX64WrappingMul8(a b) {
+    :al = a
+    :bl = b
+    :al * :bl
+    return :al
+}
+
+// Swap upper/lower four-bit nibbles in an 8-bit word.
+public function bitsX64SwapNibbles8(value) {
+    :al = value
+    :bl = :al
+    :bl & uint8 15
+    :bl * uint8 16
+    :al & uint8 240
+    :al = bshr(:al uint8 4)
+    :al | :bl
+    return :al
+}
+
+// SWAR population count entirely in a register block. The final multiply
+// intentionally uses IMUL's low 64 bits. No POPCNT feature is required.
+public function bitsX64PopCount(word) {
+    return asm64(word) {
+        :rcx = :rax
+        :rcx >> 1
+        :rdx = #5555555555555555
+        :rcx & :rdx
+        :rax - :rcx
+        :rcx = :rax
+        :rcx >> 2
+        :rdx = #3333333333333333
+        :rax & :rdx
+        :rcx & :rdx
+        :rax + :rcx
+        :rcx = :rax
+        :rcx >> 4
+        :rax + :rcx
+        :rdx = #0F0F0F0F0F0F0F0F
+        :rax & :rdx
+        :rcx = #0101010101010101
+        :rax * :rcx
+        :rax >> 56
+    }
+}
+
+public function bitsX64ByteSwap(word) {
+    return asm64(word) {
+        :rax bswap
+    }
+}
+
+// Reverse a word's individual bits with register masks and one BSWAP.
+public function bitsX64Reverse(word) {
+    return asm64(word) {
+        :rcx = :rax
+        :rdx = #5555555555555555
+        :rax & :rdx
+        :rax << 1
+        :rcx >> 1
+        :rcx & :rdx
+        :rax | :rcx
+        :rcx = :rax
+        :rdx = #3333333333333333
+        :rax & :rdx
+        :rax << 2
+        :rcx >> 2
+        :rcx & :rdx
+        :rax | :rcx
+        :rcx = :rax
+        :rdx = #0F0F0F0F0F0F0F0F
+        :rax & :rdx
+        :rax << 4
+        :rcx >> 4
+        :rcx & :rdx
+        :rax | :rcx
+        :rax bswap
+    }
+}
+
+public function bitsX64LeadingZeros(word) {
+    return asm64(word) {
+        :rcx = :rax
+        :rax = 0
+        :rcx cmp 0
+        jne leadingAgain
+        :rax = 64
+        jmp leadingDone
+        label leadingAgain
+        :rdx = :rcx
+        :rdx >> 63
+        :rdx cmp 0
+        jne leadingDone
+        :rcx << 1
+        :rax inc
+        jmp leadingAgain
+        label leadingDone
+    }
+}
+
+public function bitsX64TrailingZeros(word) {
+    return asm64(word) {
+        :rcx = :rax
+        :rax = 0
+        :rcx cmp 0
+        jne trailingAgain
+        :rax = 64
+        jmp trailingDone
+        label trailingAgain
+        :rdx = :rcx
+        :rdx & 1
+        :rdx cmp 0
+        jne trailingDone
+        :rcx >> 1
+        :rax inc
+        jmp trailingAgain
+        label trailingDone
+    }
+}
+
+public function bitsX64IsPowerOfTwo(word) {
+    return asm64(word) {
+        :rcx = :rax
+        :rax = 0
+        :rcx cmp 0
+        je powerDone
+        :rdx = :rcx
+        :rdx dec
+        :rdx & :rcx
+        :rdx cmp 0
+        jne powerDone
+        :rax = 1
+        label powerDone
+    }
+}

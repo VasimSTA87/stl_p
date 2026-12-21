@@ -1,0 +1,79 @@
+// Reproducible xorshift32 streams for games and simulations.
+// Keep each stream in its own mutable array. Copying the variable aliases it.
+// Seed zero maps to one. Use randomClone for an independent snapshot.
+// Do not use this generator for secrets.
+
+public function randomCreate(seed) {
+    stlRngNew = newNDArray(1 uint32 0)
+    stlRngNew[0] = uint32 seed
+    if stlRngNew[0] == uint32 0 { stlRngNew[0] = uint32 1 }
+    return stlRngNew
+}
+
+public function randomClone(stream) {
+    return randomCreate(stream[0])
+}
+
+// Output range 1..4294967295.
+public function randomNext(stream) {
+    stlRngWord = uint32 stream[0]
+    if stlRngWord == uint32 0 { stlRngWord = uint32 1 }
+    stlRngWord = stlRngWord ^ (stlRngWord << 13)
+    stlRngWord = stlRngWord ^ (stlRngWord >> 17)
+    stlRngWord = stlRngWord ^ (stlRngWord << 5)
+    stream[0] = stlRngWord
+    return stlRngWord
+}
+
+// Uniform discrete fractions in [0,1).
+public function randomUnit(stream) {
+    return float64 (randomNext(stream) - uint32 1) / float64 4294967295
+}
+
+// Uniform integer in [0,bound). A zero bound returns -1 without advancing.
+// Discard the incomplete final group before taking the remainder.
+public function randomBelow(stream bound) {
+    stlRngBound = uint32 bound
+    if stlRngBound == uint32 0 { return int64 -1 }
+    stlRngLimit = (uint32 4294967295 / stlRngBound) * stlRngBound
+    stlRngDraw = randomNext(stream) - uint32 1
+    while stlRngDraw >= stlRngLimit {
+        stlRngDraw = randomNext(stream) - uint32 1
+    }
+    return int64 (stlRngDraw - (stlRngDraw / stlRngBound) * stlRngBound)
+}
+
+// Inclusive signed int32 bounds, returned as int64. Reversed bounds work.
+// The full int32 interval exceeds the generator's single-draw domain.
+// In that case use two successive 16-bit draws.
+public function randomInt(stream low high) {
+    stlRngLow = int32 low
+    stlRngHigh = int32 high
+    if stlRngLow > stlRngHigh {
+        stlRngSwap = stlRngLow
+        stlRngLow = stlRngHigh
+        stlRngHigh = stlRngSwap
+    }
+    stlRngWidth = int64 stlRngHigh - int64 stlRngLow + int64 1
+    if stlRngWidth == int64 4294967296 {
+        stlRngUpper = randomBelow(stream 65536)
+        stlRngLower = randomBelow(stream 65536)
+        return int64 stlRngLow + stlRngUpper * int64 65536 + stlRngLower
+    }
+    return int64 stlRngLow + randomBelow(stream stlRngWidth)
+}
+
+// Fisher-Yates, in place. Works on one-dimensional numeric arrays.
+public function randomShuffle(array stream) {
+    stlRngRemaining = len(array)
+    if stlRngRemaining < 2 { return array }
+    stlRngSaved = array[0]
+    while stlRngRemaining > 1 {
+        stlRngPick = randomBelow(stream stlRngRemaining)
+        stlRngRemaining--
+        stlRngSaved = array[stlRngRemaining]
+        array[stlRngRemaining] = array[stlRngPick]
+        array[stlRngPick] = stlRngSaved
+    }
+    return array
+}

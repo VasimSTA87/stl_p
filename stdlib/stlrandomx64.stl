@@ -1,0 +1,21 @@
+// Native x64. Accepts a stream created by randomCreate in stlrandom.
+// The register block shares the exact portable generator sequence.
+import stl stlrandom
+
+public function randomNextX64(stream) {
+    stlRngNativeWord = uint32 stream[0]
+    if stlRngNativeWord == uint32 0 { stlRngNativeWord = uint32 1 }
+    stlRngNativeResult = uint32 asm64(stlRngNativeWord) {
+        :ecx = :eax
+        :ecx << 13
+        :eax ^ :ecx
+        :ecx = :eax
+        :ecx >> 17
+        :eax ^ :ecx
+        :ecx = :eax
+        :ecx << 5
+        :eax ^ :ecx
+    }
+    stream[0] = stlRngNativeResult
+    return stlRngNativeResult
+}

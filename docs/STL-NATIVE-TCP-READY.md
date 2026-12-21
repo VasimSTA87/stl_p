@@ -1,9 +1,8 @@
 # STL Native — TCP readiness and IPv4 resolution (patch 22)
 
 Apply after 21 and 21a. These Native Windows x64 intrinsics extend the TCP
-API of patch 21. Existing TCP sockets start in blocking mode. All networking
-intrinsics still belong to the owner/main thread, not dedicated workers
-or the interpreter.
+API of patch 21. Existing TCP sockets start in blocking mode. Patch 33 adds
+[worker-local polling](STL-NATIVE-THREAD-NETWORK.md). DNS still requires the owner thread.
 
 ## New functions
 
@@ -179,7 +178,8 @@ Patch 24 adds [IPv6 and dual-stack sockets](STL-NATIVE-IPV6.md); readiness
 records may include IPv4 and IPv6 tokens.
 
 Patch 25 provides HTTPS through WinHTTP (see STL-NATIVE-HTTPS.md).
-Still pending: raw TLS sockets, asynchronous DNS, cross-thread socket access,
+Patch 27 adds raw TLS 1.2 clients (STL-NATIVE-TLS.md). Still pending:
+TLS server, TLS 1.3 raw streams, asynchronous DNS, cross-thread socket access,
 IOCP and full Windows integrated verification.
 
 Microsoft API references:

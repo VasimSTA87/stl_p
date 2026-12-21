@@ -52,7 +52,7 @@ static void winaddr(WinAddr *out,const struct sockaddr_in6 *a,int *n) {
     memcpy(out->ip,&a->sin6_addr,16); *n=bad_address?16:28;
 }
 ABI uint64_t fake_open6(int family,int kind,int proto,void *info,uint32_t group,uint32_t flags) {
-    assert(family==23 && ((kind==2 && proto==17)||(kind==1 && proto==6)) && !info && !group && flags==0x80);
+    assert(family==23 && ((kind==2 && proto==17)||(kind==1 && proto==6)) && !info && !group && flags==0x81);
     int fd=socket(AF_INET6,kind==2?SOCK_DGRAM:SOCK_STREAM,proto);
     if(fd>=0) { int yes=1; assert(!setsockopt(fd,IPPROTO_IPV6,IPV6_V6ONLY,&yes,sizeof(yes))); }
     return wrap(fd);

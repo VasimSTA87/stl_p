@@ -1,0 +1,432 @@
+diff --git a/ROADMAP.md b/ROADMAP.md
+index a077d23..88b8a41 100644
+--- a/ROADMAP.md
++++ b/ROADMAP.md
+@@ -232,3 +232,11 @@
+   проходами. Запити зберігаються до ручної або автоматичної обробки.
+ - [threadStart](docs/STL-NATIVE-THREADS.md) підтримує вкладені виклики функцій
+   із перевіркою обмежень на кожному рівні. Рекурсія заборонена.
++
++### 0.3 — патч 38. Очікування групи потоків
++
++- [Очікування одного або всіх потоків](docs/STL-NATIVE-THREADS.md)
++  із тайм-аутом, миттєва перевірка готовності та повторне читання
++  результату через threadResult. Токен залишається чинним до приєднання.
++- Додано перевірки порожньої групи, 64 потоків, повторного використання
++  місць і взаємодії з GC. Повний запуск на Windows x64 ще потрібен.
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index a491586..87422b8 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -841,6 +841,8 @@ namespace STL.Compiler.Native
+                 foreach (string export in new[] { "GetAddrInfoW", "FreeAddrInfoW" })
+                     tcpImports.Add(export, ThreadImport("ws2_32.dll", export));
+         }
++        private bool groupWaitUsed;
++        private ForeignSignature threadWaitMultiple;
+         private ForeignSignature threadCreate, threadWait, threadClose, threadGetId, threadSleep;
+         private ForeignSignature syncCreateEvent, syncSetEvent, syncResetEvent, syncCreateSemaphore,
+             syncReleaseSemaphore, syncCreateMutex, syncReleaseMutex, clockCounter, clockFrequency;
+@@ -877,13 +879,21 @@ namespace STL.Compiler.Native
+             }
+         }
+ 
++        internal const string ThreadGroupNames = "threadWaitAny threadWaitAll threadReadyAny threadReadyAll threadResult";
++
++        private static bool IsGroupWait(string name)
++        {
++            return name == "threadWaitAny" || name == "threadWaitAll" ||
++                name == "threadReadyAny" || name == "threadReadyAll";
++        }
++
+         private static bool IsThreadIntrinsic(string name)
+         {
+             switch (name)
+             {
+                 case "threadStart": case "threadWait": case "threadReady": case "threadJoin":
+-                case "threadJoinAll": case "threadCount": case "threadId": case "threadSleep": return true;
+-                default: return false;
++                case "threadJoinAll": case "threadCount": case "threadId": case "threadSleep": case "threadResult": return true;
++                default: return IsGroupWait(name);
+             }
+         }
+ 
+@@ -903,9 +913,10 @@ namespace STL.Compiler.Native
+                 return ValueKind.uint64;
+             }
+             int arity = name == "threadWait" ? 2 :
+-                (name == "threadReady" || name == "threadJoin" || name == "threadSleep") ? 1 : 0;
++                (name == "threadReady" || name == "threadJoin" || name == "threadSleep" ||
++                 name == "threadWaitAny" || name == "threadWaitAll" || name == "threadResult") ? 1 : 0;
+             if (count != arity) throw BuiltinArity(name, arity);
+-            if (name == "threadWait" || name == "threadReady") return ValueKind.uint1;
++            if (name == "threadWait" || name == "threadReady" || name == "threadWaitAll" || name == "threadReadyAll") return ValueKind.uint1;
+             if (name == "threadId") return ValueKind.uint32;
+             return ValueKind.uint64;
+         }
+@@ -916,6 +927,7 @@ namespace STL.Compiler.Native
+             var args = call.NativeArguments;
+             ValueKind result = ThreadResultKind(name, args.Count);
+             threadApiUsed = true;
++            if (IsGroupWait(name)) groupWaitUsed = true;
+             if (name != "threadId" && name != "threadSleep") threadLifecycleUsed = true;
+             if (name == "threadStart")
+             {
+@@ -947,6 +959,7 @@ namespace STL.Compiler.Native
+             if (gcControlUsed || threadApiUsed || syncApiUsed || tcpApiUsed || httpsUsed)
+                 threadGetId = ThreadImport("kernel32.dll", "GetCurrentThreadId");
+             if (threadApiUsed) threadSleep = ThreadImport("kernel32.dll", "Sleep");
++            if (groupWaitUsed) threadWaitMultiple = ThreadImport("kernel32.dll", "WaitForMultipleObjects");
+             if (threadLifecycleUsed) threadCreate = ThreadImport("kernel32.dll", "CreateThread");
+             if (threadLifecycleUsed || syncApiUsed)
+             {
+@@ -3545,6 +3558,16 @@ namespace STL.Compiler.Native
+                 }
+                 emitter.MachineThreadStart(threadEntries[worker], values, threadGetId, threadCreate);
+             }
++            else if (IsGroupWait(name))
++            {
++                int timeout = -1;
++                if (args.Count == 1)
++                {
++                    MachineArgument(args[0], ValueKind.uint32, name);
++                    timeout = emitter.NewSlot(); emitter.StoreSlot(timeout);
++                }
++                emitter.MachineThreadGroupWait(timeout, result == ValueKind.uint1, threadGetId, threadWaitMultiple);
++            }
+             else if (name == "threadJoinAll") emitter.MachineThreadJoinAll(threadGetId);
+             else if (name == "threadCount") emitter.MachineThreadCount(threadGetId);
+             else
+@@ -3552,6 +3575,7 @@ namespace STL.Compiler.Native
+                 MachineArgument(args[0], ValueKind.uint64, name);
+                 int token = emitter.NewSlot(); emitter.StoreSlot(token);
+                 if (name == "threadJoin") emitter.MachineThreadJoin(token, threadGetId);
++                else if (name == "threadResult") emitter.MachineThreadResult(token, threadGetId, threadWait);
+                 else
+                 {
+                     int timeout = -1; // threadReady is a zero-duration wait
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index a05ad3c..9e51a3d 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -2364,6 +2364,67 @@ namespace STL.Compiler.Native
+             Mark(done);
+         }
+ 
++        // Only the owner can change the registry. The wait is non-alertable,
++        // so one process-local snapshot suffices for all group wait sites.
++        private int groupSnapshot = -1;
++
++        public void MachineThreadGroupWait(int timeout, bool all, ForeignSignature id, ForeignSignature wait)
++        {
++            CheckThreadOwner(id);
++            if (groupSnapshot < 0) groupSnapshot = ReserveData(new byte[ThreadCapacity * 16], 16);
++            int registry = ThreadRegistry();
++            int handles = groupSnapshot, tokens = handles + ThreadCapacity * 8;
++            var scan = new Label(); var next = new Label(); var empty = new Label();
++            var timedOut = new Label(); var done = new Label();
++            Emit(0x48, 0x8D, 0x05); DataReference(registry + ThreadHeaderSize);
++            Emit(0x48, 0x8D, 0x15); DataReference(handles);
++            Emit(0x4C, 0x8D, 0x05); DataReference(tokens);
++            Emit(0x31, 0xC9, 0x41, 0xB9); Int32(ThreadCapacity);
++            Mark(scan);
++            Emit(0x4C, 0x8B, 0x50, 0x28); // r10 = token, zero for an empty slot
++            Emit(0x4D, 0x85, 0xD2); JumpCondition(0x84, next);
++            Emit(0x4C, 0x8B, 0x58, 0x30); // r11 = handle
++            Emit(0x4C, 0x89, 0x1C, 0xCA); // handles[count]
++            Emit(0x4D, 0x89, 0x14, 0xC8); // tokens[count]
++            Emit(0xFF, 0xC1);
++            Mark(next);
++            Emit(0x48, 0x83, 0xC0, ThreadSlotSize);
++            Emit(0x41, 0xFF, 0xC9); JumpCondition(0x85, scan);
++            Emit(0x85, 0xC9); JumpCondition(0x84, empty);
++            Emit(0x41, 0xB8); Int32(all ? 1 : 0);
++            if (timeout < 0) Emit(0x45, 0x31, 0xC9);
++            else LoadR9(timeout);
++            CallImport(wait.IatOffset);
++            Emit(0x3D); Int32(258); JumpCondition(0x84, timedOut);
++            // Compare the unsigned DWORD before using it as an array index.
++            Emit(0x89, 0xC0);
++            Emit(0x3B, 0x05); DataReference(registry + 16);
++            RuntimeCheck(0x82, "thread: WaitForMultipleObjects failed");
++            if (all) LoadInteger(1);
++            else
++            {
++                Emit(0x48, 0x8D, 0x15); DataReference(tokens);
++                Emit(0x48, 0x8B, 0x04, 0xC2); RaxToValue();
++            }
++            Jump(done);
++            Mark(empty); LoadInteger(all ? 1UL : 0UL); Jump(done);
++            Mark(timedOut); LoadInteger(0);
++            Mark(done);
++        }
++
++        public void MachineThreadResult(int token, ForeignSignature id, ForeignSignature wait)
++        {
++            CheckThreadOwner(id);
++            LoadPointerRcx(token); CallRaw(threadFind);
++            int context = SaveRax();
++            Emit(0x48, 0x8B, 0x48, 0x30);
++            Emit(0xBA); Int32(-1);
++            CallImport(wait.IatOffset);
++            Emit(0x85, 0xC0); RuntimeCheck(0x84, "thread: result wait failed");
++            LoadPointerRcx(context);
++            Emit(0xF2, 0x0F, 0x10, 0x41, 0x20);
++        }
++
+         public void MachineThreadJoin(int token, ForeignSignature id)
+         {
+             CheckThreadOwner(id);
+diff --git a/docs/STL-NATIVE-THREADS.md b/docs/STL-NATIVE-THREADS.md
+index b2813c3..9d03792 100644
+--- a/docs/STL-NATIVE-THREADS.md
++++ b/docs/STL-NATIVE-THREADS.md
+@@ -37,6 +37,42 @@ termination, cancellation, priority or affinity API is provided.
+ Use an atomic shared flag and join for cooperative stopping. A worker
+ waiting forever can prevent both join and normal shutdown.
+ 
++## Group waits and retained results (patch 38)
++
++Only the owner may use these functions. Each group covers all outstanding
++threadStart tokens, including finished workers that have not been joined.
++
++| Call | Result |
++|---|---|
++| threadWaitAny(ms) | uint64 token of a finished worker, 0 on timeout or empty group |
++| threadReadyAny() | Same as threadWaitAny(0) |
++| threadWaitAll(ms) | uint1, 1 if all finished or the group is empty, 0 on timeout |
++| threadReadyAll() | Same as threadWaitAll(0) |
++| threadResult(token) | Wait indefinitely and read the full uint64 result, retaining the token |
++
++The timeout is a uint32 in milliseconds. 4294967295 waits indefinitely.
++A nonempty group uses one WaitForMultipleObjects call. If multiple workers
++are ready, the lowest occupied ready slot wins. Slot reuse means this is
++not a chronological ordering. Waits and result reads leave GC requests
++pending. Join each winner before asking for another, or the same token can
++win repeatedly. Only join and joinAll consume tokens.
++
++```stl
++function twice(x) {
++    return x + x
++}
++threadStart("twice" 21)
++threadStart("twice" 10)
++while threadCount() > uint64 0 {
++    t = threadWaitAny(4294967295)
++    writeln threadJoin(t)
++}
++```
++
++The two lines contain 42 and 20 in either order. A repeated threadResult
++read copies the same integer. If it represents a shared block, the read
++does not increase its reference count.
++
+ ## Worker subset and exact results
+ 
+ A worker must be a user function with 0–4 parameters, matching the number
+diff --git a/tests/NativeThreadGroup.expected.txt b/tests/NativeThreadGroup.expected.txt
+new file mode 100644
+index 0000000..5ad2cf4
+--- /dev/null
++++ b/tests/NativeThreadGroup.expected.txt
+@@ -0,0 +1,20 @@
++0
++1
++0
++0
++1
++1
++0
++18446744073709551615
++18446744073709551615
++2
++1
++18446744073709551615
++0
++0
++1
++1
++42
++42
++0
++1
+diff --git a/tests/NativeThreadGroup.stl b/tests/NativeThreadGroup.stl
+new file mode 100644
+index 0000000..8bf52f8
+--- /dev/null
++++ b/tests/NativeThreadGroup.stl
+@@ -0,0 +1,35 @@
++function blocked(gate) {
++    syncWait(gate 4294967295)
++    return uint64 42
++}
++function immediate() {
++    gcRequest()
++    return uint64 18446744073709551615
++}
++
++writeln threadWaitAny(0)
++writeln threadWaitAll(0)
++gate = eventCreate(1 0)
++slow = threadStart("blocked" gate)
++writeln threadReadyAny()
++writeln threadWaitAll(1)
++fast = threadStart("immediate")
++winner = threadWaitAny(10000)
++writeln winner == fast
++writeln threadReadyAny() == fast
++writeln threadReadyAll()
++writeln threadResult(fast)
++writeln threadResult(fast)
++writeln threadCount()
++writeln gcPending()
++writeln threadJoin(fast)
++writeln gcPending()
++writeln threadReadyAny()
++eventSet(gate)
++writeln threadWaitAll(10000)
++writeln threadReadyAll()
++writeln threadResult(slow)
++writeln threadJoin(slow)
++writeln threadReadyAny()
++writeln threadReadyAll()
++syncClose(gate)
+diff --git a/tests/NativeThreadsSmoke.ps1 b/tests/NativeThreadsSmoke.ps1
+index 84b43c6..985ae55 100644
+--- a/tests/NativeThreadsSmoke.ps1
++++ b/tests/NativeThreadsSmoke.ps1
+@@ -129,6 +129,20 @@ try {
+     Write-Host 'PASS worker TCP/UDP, private ranges, tokens, error cache, capacity and automatic close'
+ 
+     $worker = 'function worker() { return uint64 7 } '
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeThreadGroup.stl')
++    $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeThreadGroup.expected.txt')).Trim() -replace "`r`n","`n"
++    Test-Run $source $expected
++    Test-Run ($worker + 'i=0 while i<64 { threadStart("worker") i=i+1 } writeln threadWaitAll(10000) writeln threadCount() total=uint64 0 while threadCount()>uint64 0 { t=threadReadyAny() total=total+threadJoin(t) } writeln total writeln threadCount()') "1`n64`n448`n0"
++    Test-Run ($worker + 'a=threadStart("worker") b=threadStart("worker") threadJoin(a) writeln threadWaitAny(10000)==b c=threadStart("worker") threadJoin(b) writeln threadWaitAny(10000)==c writeln threadJoinAll()') "1`n1`n1"
++    Test-Run ($worker + 't=threadStart("worker") threadJoin(t) threadResult(t)') 'invalid or consumed token' 2
++    Test-Run 'threadWaitAny(uint64 4294967296)' 'integer overflow' 2
++    Test-Run 'threadWaitAll(int32 -1)' 'integer overflow' 2
++    foreach ($bad in @('threadReadyAny(0)', 'threadReadyAll(1)', 'threadWaitAll()', 'threadWaitAny(0 0)', 'threadResult()',
++        'function threadResult(x) { return x }',
++        'function bad() { return threadReadyAny() } threadStart("bad")',
++        'function bad(x) { return threadResult(x) } threadStart("bad" 1)')) { Test-Rejected $bad }
++    Write-Host 'PASS thread groups, exact results, timeouts, sparse and full registry'
++
+     Test-Run ($worker + 'i=0 while i<64 { threadStart("worker") i=i+1 } writeln threadCount() writeln threadJoinAll() writeln threadCount()') "64`n64`n0"
+     Test-Run ($worker + 'i=0 while i<65 { threadStart("worker") i=i+1 }') 'limit of 64 unjoined workers' 2
+     Test-Run ($worker + 'a=threadStart("worker") threadJoin(a) threadJoin(a)') 'invalid or consumed token' 2
+diff --git a/tests/verify_thread_group.py b/tests/verify_thread_group.py
+new file mode 100644
+index 0000000..26b6918
+--- /dev/null
++++ b/tests/verify_thread_group.py
+@@ -0,0 +1,94 @@
++"""Linux x64: execute group wait opcodes against a simulated Win64 wait."""
++import ctypes as c
++import mmap
++from pathlib import Path
++import re
++import struct
++
++src = (Path(__file__).resolve().parents[1]/'STL/Compiler/Native/X64Emitter.cs').read_text()
++body = src.split('public void MachineThreadGroupWait(',1)[1].split('\n        }',1)[0]
++body = body.split('var timedOut =',1)[1].split(';',2)[2]
++body = re.sub('//[^\n]*','',body)
++assert 'ThreadCapacity = 64, ThreadSlotSize = 64, ThreadHeaderSize = 32' in src
++u64 = c.c_uint64
++memory = mmap.mmap(-1,12288,prot=mmap.PROT_READ|mmap.PROT_WRITE)
++base = c.addressof(c.c_char.from_buffer(memory))
++data = {'registry + ThreadHeaderSize':4128, 'registry + 16':4112,
++        'handles':8256, 'tokens':8768, 'wait.IatOffset':9280}
++code = bytearray()
++def emit(h):
++    code.extend(bytes.fromhex(h))
++def build(all_mode, poll):
++    start = len(code)
++    # Reserve home space and save the timeout argument.
++    emit('4883ec2848897c2420')
++    labels = dict(data)
++    fixups = []
++    def ref(target):
++        fixups.append((len(code),target))
++        emit('00000000')
++    path = re.sub(r'if \(timeout < 0\) (.*?;)\s*else (.*?;)',lambda m:m[1 if poll else 2],body)
++    path = re.sub(r'if \(all\) (.*?;)\s*else\s*\{([^}]+)\}',lambda m:m[1 if all_mode else 2],path)
++    path = path.replace('all ? 1UL : 0UL',str(all_mode)).replace('all ? 1 : 0',str(all_mode))
++    path = path.replace('ThreadSlotSize','64').replace('ThreadCapacity','64')
++    for stmt in path.split(';'):
++        if not stmt.strip(): continue
++        name, args = re.fullmatch(r'(\w+)\((.*)\)',stmt.strip()).groups()
++        a = args.split(', ')
++        if name=='Emit': code.extend(int(x,0) for x in a)
++        elif name=='DataReference': ref(args)
++        elif name=='Int32': code.extend(struct.pack('<I',int(args)))
++        elif name=='Mark': labels[args]=len(code)
++        elif name=='JumpCondition': code.extend([15,int(a[0],0)]); ref(a[1])
++        elif name=='Jump': emit('e9'); ref(args)
++        elif name=='LoadR9': emit('4c8b4c2420')
++        elif name=='CallImport': emit('ff15'); ref(args)
++        elif name=='RuntimeCheck':
++            # Substitute a distinct failure result for the process exit.
++            code.extend([int(a[0],0)-16,10])
++            emit('b8ffffffffe9'); ref('done')
++        elif name=='LoadInteger': emit('48b8'); code.extend(struct.pack('<Q',int(args)))
++        elif name!='RaxToValue': raise AssertionError(stmt)
++    emit('4883c428c3')
++    for pos,key in fixups:
++        struct.pack_into('<i',code,pos,labels[key]-pos-4)
++    return c.CFUNCTYPE(u64,u64)(base+start)
++
++calls=[]
++reply=0
++@c.CFUNCTYPE(c.c_uint32,c.c_uint32,c.POINTER(u64),c.c_uint32,c.c_uint32)
++def wait(count, handles, mode, timeout):
++    calls.append((list(handles[:min(count,64)]), mode, timeout))
++    return reply
++
++variants={(mode,poll):build(mode,poll) for mode in range(2) for poll in range(2)}
++u64.from_address(base+data['wait.IatOffset']).value=base+len(code)
++# RCX,RDX,R8,R9 -> RDI,RSI,RDX,RCX
++emit('4889cf4889d64c89c24c89c948b8')
++code.extend(struct.pack('<Q',c.cast(wait,c.c_void_p).value))
++emit('ffe0')
++assert len(code)<4096
++memory.write(code)
++assert c.CDLL(None).mprotect(c.c_void_p(base),4096,5)==0
++for slots in [[],[63],[0,17,62],list(range(64)),[3,15]]:
++    registry=(u64*516).from_address(base+4096)
++    registry[:]=[0]*516
++    registry[2]=len(slots)
++    tokens=[(1<<61)+i*257 for i in slots]
++    handles=[(1<<55)+i*31 for i in slots]
++    for i,t,h in zip(slots,tokens,handles):
++        registry[4+i*8+5]=t
++        registry[4+i*8+6]=h
++    original=bytes(registry)
++    for (mode,poll),fn in variants.items():
++        for reply in list(range(len(slots)))+[258,0xffffffff,len(slots)]:
++            calls.clear()
++            result=fn(0xffffffff)
++            if not slots:
++                assert result==mode and not calls
++                continue
++            assert calls==[(handles,mode,0 if poll else 0xffffffff)]
++            expected=(0 if reply==258 else 0xffffffff if reply>=len(slots)
++                      else 1 if mode else tokens[reply])
++            assert result==expected and original==bytes(registry)
++print('PASS x64 wait groups: empty, sparse, full, reuse, timeout, failure, 64-bit tokens and Win64 arguments')
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index a926a32..6b2c183 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -72,3 +72,3 @@ namespace STL.Editor
+         private const string AsyncBuiltins = "netAsyncAttach netAsyncSend netAsyncRecv netAsyncWait netAsyncStatus netAsyncBytes netAsyncOpError netAsyncCopy netAsyncCancel netAsyncRelease netAsyncClose netAsyncCount netAsyncOpCount netAsyncError netAsyncErrorDomain netAsyncCloseAll netAsyncSocket netAsyncKind netAsyncPending netAsyncResolve4 netAsyncConnect4 netAsyncListen4 netAsyncAccept netAsyncPort netAsyncTake netAsyncAddress4 netAsyncResolve6 netAsyncAddress6 netAsyncConnect6 netAsyncListen6 netAsyncUdp4 netAsyncUdp6 netAsyncSendTo4 netAsyncSendTo6 netAsyncRecvFrom netAsyncSender4 netAsyncSenderPort netAsyncSender6 netAsyncTlsUpgrade netAsyncTlsUpgrade13 netAsyncTlsShutdown netAsyncTlsProtocol netAsyncTlsPending netAsyncTlsErrorDomain netAsyncTlsSetTimeouts netAsyncTlsWrite netAsyncTlsRead tlsUpgrade13 netAsyncWaitMany tlsAccept tlsAccept13 tlsServerReady tlsServerReady13 tlsIsServer netAsyncTlsAccept netAsyncTlsAccept13 threadNetBuffer threadNetCapacity";
+-        private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins + " " + MulticastBuiltins + " " + TlsBuiltins + " " + AsyncBuiltins + " " + STL.Compiler.Native.NativeCompiler.SharedBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.GcBuiltinNames);
++        private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins + " " + MulticastBuiltins + " " + TlsBuiltins + " " + AsyncBuiltins + " " + STL.Compiler.Native.NativeCompiler.SharedBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.GcBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.ThreadGroupNames);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+@@ -835,3 +835,3 @@ namespace STL.Editor
+             string prefix = c.GetTextRange(start, end - start);
+-            var candidates = Words(Keywords + " " + Types + " " + Builtins + " " + MulticastBuiltins + " " + TlsBuiltins + " " + AsyncBuiltins + " " + STL.Compiler.Native.NativeCompiler.SharedBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.GcBuiltinNames + " pi e zero");
++            var candidates = Words(Keywords + " " + Types + " " + Builtins + " " + MulticastBuiltins + " " + TlsBuiltins + " " + AsyncBuiltins + " " + STL.Compiler.Native.NativeCompiler.SharedBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.GcBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.ThreadGroupNames + " pi e zero");
+             foreach (Match m in Tokens.Matches(source)) if (m.Groups["word"].Success) candidates.Add(m.Value);

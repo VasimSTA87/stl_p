@@ -12,7 +12,7 @@ mirror_open6:
     mov r8d,17
 1:  xor r9d,r9d
     mov qword ptr [rsp+32],0
-    mov qword ptr [rsp+40],0x80
+    mov qword ptr [rsp+40],0x81
     call fake_open6
     add rsp,56
     ret
@@ -146,8 +146,8 @@ mirror_recv6:
 .globl mirror_find6
 mirror_find6:
     mov rax,rdi
-    shr rax,61
-    cmp eax,6
+    shr rax,60
+    cmp eax,12
     jne 3f
     lea rax,[rip+slots]
     mov ecx,64

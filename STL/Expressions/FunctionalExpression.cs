@@ -7,6 +7,11 @@ namespace STL.Expressions
 {
     internal class FunctionalExpression : Expression
     {
+        // Only the parser can produce this internal name.
+        internal const string ArrayLiteral = "$arrayLiteral";
+        internal string LiteralElementType { get; set; }
+        internal int LiteralRank { get; set; }
+
         private readonly string name;
         private readonly List<Expression> arguments;
 
@@ -40,26 +45,17 @@ namespace STL.Expressions
             {
                 values[i] = arguments[i].Eval();
             }
+            if (name == ArrayLiteral)
+            {
+                if (LiteralRank > 0)
+                    return ArrayValue.FromLiteral(values, LiteralElementType, LiteralRank);
+                return new ArrayValue(values);
+            }
             Value foreignValue;
             if (STL.Compiler.Native.ForeignInterpreter.TryInvoke(name, values, out foreignValue, this)) return foreignValue;
             LambdaValue lambda = Variables.FindLambda(name);
             if (lambda != null) return lambda.Execute(values);
             Function function = Functions.Get(name);
-            if (function is ArrayFunction && size > 1 && arguments[0] is ExplicitTypeExpression)
-                return ArrayValue.FromTypedInitializers(values);
-            if (((function is NewNdArrayFunction && size > 1) || (function is NewMatrixFunction && size == 3)) &&
-                arguments[size - 1] is ExplicitTypeExpression)
-                return ArrayValue.CreateTypedDimensions(values, size - 1);
-            if (function is MatrixSetFunction && size == 4 && values[0] is ArrayValue typedMatrix && typedMatrix.TypedRank > 0)
-            {
-                if (typedMatrix.TypedRank != 2) throw SizedTypes.Error("matrixSet requires rank two.");
-                var indices = new[] { values[1].ToInt(), values[2].ToInt() };
-                typedMatrix.SetAt(indices, values[3]);
-                return typedMatrix.GetAt(indices);
-            }
-            if ((function is MatrixGetFunction || function is MatrixRowsFunction || function is MatrixColsFunction) &&
-                size > 0 && values[0] is ArrayValue matrix && matrix.TypedRank > 0 && matrix.TypedRank != 2)
-                throw SizedTypes.Error("Matrix access requires rank two.");
             if (function is UserDefineFunction userDefineFunction)
             {
                 if (size != userDefineFunction.GetArgsCount())

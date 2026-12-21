@@ -1,8 +1,8 @@
 # STL Native — UDP/IPv4 and mixed socket readiness (patch 23)
 
 Apply after patch 22 (which includes the patch 21a reflection test fix).
-Native Windows x64 uses the system Winsock 2.2 DLL directly. All socket
-operations remain owner-thread only; the interpreter does not emulate them.
+Native Windows x64 uses the system Winsock 2.2 DLL directly. Patch 33 adds
+[worker-local sockets](STL-NATIVE-THREAD-NETWORK.md). The interpreter does not emulate them.
 No third-party network library is needed. Patch 24 adds
 [IPv6 UDP and TCP](STL-NATIVE-IPV6.md), including mixed-family polling.
 
@@ -67,7 +67,7 @@ The TCP and UDP APIs convert address and port to network order internally.
 - Broadcast is off by default. Use loopback for local-only applications.
   Binding every interface can expose a service to other machines; validate
   received input. IPv6 is available from patch 24; separate HTTPS requests from patch 25.
-  Multicast is available from patch 26 (see STL-NATIVE-MULTICAST.md). Raw TLS/DTLS,
+  Multicast is available from patch 26 (see STL-NATIVE-MULTICAST.md). Raw TLS 1.2 for TCP is available from patch 27; DTLS,
   asynchronous DNS and IOCP are not implemented here.
 
 ## Lifetime, errors and mixed readiness
@@ -158,3 +158,6 @@ Microsoft API references:
 - https://learn.microsoft.com/en-us/windows/win32/winsock/summary-of-socket-ioctl-opcodes-2
 - https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-setsockopt
 - https://learn.microsoft.com/en-us/windows/win32/api/winsock2/nf-winsock2-select
+
+Connected UDP/IPv4 or IPv6 sockets can also be transferred to the
+owner-only IOCP runtime (patch 28): see STL-NATIVE-ASYNC.md.

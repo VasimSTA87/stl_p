@@ -1,0 +1,84 @@
+// Requires packages 05 and 06. Expected output: PASS STL weighted routes.
+import stl stlweighted
+import stl stlterrain
+
+function checkIndexHeap() {
+    stlQ7 = indexHeapCreate(4)
+    if indexHeapOffer(stlQ7 4 0) { return 1 }
+    if indexHeapOffer(stlQ7 0 int64 -1) { return 2 }
+    indexHeapOffer(stlQ7 0 8)
+    indexHeapOffer(stlQ7 1 3)
+    indexHeapOffer(stlQ7 2 6)
+    indexHeapOffer(stlQ7 3 4)
+    if indexHeapOffer(stlQ7 1 9) { return 3 }
+    if !indexHeapOffer(stlQ7 2 1) { return 4 }
+    if indexHeapSize(stlQ7) != int64 4 { return 5 }
+    if indexHeapPeek(stlQ7) != int64 2 { return 6 }
+    if indexHeapPop(stlQ7) != int64 2 { return 7 }
+    if indexHeapPriority(stlQ7 2) != int64 -1 { return 8 }
+    if indexHeapPop(stlQ7) != int64 1 { return 9 }
+    if indexHeapPop(stlQ7) != int64 3 { return 10 }
+    if indexHeapPop(stlQ7) != int64 0 { return 11 }
+    if indexHeapPop(stlQ7) != int64 -1 { return 12 }
+    return 0
+}
+
+function checkWeightedGraph() {
+    stlG7 = weightedCreate(5 7)
+    if weightedAddArc(stlG7 0 1 int64 -1) { return 20 }
+    weightedAddArc(stlG7 0 3 15)
+    weightedAddArc(stlG7 0 1 2)
+    weightedAddArc(stlG7 0 1 5)
+    weightedAddLink(stlG7 1 2 0)
+    weightedAddArc(stlG7 2 3 1)
+    if weightedAddLink(stlG7 3 4 2) { return 21 }
+    if graphArcCount(stlG7) != int64 6 { return 22 }
+    stlT7 = weightedDijkstra(stlG7 0)
+    if routeCost(stlT7 3) != int64 3 { return 23 }
+    if routeDistance(stlT7 3) != int64 3 { return 24 }
+    if routeDistance(graphBfs(stlG7 0) 3) != int64 1 { return 25 }
+    stlP7 = routePath(stlT7 3)
+    if stlP7[0] != int64 4 || stlP7[2] != int64 1 { return 26 }
+    if stlP7[3] != int64 2 || stlP7[4] != int64 3 { return 27 }
+    if routeCost(stlT7 4) != int64 -1 { return 28 }
+    if routeCost(stlT7 0) != int64 0 { return 29 }
+    if routeCost(weightedDijkstra(stlG7 5) 0) != int64 -1 { return 30 }
+    stlBig7 = weightedCreate(3 2)
+    weightedAddArc(stlBig7 0 1 int64 9223372036854775807)
+    weightedAddArc(stlBig7 1 2 1)
+    stlBT7 = weightedDijkstra(stlBig7 0)
+    if routeCost(stlBT7 1) != int64 9223372036854775807 { return 31 }
+    if routeCost(stlBT7 2) != int64 -1 { return 32 }
+    return 0
+}
+
+function checkTerrain() {
+    stlMap7 = gridCreate(3 2)
+    stlCosts7 = terrainCreate(stlMap7)
+    terrainSet(stlCosts7 0 100)
+    terrainSet(stlCosts7 1 9)
+    if terrainSet(stlCosts7 1 int64 -1) { return 40 }
+    if terrainGet(stlCosts7 1) != int64 9 { return 41 }
+    stlDetour7 = terrainDijkstra(stlMap7 stlCosts7 0)
+    if routeCost(stlDetour7 2) != int64 4 { return 42 }
+    if routeDistance(stlDetour7 2) != int64 4 { return 43 }
+    gridSetWall(stlMap7 4 1)
+    stlDirect7 = terrainDijkstra(stlMap7 stlCosts7 0)
+    if routeCost(stlDirect7 2) != int64 10 { return 44 }
+    if routeDistance(stlDirect7 2) != int64 2 { return 45 }
+    if routeCost(stlDirect7 4) != int64 -1 { return 46 }
+    if routeCost(terrainDijkstra(stlMap7 stlCosts7 4) 4) != int64 -1 { return 47 }
+    if routeCost(terrainDijkstra(gridCreate(2 3) stlCosts7 0) 0) != int64 -1 { return 48 }
+    return 0
+}
+
+stlHeapCode7 = checkIndexHeap()
+stlGraphCode7 = checkWeightedGraph()
+stlTerrainCode7 = checkTerrain()
+if stlHeapCode7 + stlGraphCode7 + stlTerrainCode7 == 0 {
+    writeln "PASS STL weighted routes"
+} else {
+    writeln stlHeapCode7
+    writeln stlGraphCode7
+    writeln stlTerrainCode7
+}

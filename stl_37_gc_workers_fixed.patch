@@ -1,0 +1,523 @@
+diff --git a/ROADMAP.md b/ROADMAP.md
+index 7a1fa1d..a077d23 100644
+--- a/ROADMAP.md
++++ b/ROADMAP.md
+@@ -225,3 +225,10 @@
+ - [Статистика та керування порогом](docs/STL-GC-CONTROL.md).
+   Сканування коренів і звільнення керованих об’єктів виконує головний потік.
+ - Додано тест одночасних запитів і перевірку збереження живих об’єктів.
++
++### 0.3 — патч 37. Автоматичний GC та функції робочих потоків
++
++- [gcEnabled, gcDisable, gcEnable](docs/STL-GC-CONTROL.md) керують автоматичними
++  проходами. Запити зберігаються до ручної або автоматичної обробки.
++- [threadStart](docs/STL-NATIVE-THREADS.md) підтримує вкладені виклики функцій
++  із перевіркою обмежень на кожному рівні. Рекурсія заборонена.
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 2116bfc..106a21c 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -748,21 +748,22 @@ namespace STL.Compiler.Native
+         private ForeignSignature[] workerMemoryImports;
+ 
+         private bool gcControlUsed;
+-        internal const string GcBuiltinNames = "gcRequest gcPending gcRequested gcCompleted gcPoll gcCollections " +
++        internal const string GcBuiltinNames = "gcEnabled gcEnable gcDisable gcRequest gcPending gcRequested gcCompleted gcPoll gcCollections " +
+             "gcLastFreedBytes gcFreedBytes gcPeakBytes gcLiveObjects gcThreshold gcBudgetBytes gcSetThreshold";
+         private static readonly HashSet<string> gcOps =
+             new HashSet<string>(GcBuiltinNames.Split(' '), StringComparer.Ordinal);
+ 
+         private static bool WorkerGcQuery(string name)
+         {
+-            return name == "gcRequest" || name == "gcRequested" || name == "gcCompleted" || name == "gcPending";
++            return name == "gcRequest" || name == "gcRequested" || name == "gcCompleted" || name == "gcPending" || name == "gcEnabled";
+         }
+ 
+         private static ValueKind GcControlKind(string name, int count)
+         {
+             int arity = name == "gcSetThreshold" ? 1 : 0;
+             if (count != arity) throw BuiltinArity(name, arity);
+-            return name == "gcPending" || name == "gcPoll" ? ValueKind.uint1 : ValueKind.uint64;
++            return name == "gcPending" || name == "gcPoll" || name == "gcEnabled" ||
++                name == "gcEnable" || name == "gcDisable" ? ValueKind.uint1 : ValueKind.uint64;
+         }
+ 
+         private bool sharedUsed;
+@@ -945,9 +946,8 @@ namespace STL.Compiler.Native
+                     throw new CompilerException("Native threadStart: worker must name a user function with the same number of arguments.", 0);
+                 if (!threadEntries.ContainsKey(workerName))
+                 {
+-                    // A separate, exact-word worker subset. It cannot call user
+-                    // functions, the GC, the owner heap, arbitrary DLLs, or the owner registry.
+-                    RequireWorkerBody(worker.NativeBody, true);
++                    ValidateThreadFunction(worker);
++                    inferenceChanged = true;
+                     threadEntries.Add(workerName, new X64Emitter.Label());
+                 }
+                 GetSpecialization(worker, ThreadParameterKinds(args.Count - 1));
+@@ -1042,7 +1042,7 @@ namespace STL.Compiler.Native
+         {
+             internal FunctionDefineStatement Definition;
+             internal ValueKind[] ParameterKinds;
+-            internal bool Network, WorkerMemory;
++            internal bool Network, WorkerMemory, WorkerHelper;
+             internal ValueKind? ReturnKind;
+             internal ClosureShape Closure;
+             internal readonly Dictionary<string, ValueKind> Boxes = new Dictionary<string, ValueKind>(StringComparer.Ordinal);
+@@ -1381,7 +1381,7 @@ namespace STL.Compiler.Native
+ 
+         private bool IsThreadSpecialization(FunctionInfo info)
+         {
+-            return threadEntries.ContainsKey(info.Definition.NativeName) &&
++            return info.WorkerHelper || threadEntries.ContainsKey(info.Definition.NativeName) &&
+                 Array.TrueForAll(info.ParameterKinds, kind => kind == ValueKind.uint64);
+         }
+ 
+@@ -1397,6 +1397,7 @@ namespace STL.Compiler.Native
+             // Only verified numeric worker specializations bypass the root
+             // registry. Dedicated workers also use a Win32-only failure path.
+             bool nativeThread = IsThreadSpecialization(info);
++            emittingThread = nativeThread;
+             bool privateNetwork = nativeThread && info.Network;
+             bool privateMemory = nativeThread && info.WorkerMemory;
+             bool worker = nativeThread || (info.ParameterKinds.Length == 1 &&
+@@ -1434,27 +1435,31 @@ namespace STL.Compiler.Native
+             if (privateMemory) emitter.EndWorkerMemory();
+             if (privateNetwork) emitter.EndWorkerNetwork(workerFree);
+             emitter.EndFrame(false);
++            emittingThread = false;
+             returnTarget = null;
+         }
+ 
+         // The native ABI already carries all supported values as raw 64-bit
+         // words. Specialize each function by its argument types, rather than
+         // introducing runtime type tags or a second parser.
+-        private static string Signature(string name, ValueKind[] parameters)
++        private bool emittingThread;
++
++        private static string Signature(string name, ValueKind[] parameters, bool workerHelper = false)
+         {
+             var key = new System.Text.StringBuilder(name).Append(':');
++            if (workerHelper) key.Insert(0, "@worker:");
+             foreach (ValueKind parameter in parameters) key.Append((int)parameter).Append(',');
+             return key.ToString();
+         }
+ 
+-        private FunctionInfo GetSpecialization(FunctionDefineStatement definition, ValueKind[] parameters)
++        private FunctionInfo GetSpecialization(FunctionDefineStatement definition, ValueKind[] parameters, bool workerHelper = false)
+         {
+-            string key = Signature(definition.NativeName, parameters);
++            string key = Signature(definition.NativeName, parameters, workerHelper);
+             FunctionInfo info;
+             if (specializations.TryGetValue(key, out info)) return info;
+             if (functionOrder.Count >= 256)
+                 throw new CompilerException("Native: function specialization limit (256) exceeded.", 0);
+-            info = new FunctionInfo { Definition = definition, ParameterKinds = parameters };
++            info = new FunctionInfo { Definition = definition, ParameterKinds = parameters, WorkerHelper = workerHelper };
+             specializations.Add(key, info);
+             functionOrder.Add(info);
+             inferenceChanged = true;
+@@ -1648,7 +1653,35 @@ namespace STL.Compiler.Native
+             return TryFixedWordIntrinsic(name, out operation, out width, out arity);
+         }
+ 
+-        private static void RequireWorkerExpression(Expression expression, bool nativeThread = false)
++        // Check the whole call graph before emitting any rootless worker frame.
++        private readonly HashSet<string> checkingWorkers = new HashSet<string>(StringComparer.Ordinal);
++        private readonly HashSet<string> verifiedWorkers = new HashSet<string>(StringComparer.Ordinal);
++
++        private void ValidateThreadFunction(FunctionDefineStatement definition)
++        {
++            string name = definition.NativeName;
++            if (verifiedWorkers.Contains(name)) return;
++            if (checkingWorkers.Count >= 256 || !checkingWorkers.Add(name))
++                throw new CompilerException("Native threadStart: recursive or excessively deep worker call at '" + name + "'.", 0);
++            try
++            {
++                RequireWorkerBody(definition.NativeBody, this);
++                verifiedWorkers.Add(name);
++            }
++            finally { checkingWorkers.Remove(name); }
++        }
++
++        private bool ValidateWorkerCall(FunctionalExpression call)
++        {
++            FunctionDefineStatement definition;
++            if (!functions.TryGetValue(call.NativeName, out definition)) return false;
++            if (call.NativeArguments.Count != definition.NativeParameters.Count)
++                throw new CompilerException("Native threadStart: incorrect argument count for '" + call.NativeName + "'.", 0);
++            ValidateThreadFunction(definition);
++            return true;
++        }
++
++        private static void RequireWorkerExpression(Expression expression, NativeCompiler threadCompiler = null)
+         {
+             var literal = expression as ValueExpression;
+             if (literal != null && literal.NativeValue is DoubleValue) return;
+@@ -1656,83 +1689,83 @@ namespace STL.Compiler.Native
+             if (variable != null) return;
+             var binary = expression as BinaryExpression;
+             if (binary != null)
+-            { RequireWorkerExpression(binary.NativeLeft, nativeThread); RequireWorkerExpression(binary.NativeRight, nativeThread); return; }
++            { RequireWorkerExpression(binary.NativeLeft, threadCompiler); RequireWorkerExpression(binary.NativeRight, threadCompiler); return; }
+             var comparison = expression as ConditionalExpression;
+             if (comparison != null)
+-            { RequireWorkerExpression(comparison.NativeLeft, nativeThread); RequireWorkerExpression(comparison.NativeRight, nativeThread); return; }
++            { RequireWorkerExpression(comparison.NativeLeft, threadCompiler); RequireWorkerExpression(comparison.NativeRight, threadCompiler); return; }
+             var ternary = expression as TernaryExpression;
+             if (ternary != null)
+             {
+-                RequireWorkerExpression(ternary.Condition, nativeThread);
+-                RequireWorkerExpression(ternary.WhenTrue, nativeThread);
+-                RequireWorkerExpression(ternary.WhenFalse, nativeThread);
++                RequireWorkerExpression(ternary.Condition, threadCompiler);
++                RequireWorkerExpression(ternary.WhenTrue, threadCompiler);
++                RequireWorkerExpression(ternary.WhenFalse, threadCompiler);
+                 return;
+             }
+             var unary = expression as UnaryExpression;
+-            if (unary != null) { RequireWorkerExpression(unary.NativeOperand, nativeThread); return; }
+-            if (nativeThread)
++            if (unary != null) { RequireWorkerExpression(unary.NativeOperand, threadCompiler); return; }
++            if (threadCompiler != null)
+             {
+                 var conversion = expression as ExplicitTypeExpression;
+                 if (conversion != null && SizedTypes.IsInteger(conversion.TypeName))
+                 {
+-                    if (!conversion.NativeHasLiteral) RequireWorkerExpression(conversion.NativeOperand, true);
++                    if (!conversion.NativeHasLiteral) RequireWorkerExpression(conversion.NativeOperand, threadCompiler);
+                     return;
+                 }
+                 var call = expression as FunctionalExpression;
+-                if (call != null && IsNativeThreadWorkerIntrinsic(call.NativeName))
++                if (call != null && (IsNativeThreadWorkerIntrinsic(call.NativeName) || threadCompiler.ValidateWorkerCall(call)))
+                 {
+-                    foreach (Expression arg in call.NativeArguments) RequireWorkerExpression(arg, true);
++                    foreach (Expression arg in call.NativeArguments) RequireWorkerExpression(arg, threadCompiler);
+                     return;
+                 }
+             }
+-            throw new CompilerException(nativeThread ?
++            throw new CompilerException(threadCompiler != null ?
+                 "Native threadStart: worker expressions require local numbers and approved atomic/bit/thread/network/memory intrinsics." :
+                 "Native parallelPair: worker expressions must be numeric and contain no calls or references.", 0);
+         }
+ 
+-        private static void RequireWorkerBody(Statement statement, bool nativeThread = false)
++        private static void RequireWorkerBody(Statement statement, NativeCompiler threadCompiler = null)
+         {
+             var block = statement as BlockStatement;
+-            if (block != null) { foreach (Statement child in block.NativeStatements) RequireWorkerBody(child, nativeThread); return; }
++            if (block != null) { foreach (Statement child in block.NativeStatements) RequireWorkerBody(child, threadCompiler); return; }
+             var assignment = statement as AssigmentStatement;
+             if (assignment != null)
+             {
+-                RequireWorkerExpression(assignment.NativeExpression, nativeThread);
++                RequireWorkerExpression(assignment.NativeExpression, threadCompiler);
+                 return;
+             }
+             var returned = statement as ReturnStatement;
+-            if (returned != null) { RequireWorkerExpression(returned.NativeExpression, nativeThread); return; }
++            if (returned != null) { RequireWorkerExpression(returned.NativeExpression, threadCompiler); return; }
+             var called = statement as FunctionalStatement;
+-            if (nativeThread && called != null)
++            if (threadCompiler != null && called != null)
+             {
+-                RequireWorkerExpression(called.NativeFunction, true);
++                RequireWorkerExpression(called.NativeFunction, threadCompiler);
+                 return;
+             }
+             var conditional = statement as IfStatement;
+             if (conditional != null)
+             {
+-                RequireWorkerExpression(conditional.NativeCondition, nativeThread);
+-                RequireWorkerBody(conditional.NativeThen, nativeThread);
+-                if (conditional.NativeElse != null) RequireWorkerBody(conditional.NativeElse, nativeThread);
++                RequireWorkerExpression(conditional.NativeCondition, threadCompiler);
++                RequireWorkerBody(conditional.NativeThen, threadCompiler);
++                if (conditional.NativeElse != null) RequireWorkerBody(conditional.NativeElse, threadCompiler);
+                 return;
+             }
+             var loop = statement as WhileStatement;
+             if (loop != null)
+-            { RequireWorkerExpression(loop.NativeCondition, nativeThread); RequireWorkerBody(loop.NativeBody, nativeThread); return; }
++            { RequireWorkerExpression(loop.NativeCondition, threadCompiler); RequireWorkerBody(loop.NativeBody, threadCompiler); return; }
+             var post = statement as DoWhileStatement;
+             if (post != null)
+-            { RequireWorkerExpression(post.NativeCondition, nativeThread); RequireWorkerBody(post.NativeBody, nativeThread); return; }
++            { RequireWorkerExpression(post.NativeCondition, threadCompiler); RequireWorkerBody(post.NativeBody, threadCompiler); return; }
+             var counted = statement as ForStatement;
+             if (counted != null)
+             {
+-                RequireWorkerBody(counted.NativeInitialization, nativeThread);
+-                RequireWorkerExpression(counted.NativeCondition, nativeThread);
+-                RequireWorkerBody(counted.NativeBody, nativeThread);
+-                RequireWorkerBody(counted.NativeIncrement, nativeThread);
++                RequireWorkerBody(counted.NativeInitialization, threadCompiler);
++                RequireWorkerExpression(counted.NativeCondition, threadCompiler);
++                RequireWorkerBody(counted.NativeBody, threadCompiler);
++                RequireWorkerBody(counted.NativeIncrement, threadCompiler);
+                 return;
+             }
+             if (statement is BreakStatement || statement is ContinueStatement) return;
+-            throw new CompilerException(nativeThread ?
++            throw new CompilerException(threadCompiler != null ?
+                 "Native threadStart: worker must contain only local numeric computation, control flow and approved native calls." :
+                 "Native parallelPair: worker must contain only local numeric computation and control flow.", 0);
+         }
+@@ -2179,7 +2212,8 @@ namespace STL.Compiler.Native
+                         throw new CompilerException("Native: incorrect argument count for '" + call.NativeName + "'.", 0);
+                     if (Array.IndexOf(types, ValueKind.RuntimeNumeric) >= 0)
+                         throw new CompilerException("Native: explicitly convert runtime numeric function arguments.", 0);
+-                    return known ? GetSpecialization(definition, types).ReturnKind : null;
++                    return known ? GetSpecialization(definition, types,
++                        inferringFunction != null && IsThreadSpecialization(inferringFunction)).ReturnKind : null;
+                 }
+                 if (call.NativeName == "parallelPair" || call.NativeName == "parallelMap")
+                 {
+@@ -2460,7 +2494,7 @@ namespace STL.Compiler.Native
+                 emitter.StoreSlot(first + i * 8);
+             }
+             FunctionInfo info;
+-            if (!specializations.TryGetValue(Signature(call.NativeName, types), out info) || !info.ReturnKind.HasValue)
++            if (!specializations.TryGetValue(Signature(call.NativeName, types, emittingThread), out info) || !info.ReturnKind.HasValue)
+                 throw new CompilerException("Native: unresolved function specialization for '" + call.NativeName + "'.", 0);
+             emitter.Call(info.Entry, first);
+             return info.ReturnKind.Value;
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 72112da..a05ad3c 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -5597,16 +5597,33 @@ namespace STL.Compiler.Native
+         // Aligned Win64 words. Only Requested has multiple writers. The owner
+         // publishes Completed after the sweep, never from a fresh request load.
+         private const int Requested = 0, Completed = 8, Collections = 16, LastFreed = 24,
+-            Freed = 32, Peak = 40, Objects = 48, Threshold = 56;
++            Freed = 32, Peak = 40, Objects = 48, Threshold = 56, Disabled = 64;
+         private int gcState = -1;
+ 
+         public void EnableGcControl()
+         {
+-            var data = new byte[64];
++            var data = new byte[Disabled + 8];
+             BitConverter.GetBytes(8388608L).CopyTo(data, Threshold);
+             gcState = ReserveData(data, 16);
+         }
+ 
++        private void GcAutoFlags()
++        {
++            Emit(0x48, 0x8B, 0x05); DataReference(gcState + Disabled);
++            Emit(0x48, 0x85, 0xC0);
++        }
++
++        private void GcExchangeDisabled()
++        {
++            Emit(0x48, 0x87, 0x05); DataReference(gcState + Disabled);
++        }
++
++        private void GcEnabledResult()
++        {
++            Emit(0x48, 0x83, 0xF0, 0x01); // invert disabled bit
++            RaxToValue();
++        }
++
+         private void GcPendingFlags()
+         {
+             Emit(0x48, 0x8B, 0x05); DataReference(gcState + Requested);
+@@ -5636,6 +5653,7 @@ namespace STL.Compiler.Native
+         {
+             if (gcState < 0) return;
+             var done = new Label();
++            GcAutoFlags(); JumpCondition(0x85, done);
+             GcPendingFlags(); JumpCondition(0x84, done);
+             int result = NewSlot(); StoreSlot(result);
+             CallRaw(heapCollect);
+@@ -5649,6 +5667,13 @@ namespace STL.Compiler.Native
+             int offset;
+             switch (name)
+             {
++                case "gcEnabled": GcAutoFlags(); GcEnabledResult(); return;
++                case "gcDisable":
++                case "gcEnable":
++                    CheckThreadOwner(owner);
++                    Emit(0xB8); Int32(name == "gcDisable" ? 1 : 0);
++                    GcExchangeDisabled();
++                    GcEnabledResult(); return;
+                 case "gcRequest": GcRequest(); return;
+                 case "gcPending":
+                     GcPendingFlags();
+@@ -5829,6 +5854,7 @@ namespace STL.Compiler.Native
+             var collect = new Label();
+             if (gcState >= 0)
+             {
++                GcAutoFlags(); JumpCondition(0x85, allocate);
+                 GcPendingFlags(); JumpCondition(0x85, collect);
+                 Emit(0x48, 0x8B, 0x84, 0x24); Int32(charge);
+             }
+diff --git a/docs/STL-GC-CONTROL.md b/docs/STL-GC-CONTROL.md
+index f60eb92..f7b9d07 100644
+--- a/docs/STL-GC-CONTROL.md
++++ b/docs/STL-GC-CONTROL.md
+@@ -5,6 +5,36 @@
+ зареєстровані кадри й досяжні об’єкти. Робочі потоки не отримують
+ доступу до керованих масивів, рядків чи самої процедури gcCollect.
+ 
++## Автоматичний режим з патча 37
++
++За замовчуванням автоматичне збирання ввімкнене. Усі три функції
++повертають uint1. Режим спільний для процесу.
++
++| Виклик | Результат | Хто викликає |
++|---|---|---|
++| gcEnabled() | Поточний стан | Будь-який потік |
++| gcDisable() | Стан до вимкнення | Головний потік |
++| gcEnable() | Стан до ввімкнення | Головний потік |
++
++```stl
++previous = gcDisable()
++items = newArray(uint8 10 20)
++gcCollect()
++if previous {
++    gcEnable()
++}
++writeln items[1]
++```
++
++Перемикачі не утворюють стек. Зберігайте попередній стан для вкладених
++ділянок. Вимкнення зупиняє автоматичні проходи перед виділенням і після
++приєднання потоків. Облік пам’яті, поріг і запити зберігаються.
++gcPoll() обробляє запити вручну, gcCollect() виконує прохід безумовно.
++Обидва залишають режим без змін. gcEnable() лише відновлює автоматичні
++перевірки. Наступне кероване виділення врахує накопичений бюджет,
++а наступне приєднання перевірить запити. Тривала робота без проходів
++може вичерпати пам’ять. Правила memFree і sharedRelease не змінюються.
++
+ ## Приклад
+ 
+ ```stl
+@@ -36,7 +66,7 @@ writeln gcCompleted() >= ticket
+ запитів до початку проходу об’єднуються. Запит, отриманий після
+ зчитування номера на початку проходу, залишається до наступного.
+ 
+-Головний потік перевіряє запити перед керованим виділенням пам’яті,
++В автоматичному режимі головний потік перевіряє запити перед керованим виділенням пам’яті,
+ після threadJoin і threadJoinAll, включно зі штатним завершенням.
+ Явний gcCollect() також підтверджує запити. Його результат і результат
+ gcLiveBytes() зберігають попередній тип Number.
+diff --git a/docs/STL-NATIVE-THREADS.md b/docs/STL-NATIVE-THREADS.md
+index 1ba079c..b2813c3 100644
+--- a/docs/STL-NATIVE-THREADS.md
++++ b/docs/STL-NATIVE-THREADS.md
+@@ -61,8 +61,16 @@ Workers may use:
+   mutexRelease, clockTicks/clockFrequency. Object creation/closure/counting
+   remain owner-only; see [synchronization](STL-NATIVE-SYNC.md).
+ 
+-They may not call other user functions (including recursive calls), raw
+-non-atomic memory intrinsics, register/machine blocks, arbitrary DLLs,
++Patch 37 allows calls to other user functions from threadStart workers.
++The compiler checks every reachable helper against the same restrictions
++and emits separate worker code for helper calls. Direct and indirect
++recursion are rejected. Each helper using private memory or networking
++owns its own resources for that invocation. Do not pass private pointers
++or socket tokens between frames. Use shared handles for shared buffers.
++Workers can read gcEnabled() and request collection. Only the owner can
++change automatic GC. parallelPair and parallelMap retain their original rules.
++
++Workers may not use register/machine blocks, arbitrary DLLs,
+ console/file/GUI I/O, constructors, structure helpers, array/string
+ operations, direct garbage collection, the owner allocator or thread lifecycle operations.
+ 
+diff --git a/tests/NativeThreadsSmoke.ps1 b/tests/NativeThreadsSmoke.ps1
+index d3cf57d..84b43c6 100644
+--- a/tests/NativeThreadsSmoke.ps1
++++ b/tests/NativeThreadsSmoke.ps1
+@@ -65,9 +65,19 @@ try {
+     Test-Run 'gcRequest() gcCollect() writeln gcCompleted() writeln gcPoll() writeln gcBudgetBytes()' "1`n0`n0"
+     Test-Run 'function issue() { t=gcRequest() if gcPending() { return gcRequested() } return gcCompleted() } a=threadStart("issue") writeln threadJoin(a) writeln gcCompleted()' "1`n1"
+     Test-Run 'function dropArray() { a=newArray(uint8 1 2) return 0 } dropArray() gcCollect() writeln gcLastFreedBytes()>uint64 0 writeln gcFreedBytes()>=gcLastFreedBytes()' "1`n1"
++    Test-Run 'writeln gcEnabled() writeln gcDisable() writeln gcDisable() writeln gcEnabled() writeln gcEnable() writeln gcEnable() writeln gcEnabled()' "1`n1`n0`n0`n0`n1`n1"
++    Test-Run 'gcDisable() gcSetThreshold(131072) a=newArray(uint8 1 2) gcRequest() b=newArray(uint8 3 4) writeln gcCollections() writeln gcPending() writeln gcPoll() gcCollect() writeln gcCollections() writeln gcEnabled() writeln a[1] writeln b[1]' "0`n1`n1`n2`n0`n2`n4"
++    Test-Run 'function ask() { if gcEnabled() { return uint64 0 } return gcRequest() } function job() { return ask() } gcDisable() t=threadStart("job") writeln threadJoin(t) writeln gcPending() gcEnable() writeln gcPending() a=newArray(uint8 1 2) writeln gcCompleted()' "1`n1`n1`n1"
++    Test-Run 'function twice(x) { return x+x } function plusOne(x) { return twice(x)+uint64 1 } function job(x) { return plusOne(x) } writeln twice(uint64 21) writeln threadJoin(threadStart("job" 20))' "42`n41"
++    Test-Run 'function localRead(x) { p=memAlloc(8) memStore64(p x) return memLoad64(p) } function job(x) { return localRead(x) } writeln threadJoin(threadStart("job" 42)) writeln memLiveCount()' "42`n0"
+     Test-Run 'gcSetThreshold(131071)' 'threshold below 128 KiB' 2
+     Test-Run 'gcSetThreshold(67108865)' 'threshold above 64 MiB' 2
+-    foreach ($bad in @('gcRequest(1)', 'gcPoll(1)', 'gcSetThreshold()', 'gcCompleted(1)',
++    foreach ($bad in @('gcRequest(1)', 'gcDisable(1)', 'gcEnable(1)', 'gcEnabled(1)',
++        'function bad() { gcDisable() return uint64 1 } threadStart("bad")',
++        'function hidden() { gcEnable() return uint64 1 } function bad() { return hidden() } threadStart("bad")',
++        'function cycle(x) { return cycle(x) } threadStart("cycle" 1)',
++        'function one(x) { return two(x) } function two(x) { return one(x) } threadStart("one" 1)',
++        'function helper(x) { return x } function bad() { return helper() } threadStart("bad")', 'gcPoll(1)', 'gcSetThreshold()', 'gcCompleted(1)',
+         'function gcRequest() { return uint64 1 }',
+         'function bad() { gcPoll() return uint64 1 } threadStart("bad")',
+         'function bad() { gcSetThreshold(262144) return uint64 1 } threadStart("bad")',
+@@ -149,7 +159,7 @@ try {
+         'function worker(x) { gcCollect() return x } threadStart("worker" 1)',
+         'function worker(x) { threadCount() return x } threadStart("worker" 1)',
+         'function worker(x) { threadStart("worker" x) return x } threadStart("worker" 1)',
+-        'function inner(x) { return x } function worker(x) { return inner(x) } threadStart("worker" 1)',
++        'function inner(x) { writeln x return x } function worker(x) { return inner(x) } threadStart("worker" 1)',
+         'function worker(x) { a = newArray(1 2) return x } threadStart("worker" 1)',
+         'function worker(x) { return uint64 "text" } threadStart("worker" 1)',
+         'function worker(x) { threadSleep(0) return x } writeln parallelPair("worker" 1 2)',
+diff --git a/tests/verify_gc_control.py b/tests/verify_gc_control.py
+index 1035922..1526575 100644
+--- a/tests/verify_gc_control.py
++++ b/tests/verify_gc_control.py
+@@ -19,9 +19,9 @@ def method(name):
+     return s.split('\n        }',1)[0]
+ 
+ # Relocate the selected emitter paths onto one code page and one data page.
+-names = ['Requested','Completed','Collections','LastFreed','Freed','Peak','Objects','Threshold']
++names = ['Requested','Completed','Collections','LastFreed','Freed','Peak','Objects','Threshold','Disabled']
+ data = {'gcState + '+n:4096+i*8 for i,n in enumerate(names)}
+-data.update({'PeWriter.'+n:4160+i*8 for i,n in enumerate(['GcFrames','GcObjects','GcLive','GcBudget','CallocIat','FreeIat'])})
++data.update({'PeWriter.'+n:4176+i*8 for i,n in enumerate(['GcFrames','GcObjects','GcLive','GcBudget','CallocIat','FreeIat'])})
+ code = bytearray()
+ labels = {}
+ patches = []
+@@ -54,7 +54,7 @@ def assemble(name,scope,slots):
+         elif fn=='BeginFrame': emit('4881ec98000000')
+         elif fn=='EndFrame': emit('4881c498000000c3')
+         elif fn=='LoadPointerRcx': emit('488b8c24'); code.extend(number(slots[arg]))
+-        elif fn in ('GcPendingFlags','GcBeginSweep','GcFinishSweep'):
++        elif fn in ('GcAutoFlags','GcPendingFlags','GcBeginSweep','GcFinishSweep'):
+             assemble(fn,scope,slots)
+         elif fn=='LoadInteger': emit('48b8'); code.extend(struct.pack('<Q',int(arg)))
+         elif fn=='RuntimeCheck':
+@@ -66,6 +66,8 @@ def assemble(name,scope,slots):
+ 
+ assemble('EmitCollector','gc',dict(link=112,changed=120,ticket=128,before=136))
+ assemble('EmitAllocator','alloc',dict(size=112,charge=120))
++mark('enabled'); assemble('GcAutoFlags','enabled',{}); assemble('GcEnabledResult','enabled',{}); emit('c3')
++mark('exchange'); emit('4889f8'); assemble('GcExchangeDisabled','exchange',{}); assemble('GcEnabledResult','exchange',{}); emit('c3')
+ mark('request'); assemble('GcRequest','request',{}); emit('c3')
+ mark('poll'); emit('4883ec28'); assemble('GcPoll','poll',{}); emit('4883c428c3')
+ mark('allocate'); emit('4889f9e9'); ref('heapAllocate')
+@@ -148,3 +150,25 @@ for result in (2**64-1,42):
+     assert join(result)==result
+ assert value('Completed')==40004 and value('Collections')==6 and not blocks
+ print('PASS 40000 concurrent requests, in-sweep request, live graph, allocator, budget, full-width joins and reclamation')
++
++enabled,exchange=func('enabled'),func('exchange',1)
++assert enabled()==1 and exchange(1)==1 and exchange(1)==0 and enabled()==0
++threshold.value=131072
++alloc(8)
++ticket=request()
++alloc(8)
++assert join(2**64-1)==2**64-1 and value('Completed')==ticket-1
++assert value('Collections')==6 and len(blocks)==2
++assert word(base+data['PeWriter.GcBudget']).value==262144
++assert poll()==1 and enabled()==0 and not blocks and value('Completed')==ticket
++alloc(8)
++assert collect()==0 and enabled()==0 and not blocks
++alloc(8)
++assert exchange(0)==0 and exchange(0)==1 and enabled()==1 and value('Collections')==8
++alloc(8)
++assert value('Collections')==9 and len(blocks)==1
++assert exchange(1)==1
++ticket=request()
++assert join(42)==42 and exchange(0)==0 and value('Completed')<ticket
++assert join(42)==42 and value('Completed')==ticket and not blocks
++print('PASS GC switches, deferred tickets, manual collection and resumed budget')

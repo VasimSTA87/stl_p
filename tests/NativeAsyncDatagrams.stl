@@ -1,0 +1,33 @@
+// Unconnected IPv4 datagram followed by an empty reply to the sender.
+ip = ipv4(127 0 0 1)
+a = netAsyncUdp4(ip 0)
+b = netAsyncUdp4(ip 0)
+writeln a != uint64 0 && b != uint64 0
+p = memAlloc(1)
+memStore8(p uint8 42)
+r = netAsyncRecvFrom(b 1)
+s = netAsyncSendTo4(a p 1 ip netAsyncPort(b))
+memStore8(p uint8 0)
+writeln netAsyncWait(5000) != uint64 0
+writeln netAsyncWait(5000) != uint64 0
+writeln netAsyncStatus(r)
+writeln netAsyncStatus(s)
+writeln netAsyncCopy(r p 1)
+writeln memLoad8(p)
+sender = netAsyncSender4(r)
+port = netAsyncSenderPort(r)
+writeln sender == int64 2130706433
+writeln port == netAsyncPort(a)
+netAsyncRelease(r)
+netAsyncRelease(s)
+r = netAsyncRecvFrom(a 1)
+s = netAsyncSendTo4(b 0 0 sender port)
+writeln netAsyncWait(5000) != uint64 0
+writeln netAsyncWait(5000) != uint64 0
+writeln netAsyncStatus(r)
+writeln netAsyncBytes(r)
+writeln netAsyncSenderPort(r) == netAsyncPort(b)
+writeln netAsyncCloseAll()
+writeln netAsyncOpCount()
+memFree(p)
+writeln memLiveCount()

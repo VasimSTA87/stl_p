@@ -1,0 +1,293 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 5a5eaea..f6478b3 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -205,6 +205,11 @@ namespace STL.Compiler.Native
+                 throw new CompilerException("Native: invalid typed array rank or leaf type.", 0);
+             return (ValueKind)((int)ValueKind.Array_uint1 + (rank - 1) * TypedKindCount + (int)element - (int)ValueKind.uint1);
+         }
++        private static ValueKind LiteralKind(FunctionalExpression call)
++        {
++            return call.LiteralRank == 0 ? ValueKind.Array :
++                TypedArrayKind(ExplicitKind(call.LiteralElementType), call.LiteralRank);
++        }
+         private static ValueKind ElementKind(ValueKind array)
+         {
+             return (ValueKind)((int)ValueKind.uint1 + ((int)array - (int)ValueKind.Array_uint1) % TypedKindCount);
+@@ -1597,8 +1602,7 @@ namespace STL.Compiler.Native
+                 {
+                     case FunctionalExpression.ArrayLiteral:
+                         if (!known) return null;
+-                        return args.Count > 0 && args[0] is ExplicitTypeExpression && IsSizedNumeric(types[0])
+-                            ? TypedArrayKind(types[0]) : ValueKind.Array;
++                        return LiteralKind(call);
+                     case "addToArr":
+                         if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
+                         return ValueKind.Array;
+@@ -3097,7 +3101,9 @@ namespace STL.Compiler.Native
+                 case FunctionalExpression.ArrayLiteral:
+                     var slots = new List<int>();
+                     var tags = new List<int>();
+-                    ValueKind? elementKind = null;
++                    ValueKind literalKind = LiteralKind(call);
++                    ValueKind? elementKind = call.LiteralRank == 1
++                        ? (ValueKind?)ElementKind(literalKind) : null;
+                     var elementKinds = new List<ValueKind>();
+                     var taggedElements = new List<RuntimeCell>();
+                     foreach (Expression arg in args)
+@@ -3107,7 +3113,6 @@ namespace STL.Compiler.Native
+                         if (elementKind.HasValue && !IsStableRuntimeBoolean(arg) && TryEmitRuntimeValue(arg, out captured))
+                             argKind = ValueKind.RuntimeNumeric;
+                         else argKind = EmitExpression(arg);
+-                        if (slots.Count == 0 && arg is ExplicitTypeExpression && IsSizedNumeric(argKind)) elementKind = argKind;
+                         int slot = emitter.NewSlot();
+                         if (captured == null) emitter.StoreSlot(slot);
+                         slots.Add(slot);
+@@ -3129,6 +3134,12 @@ namespace STL.Compiler.Native
+                             emitter.StoreSlot(slots[i]);
+                             tags.Add(TypedArrayTag(elementKind.Value));
+                         }
++                        else if (call.LiteralRank > 1)
++                        {
++                            if (elementKinds[i] != IndexedKind(literalKind, 1))
++                                throw new CompilerException("Native: incorrect typed array child.", 0);
++                            tags.Add(3); // Traced child reference. Only leaf arrays are packed.
++                        }
+                         else tags.Add(ArrayTag(elementKinds[i]));
+                     }
+                     emitter.LoadNumber(args.Count);
+@@ -3146,7 +3157,7 @@ namespace STL.Compiler.Native
+                         }
+                     }
+                     emitter.LoadSlot(array);
+-                    return elementKind.HasValue ? TypedArrayKind(elementKind.Value) : ValueKind.Array;
++                    return literalKind;
+                 case "stringToArray":
+                     if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
+                     ConvertToText(EmitExpression(args[0]));
+diff --git a/STL/Expressions/FunctionalExpression.cs b/STL/Expressions/FunctionalExpression.cs
+index 9ca2be2..38feeb2 100644
+--- a/STL/Expressions/FunctionalExpression.cs
++++ b/STL/Expressions/FunctionalExpression.cs
+@@ -9,6 +9,8 @@ namespace STL.Expressions
+     {
+         // Only the parser can produce this internal name.
+         internal const string ArrayLiteral = "$arrayLiteral";
++        internal string LiteralElementType { get; set; }
++        internal int LiteralRank { get; set; }
+ 
+         private readonly string name;
+         private readonly List<Expression> arguments;
+@@ -45,8 +47,8 @@ namespace STL.Expressions
+             }
+             if (name == ArrayLiteral)
+             {
+-                if (size > 0 && arguments[0] is ExplicitTypeExpression)
+-                    return ArrayValue.FromTypedInitializers(values);
++                if (LiteralRank > 0)
++                    return ArrayValue.FromLiteral(values, LiteralElementType, LiteralRank);
+                 return new ArrayValue(values);
+             }
+             Value foreignValue;
+diff --git a/STL/LIb/ArrayValue.cs b/STL/LIb/ArrayValue.cs
+index 14e11b8..5af1dfb 100644
+--- a/STL/LIb/ArrayValue.cs
++++ b/STL/LIb/ArrayValue.cs
+@@ -45,6 +45,21 @@ namespace STL.LIb
+             elements = new Value[size];
+         }
+ 
++        internal static ArrayValue FromLiteral(Value[] values, string kind, int rank)
++        {
++            if (rank == 1) return new ArrayValue(values, kind);
++            var result = new ArrayValue(values.Length, kind, rank);
++            for (int i = 0; i < values.Length; i++)
++            {
++                var child = values[i] as ArrayValue;
++                if (child == null || child.TypedRank != rank - 1 || child.ElementKind != kind)
++                    throw SizedTypes.Error("Incorrect typed array child.");
++                child.nestedRank = rank - 1;
++                result.elements[i] = child;
++            }
++            return result;
++        }
++
+         internal static ArrayValue FromTypedInitializers(Value[] values)
+         {
+             var first = values.Length == 0 ? null : values[0] as SizedNumber;
+diff --git a/STL/Parser/Parser.cs b/STL/Parser/Parser.cs
+index 5b3075a..f3ee521 100644
+--- a/STL/Parser/Parser.cs
++++ b/STL/Parser/Parser.cs
+@@ -833,8 +833,9 @@ namespace STL.Parser
+         
+         // Semicolons group cells into rows. Nested literals need no separator.
+         // Unary keeps negative cells distinct. Group binary expressions with ().
+-        private Expression ArrayLiteral()
++        private Expression ArrayLiteral(string inheritedType = null)
+         {
++            string kind = inheritedType;
+             var rows = new List<Expression>();
+             var cells = new List<Expression>();
+             int width = 0;
+@@ -844,7 +845,28 @@ namespace STL.Parser
+                     throw new StlException(StlErrorKind.Syntax, "Expected '}' after array.", sourceFile, pos);
+                 if (!Match(TokenType.Semicolon))
+                 {
+-                    cells.Add(Unary());
++                    Expression cell;
++                    if (Match(TokenType.LBrace))
++                        cell = ArrayLiteral(kind);
++                    else if ((kind == "int64" || kind == "uint64") &&
++                        (Check(TokenType.Number) || Check(TokenType.HEX) ||
++                        (Check(TokenType.Minus) && (LookMatch(1, TokenType.Number) || LookMatch(1, TokenType.HEX)))))
++                    {
++                        // Avoid rounding subsequent 64-bit literals through double.
++                        bool negative = Match(TokenType.Minus);
++                        bool hex = Check(TokenType.HEX);
++                        cell = new ExplicitTypeExpression(kind,
++                            Consume(hex ? TokenType.HEX : TokenType.Number).GetText(), hex, negative);
++                    }
++                    else cell = Unary();
++                    if (kind == null && rows.Count == 0 && cells.Count == 0)
++                    {
++                        var prefix = cell as ExplicitTypeExpression;
++                        var child = cell as FunctionalExpression;
++                        if (prefix != null) kind = prefix.TypeName;
++                        else if (child != null) kind = child.LiteralElementType;
++                    }
++                    cells.Add(cell);
+                     continue;
+                 }
+                 if (cells.Count == 0)
+@@ -859,8 +881,39 @@ namespace STL.Parser
+             }
+             if (rows.Count != 0 && cells.Count != 0)
+                 throw new StlException(StlErrorKind.Syntax, "Expected ';' after final row.", sourceFile, pos);
+-            return new FunctionalExpression(Expressions.FunctionalExpression.ArrayLiteral,
++            var literal = new FunctionalExpression(Expressions.FunctionalExpression.ArrayLiteral,
+                 rows.Count == 0 ? cells : rows);
++            if (kind != null && inheritedType == null)
++                BindTypedLiteral(literal, kind, new List<int>(), 0);
++            else if (kind != null)
++                literal.LiteralElementType = kind;
++            return literal;
++        }
++
++        // Traverse the syntax tree only. No initializer is evaluated here.
++        private void BindTypedLiteral(FunctionalExpression node, string kind, List<int> shape, int depth)
++        {
++            var items = node.NativeArguments;
++            if (depth >= 8 || items.Count == 0)
++                throw new StlException(StlErrorKind.Syntax,
++                    "Typed arrays require 1..8 nonempty dimensions.", sourceFile, pos);
++            bool first = depth == shape.Count;
++            if (first) shape.Add(items.Count);
++            else if (shape[depth] != items.Count)
++                throw new StlException(StlErrorKind.Syntax,
++                    "Typed array dimensions must match.", sourceFile, pos);
++
++            for (int i = 0; i < items.Count; i++)
++            {
++                var child = items[i] as FunctionalExpression;
++                bool nested = child != null && child.NativeName == Expressions.FunctionalExpression.ArrayLiteral;
++                if (!(first && i == 0) && nested != (depth + 1 < shape.Count))
++                    throw new StlException(StlErrorKind.Syntax,
++                        "Typed array elements must have the same rank.", sourceFile, pos);
++                if (nested) BindTypedLiteral(child, kind, shape, depth + 1);
++            }
++            node.LiteralElementType = kind;
++            node.LiteralRank = shape.Count - depth;
+         }
+ 
+         private Expression Primary()
+diff --git a/tests/typed_array_errors/initializer.stl.invalid b/tests/typed_array_errors/initializer.stl.invalid
+new file mode 100644
+index 0000000..99f6000
+--- /dev/null
++++ b/tests/typed_array_errors/initializer.stl.invalid
+@@ -0,0 +1 @@
++a = { uint8 1 2; 3 256; }
+diff --git a/tests/typed_array_errors/rank.stl.invalid b/tests/typed_array_errors/rank.stl.invalid
+new file mode 100644
+index 0000000..d4e524e
+--- /dev/null
++++ b/tests/typed_array_errors/rank.stl.invalid
+@@ -0,0 +1 @@
++a = { { uint8 1 2 } 3 }
+diff --git a/tests/typed_array_errors/row.stl.invalid b/tests/typed_array_errors/row.stl.invalid
+new file mode 100644
+index 0000000..2459fb3
+--- /dev/null
++++ b/tests/typed_array_errors/row.stl.invalid
+@@ -0,0 +1,2 @@
++a = { uint8 1 2; 3 4; }
++a[1] = { 5 6 }
+diff --git a/tests/typed_array_errors/shape.stl.invalid b/tests/typed_array_errors/shape.stl.invalid
+new file mode 100644
+index 0000000..3f1288f
+--- /dev/null
++++ b/tests/typed_array_errors/shape.stl.invalid
+@@ -0,0 +1 @@
++a = { { uint8 1 2 } { 3 } }
+diff --git a/tests/typed_array_errors/write.stl.invalid b/tests/typed_array_errors/write.stl.invalid
+new file mode 100644
+index 0000000..ccf3a0c
+--- /dev/null
++++ b/tests/typed_array_errors/write.stl.invalid
+@@ -0,0 +1,2 @@
++a = { uint8 1 2; 3 4; }
++a[1 1] = 256
+diff --git a/tests/typed_array_literals.expected b/tests/typed_array_literals.expected
+new file mode 100644
+index 0000000..9d53add
+--- /dev/null
++++ b/tests/typed_array_literals.expected
+@@ -0,0 +1,11 @@
++5
++255
++3
++3
++-8
++-32768
++3
++2
++18446744073709551615
++255
++256
+diff --git a/tests/typed_array_literals.stl b/tests/typed_array_literals.stl
+new file mode 100644
+index 0000000..6826de3
+--- /dev/null
++++ b/tests/typed_array_literals.stl
+@@ -0,0 +1,30 @@
++a = {
++    uint8 1 2 3;
++    4 5 6;
++    7 8 9;
++}
++writeln a[1 1]
++a[2 2] = 255
++writeln a[2 2]
++sizeA = shape(a)
++writeln sizeA[0]
++writeln sizeA[1]
++
++cube = {
++    { int16 -1 2; 3 4; }
++    { 5 6; 7 -8; }
++}
++writeln cube[1 1 1]
++cube[1 0 1] = -32768
++writeln cube[1 0 1]
++sizeB = dims(cube)
++writeln len(sizeB)
++writeln sizeB[2]
++
++wide = { uint64 1; 18446744073709551615; }
++writeln wide[1 0]
++vector = { uint8 0 255 }
++writeln vector[1]
++plain = { 0 1; 2 3; }
++plain[1 0] = 256
++writeln plain[1 0]

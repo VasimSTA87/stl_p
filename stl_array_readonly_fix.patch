@@ -1,0 +1,17 @@
+diff --git a/STL/LIb/ArrayValue.cs b/STL/LIb/ArrayValue.cs
+--- a/STL/LIb/ArrayValue.cs
++++ b/STL/LIb/ArrayValue.cs
+@@ -54,7 +54,12 @@
+                 var child = values[i] as ArrayValue;
+                 if (child == null || child.TypedRank != rank - 1 || child.ElementKind != kind)
+                     throw SizedTypes.Error("Incorrect typed array child.");
+-                child.nestedRank = rank - 1;
++                if (child.nestedRank == 0)
++                {
++                    var fixedChild = new ArrayValue(child.elements.Length, kind, rank - 1);
++                    child.elements.CopyTo(fixedChild.elements, 0);
++                    child = fixedChild;
++                }
+                 result.elements[i] = child;
+             }
+             return result;

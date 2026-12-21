@@ -1,0 +1,86 @@
+// Requires stldeque from package 05. Expected output: PASS STL graph.
+import stl stlgraph
+import stl stlgrid
+import stl stlunionfind
+
+function checkGraphRoutes() {
+    stlG = graphCreate(6 7)
+    if graphAddArc(stlG 0 6) { return 1 }
+    graphAddArc(stlG 0 1)
+    graphAddArc(stlG 1 2)
+    graphAddArc(stlG 2 3)
+    graphAddArc(stlG 0 4)
+    graphAddArc(stlG 4 3)
+    graphAddArc(stlG 4 3)
+    if graphAddLink(stlG 3 0) { return 2 }
+    if graphArcCount(stlG) != int64 6 { return 3 }
+    if graphHasArc(stlG 3 0) { return 4 }
+    stlGT = graphBfs(stlG 0)
+    if routeDistance(stlGT 3) != int64 2 { return 5 }
+    if routeDistance(stlGT 5) != int64 -1 { return 6 }
+    stlGP = routePath(stlGT 3)
+    if stlGP[0] != int64 3 || stlGP[1] != int64 0 { return 7 }
+    if stlGP[2] != int64 4 || stlGP[3] != int64 3 { return 8 }
+    stlGMissing = routePath(stlGT 5)
+    if stlGMissing[0] != int64 0 { return 9 }
+    stlGOrder = graphTopological(stlG)
+    if stlGOrder[0] != int64 6 || stlGOrder[6] != int64 3 { return 10 }
+    graphAddArc(stlG 3 0)
+    stlGCycle = graphTopological(stlG)
+    if stlGCycle[0] != int64 -1 { return 11 }
+    stlGPair = graphCreate(2 2)
+    if !graphAddLink(stlGPair 0 1) { return 12 }
+    if !graphHasArc(stlGPair 1 0) { return 13 }
+    if routeDistance(graphBfs(stlGPair 2) 1) != int64 -1 { return 14 }
+    stlGEmpty = graphTopological(graphCreate(0 0))
+    if stlGEmpty[0] != int64 0 { return 15 }
+    return 0
+}
+
+function checkGridRoutes() {
+    stlMaze = gridCreate(3 3)
+    gridSetWall(stlMaze gridId(stlMaze 1 0) 1)
+    gridSetWall(stlMaze gridId(stlMaze 1 1) 1)
+    stlMazeStart = gridId(stlMaze 0 0)
+    stlMazeGoal = gridId(stlMaze 2 0)
+    stlMazeSearch = gridBfs(stlMaze stlMazeStart)
+    if routeDistance(stlMazeSearch stlMazeGoal) != int64 6 { return 20 }
+    stlMazePath = routePath(stlMazeSearch stlMazeGoal)
+    if stlMazePath[0] != int64 7 || stlMazePath[4] != int64 7 { return 21 }
+    if gridX(stlMaze 7) != int64 1 || gridY(stlMaze 7) != int64 2 { return 22 }
+    if gridId(stlMaze 3 0) != int64 -1 { return 23 }
+    gridSetWall(stlMaze 7 1)
+    if routeDistance(gridBfs(stlMaze 0) 2) != int64 -1 { return 24 }
+    if routeDistance(gridBfs(stlMaze 1) 1) != int64 -1 { return 25 }
+    gridSetWall(stlMaze 1 0)
+    if routeDistance(gridBfs(stlMaze 0) 2) != int64 2 { return 26 }
+    if routeDistance(stlMazeSearch 0) != int64 0 { return 27 }
+    if gridOpen(gridCreate(0 3) 0) { return 28 }
+    return 0
+}
+
+function checkDisjointSets() {
+    stlGroups = ufCreate(5)
+    ufUnion(stlGroups 0 1)
+    ufUnion(stlGroups 2 3)
+    ufUnion(stlGroups 0 2)
+    if !ufConnected(stlGroups 1 3) { return 30 }
+    if ufUnion(stlGroups 3 0) { return 31 }
+    if ufSize(stlGroups 3) != int64 4 { return 32 }
+    if ufCount(stlGroups) != int64 2 { return 33 }
+    if ufConnected(stlGroups 1 4) { return 34 }
+    if ufUnion(stlGroups 0 5) { return 35 }
+    if ufFind(ufCreate(0) 0) != int64 -1 { return 36 }
+    return 0
+}
+
+stlGraphCode = checkGraphRoutes()
+stlGridCode = checkGridRoutes()
+stlSetsCode = checkDisjointSets()
+if stlGraphCode + stlGridCode + stlSetsCode == 0 {
+    writeln "PASS STL graph"
+} else {
+    writeln stlGraphCode
+    writeln stlGridCode
+    writeln stlSetsCode
+}

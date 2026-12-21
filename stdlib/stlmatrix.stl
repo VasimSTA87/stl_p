@@ -1,0 +1,133 @@
+// Dense nonempty float64 matrices. Use newMatrix(rows cols float64 0).
+// Into functions accept an existing float64 destination, including an input.
+// They return 0 on a dimension mismatch without modifying the destination.
+public function matSameShape(a b) {
+    if matrixRows(a) != matrixRows(b) { return uint1 0 }
+    if matrixCols(a) != matrixCols(b) { return uint1 0 }
+    return uint1 1
+}
+
+public function matIdentity(size) {
+    stlIdMatrix = newMatrix(size size float64 0)
+    stlIdI = 0
+    while stlIdI < matrixRows(stlIdMatrix) {
+        matrixSet(stlIdMatrix stlIdI stlIdI float64 1)
+        stlIdI++
+    }
+    return stlIdMatrix
+}
+
+public function matCopyInto(a dest) {
+    if !matSameShape(a dest) { return uint1 0 }
+    stlCopyR = 0
+    while stlCopyR < matrixRows(a) {
+        stlCopyC = 0
+        while stlCopyC < matrixCols(a) {
+            matrixSet(dest stlCopyR stlCopyC matrixGet(a stlCopyR stlCopyC))
+            stlCopyC++
+        }
+        stlCopyR++
+    }
+    return uint1 1
+}
+
+public function matCopy(a) {
+    stlCopyNew = newMatrix(matrixRows(a) matrixCols(a) float64 0)
+    matCopyInto(a stlCopyNew)
+    return stlCopyNew
+}
+
+public function matTranspose(a) {
+    stlTrans = newMatrix(matrixCols(a) matrixRows(a) float64 0)
+    stlTransR = 0
+    while stlTransR < matrixRows(a) {
+        stlTransC = 0
+        while stlTransC < matrixCols(a) {
+            matrixSet(stlTrans stlTransC stlTransR matrixGet(a stlTransR stlTransC))
+            stlTransC++
+        }
+        stlTransR++
+    }
+    return stlTrans
+}
+
+// dest = a + factor * b
+public function matAddScaledInto(a b factor dest) {
+    if !matSameShape(a b) { return uint1 0 }
+    if !matSameShape(a dest) { return uint1 0 }
+    stlAddR = 0
+    while stlAddR < matrixRows(a) {
+        stlAddC = 0
+        while stlAddC < matrixCols(a) {
+            stlAddValue = matrixGet(a stlAddR stlAddC) + float64 factor * matrixGet(b stlAddR stlAddC)
+            matrixSet(dest stlAddR stlAddC stlAddValue)
+            stlAddC++
+        }
+        stlAddR++
+    }
+    return uint1 1
+}
+
+public function matAddInto(a b dest) {
+    return matAddScaledInto(a b float64 1 dest)
+}
+
+public function matSubInto(a b dest) {
+    return matAddScaledInto(a b float64 -1 dest)
+}
+
+public function matScale(a factor) {
+    stlScaleNew = newMatrix(matrixRows(a) matrixCols(a) float64 0)
+    matAddScaledInto(stlScaleNew a factor stlScaleNew)
+    return stlScaleNew
+}
+
+// Transpose once to read both operands row by row. A temporary result
+// permits matMulInto(a a a) without overwriting unread elements.
+public function matMulInto(a b dest) {
+    stlMulM = matrixRows(a)
+    stlMulN = matrixCols(b)
+    stlMulK = matrixCols(a)
+    if stlMulK != matrixRows(b) { return uint1 0 }
+    if matrixRows(dest) != stlMulM || matrixCols(dest) != stlMulN { return uint1 0 }
+    stlMulBT = matTranspose(b)
+    stlMulTmp = newMatrix(stlMulM stlMulN float64 0)
+    stlMulI = 0
+    while stlMulI < stlMulM {
+        stlMulJ = 0
+        while stlMulJ < stlMulN {
+            stlMulSum = float64 0
+            stlMulP = 0
+            while stlMulP < stlMulK {
+                stlMulSum += matrixGet(a stlMulI stlMulP) * matrixGet(stlMulBT stlMulJ stlMulP)
+                stlMulP++
+            }
+            matrixSet(stlMulTmp stlMulI stlMulJ stlMulSum)
+            stlMulJ++
+        }
+        stlMulI++
+    }
+    return matCopyInto(stlMulTmp dest)
+}
+
+public function matVecInto(a vector dest) {
+    if matrixCols(a) != len(vector) || matrixRows(a) != len(dest) { return uint1 0 }
+    stlMVTemp = newNDArray(len(dest) float64 0)
+    stlMVR = 0
+    while stlMVR < len(dest) {
+        stlMVSum = float64 0
+        stlMVC = 0
+        while stlMVC < len(vector) {
+            stlMVSum += matrixGet(a stlMVR stlMVC) * vector[stlMVC]
+            stlMVC++
+        }
+        stlMVTemp[stlMVR] = stlMVSum
+        stlMVR++
+    }
+    stlMVI = 0
+    while stlMVI < len(dest) {
+        dest[stlMVI] = stlMVTemp[stlMVI]
+        stlMVI++
+    }
+    return uint1 1
+}

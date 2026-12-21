@@ -1,0 +1,27 @@
+// Connected UDP datagrams (including an empty datagram).
+ip = ipv4(127 0 0 1)
+x = udpOpen()
+y = udpOpen()
+writeln udpBind(x ip 0)
+writeln udpBind(y ip 0)
+writeln udpConnect(x ip udpLocalPort(y))
+writeln udpConnect(y ip udpLocalPort(x))
+a = netAsyncAttach(x)
+b = netAsyncAttach(y)
+writeln a != uint64 0 && b != uint64 0
+writeln udpCount()
+r = netAsyncRecv(b 5)
+s = netAsyncSend(a 0 0)
+writeln r != uint64 0 && s != uint64 0
+t = netAsyncWait(5000)
+writeln netAsyncStatus(t) == uint8 1
+t = netAsyncWait(5000)
+writeln netAsyncStatus(t) == uint8 1
+writeln netAsyncBytes(r)
+writeln netAsyncBytes(s)
+writeln netAsyncCopy(r 0 0)
+writeln netAsyncRelease(r)
+writeln netAsyncRelease(s)
+writeln netAsyncCloseAll()
+writeln netAsyncCount()
+writeln netAsyncOpCount()

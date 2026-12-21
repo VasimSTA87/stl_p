@@ -1,0 +1,18 @@
+grid = { 0 0 0 0; 0 0 0 0; 0 0 0 0; }
+grid[1 2] = 40
+grid[1 2] += 2
+writeln arrGet(grid 1 2)
+arrSet(grid 0 3 7)
+writeln grid[0 3]
+cube = { { 0 0 0 0; 0 0 0 0; 0 0 0 0; } { 0 0 0 0; 0 0 0 0; 0 0 0 0; } }
+i = 1
+j = 2
+cube[i j 3] = grid[1 2] + grid[0 3]
+cube[i j 3]++
+writeln arrGet(cube 1 2 3)
+arrSet(cube 0 1 2 99)
+writeln cube[i - 1 j - 1 2]
+line = { 0 1 2 }
+line[0] = cube[0 1 2]
+writeln line[0]
+writeln grid[line[1] line[2]]

@@ -1,0 +1,90 @@
+// Run in Interpreter and Native x64 from this directory.
+// Expected output: PASS STL string library
+import stl stlstring
+
+function stringCheck(ok message) {
+    if ok { return 0 }
+    writeln "FAIL " + message
+    return 1
+}
+
+function stringTestSearch() {
+    stlStringTestSearchFailures = 0
+    stlStringTestSearchFailures += stringCheck(stringSlice("STL мова" 4 8) == "мова" "Cyrillic slice")
+    stlStringTestSearchFailures += stringCheck(stringSlice("hello" 8 99) == "" "clamped slice")
+    stlStringTestSearchFailures += stringCheck(stringSlice("hello" 4 2) == "" "reversed slice")
+    stlStringTestSearchFailures += stringCheck(stringLeft("hello" 2) == "he" "left")
+    stlStringTestSearchFailures += stringCheck(stringRight("hello" 2) == "lo" "right")
+    stlStringTestSearchFailures += stringCheck(stringRight("hi" 10) == "hi" "right oversized")
+    stlStringTestSearchFailures += stringCheck(stringFind("abcabc" "bc") == int64 1 "find")
+    stlStringTestSearchFailures += stringCheck(stringFindFrom("abcabc" "bc" 2) == int64 4 "find from")
+    stlStringTestSearchFailures += stringCheck(stringFind("abc" "abcd") == int64 -1 "oversized needle")
+    stlStringTestSearchFailures += stringCheck(stringFindFrom("abc" "" 3) == int64 3 "empty needle")
+    stlStringTestSearchFailures += stringCheck(stringFindFrom("abc" "" 4) == int64 -1 "past end")
+    stlStringTestSearchFailures += stringCheck(stringLastIndexOf("ababa" "aba") == int64 2 "last overlapping")
+    stlStringTestSearchFailures += stringCheck(stringLastIndexOf("abc" "z") == int64 -1 "last absent")
+    return stlStringTestSearchFailures
+}
+
+function stringTestMatch() {
+    stlStringTestMatchFailures = 0
+    stlStringTestMatchFailures += stringCheck(stringContains("Україна" "раї") == uint1 1 "contains BMP")
+    stlStringTestMatchFailures += stringCheck(stringStartsWith("STL language" "STL") == uint1 1 "prefix")
+    stlStringTestMatchFailures += stringCheck(stringEndsWith("STL language" "language") == uint1 1 "suffix")
+    stlStringTestMatchFailures += stringCheck(stringStartsWith("x" "xx") == uint1 0 "prefix too long")
+    stlStringTestMatchFailures += stringCheck(stringEndsWith("" "") == uint1 1 "empty suffix")
+    stlStringTestMatchFailures += stringCheck(stringCount("aaaaa" "aa") == uint64 2 "nonoverlap")
+    stlStringTestMatchFailures += stringCheck(stringCount("abc" "") == uint64 0 "empty count")
+    stlStringTestMatchFailures += stringCheck(stringReplaceAll("abaaba" "aba" "X") == "XX" "replace")
+    stlStringTestMatchFailures += stringCheck(stringReplaceAll("aaa" "a" "aa") == "aaaaaa" "no recursive replace")
+    stlStringTestMatchFailures += stringCheck(stringReplaceAll("abc" "" "X") == "abc" "empty replacement needle")
+    stlStringTestMatchFailures += stringCheck(stringReplaceAll("banana" "an" "") == "ba" "delete matches")
+    return stlStringTestMatchFailures
+}
+
+function stringTestSplit() {
+    stlStringTestSplitFailures = 0
+    stlStringTestSplitParts = stringSplit(",a,,b," ",")
+    stlStringTestSplitFailures += stringCheck(len(stlStringTestSplitParts) == 5 "split size")
+    stlStringTestSplitFailures += stringCheck(arrGetString(stlStringTestSplitParts 0) == "" "split leading")
+    stlStringTestSplitFailures += stringCheck(arrGetString(stlStringTestSplitParts 1) == "a" "split field")
+    stlStringTestSplitFailures += stringCheck(arrGetString(stlStringTestSplitParts 2) == "" "split middle")
+    stlStringTestSplitFailures += stringCheck(arrGetString(stlStringTestSplitParts 4) == "" "split trailing")
+    stlStringTestSplitFailures += stringCheck(stringJoin(stlStringTestSplitParts ",") == ",a,,b," "round trip")
+    stlStringTestSplitMulti = stringSplit("a--b--c" "--")
+    stlStringTestSplitFailures += stringCheck(len(stlStringTestSplitMulti) == 3 "multi separator")
+    stlStringTestSplitFailures += stringCheck(stringJoin(stlStringTestSplitMulti "|") == "a|b|c" "join")
+    stlStringTestSplitSingle = stringSplit("abc" "")
+    stlStringTestSplitFailures += stringCheck(len(stlStringTestSplitSingle) == 1 "empty delimiter")
+    stlStringTestSplitFailures += stringCheck(arrGetString(stlStringTestSplitSingle 0) == "abc" "empty delimiter content")
+    stlStringTestSplitEmpty = newArray(0)
+    stlStringTestSplitFailures += stringCheck(stringJoin(stlStringTestSplitEmpty ",") == "" "empty join")
+    return stlStringTestSplitFailures
+}
+
+function stringTestTransform() {
+    stlStringTestTransformFailures = 0
+    stlStringTestTransformFailures += stringCheck(stringRepeat("ab" 5) == "ababababab" "repeat")
+    stlStringTestTransformFailures += stringCheck(stringRepeat("X" 0) == "" "repeat zero")
+    stlStringTestTransformFailures += stringCheck(stringReverse("Київ") == "вїиК" "reverse BMP")
+    stlStringTestTransformFailures += stringCheck(stringUpperAscii("aBc9-ї") == "ABC9-ї" "upper ASCII")
+    stlStringTestTransformFailures += stringCheck(stringLowerAscii("aBC9-Ї") == "abc9-Ї" "lower ASCII")
+    stlStringTestTransformFailures += stringCheck(stringTranslate("abcba" "ab" "XY") == "XYcYX" "translate")
+    stlStringTestTransformFailures += stringCheck(stringTrim(" \t hello \n") == "hello" "trim")
+    stlStringTestTransformFailures += stringCheck(stringTrim(" \t\n") == "" "all whitespace")
+    stlStringTestTransformFailures += stringCheck(stringTrim(utf16Decode(newArray(13 0) 1) + "ok") == "ok" "CR trim")
+    stlStringTestTransformFailures += stringCheck(stringPadLeft("7" 4 "0") == "0007" "pad left")
+    stlStringTestTransformFailures += stringCheck(stringPadRight("7" 4 "-") == "7---" "pad right")
+    stlStringTestTransformFailures += stringCheck(stringPadRight("abcdef" 3 "-") == "abcdef" "no truncation")
+    stlStringTestTransformFailures += stringCheck(stringIsAsciiDigits("001234") == uint1 1 "digits")
+    stlStringTestTransformFailures += stringCheck(stringIsAsciiDigits("12a") == uint1 0 "non-digit")
+    stlStringTestTransformFailures += stringCheck(stringIsAsciiDigits("") == uint1 0 "empty digits")
+    return stlStringTestTransformFailures
+}
+
+stdlibStringFailures = stringTestSearch() + stringTestMatch() + stringTestSplit() + stringTestTransform()
+if stdlibStringFailures == 0 {
+    writeln "PASS STL string library"
+} else {
+    writeln "FAILURES " + stdlibStringFailures
+}

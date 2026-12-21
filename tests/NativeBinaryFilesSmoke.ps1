@@ -50,6 +50,30 @@ try {
     }
     Write-Host 'PASS resize, clone, binary bytes, EOF, partial read, append, 64-bit seek'
 
+    # Use absolute paths so the interpreter never relies on the host working directory.
+    $template = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativePaths.stl')
+    $pathExpected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativePaths.expected.txt')).Trim() -replace "`r`n","`n"
+    foreach ($engine in @('native', 'interpreter')) {
+        $folder = Join-Path $root $engine
+        [void][IO.Directory]::CreateDirectory($folder)
+        $seed = Join-Path $folder 'seed.txt'
+        [IO.File]::WriteAllBytes($seed, [byte[]](0,1,255,42))
+        [IO.File]::WriteAllText((Join-Path $folder 'other.txt'), 'different')
+        $program = $template.Replace('__ROOT__', $folder.Replace('\','/'))
+        if ($engine -eq 'native') { Test-Run $program $pathExpected }
+        else {
+            $result = Invoke-StlExecute -Service $service -Source $program -BaseDirectory $folder -CurrentFile '<main>'
+            if ($result.Error) { throw $result.Error }
+            $actual = $result.Output.Trim() -replace "`r`n","`n"
+            if ($actual -cne $pathExpected) { throw "Interpreter paths mismatch: $actual" }
+        }
+        $saved = [IO.File]::ReadAllBytes((Join-Path $folder 'saved.txt'))
+        if ([BitConverter]::ToString($saved) -cne '00-01-FF-2A') { throw "Unexpected overwrite by $engine" }
+        if (@(Get-ChildItem -LiteralPath $folder -Directory -Force).Count) { throw "Directory left by $engine" }
+    }
+    Test-Run 'writeln createDir("missing/child") writeln fsError()>0 writeln existsDir("missing")' "0`n1`n0"
+    Write-Host 'PASS native/interpreter Unicode paths, nonempty directory, no overwrite and error reset'
+
     # Verify ordinary operations and external imports still resolve after IAT relocation.
     Test-Run 'writeln 42' '42'
     Test-Run ('extern("nativePid" "kernel32.dll" "GetCurrentProcessId" "u32")' + "`n" + 'writeln nativePid() > 0') '1'
@@ -67,7 +91,10 @@ try {
     Test-Run 'writeln binRead(0 uint64 18446744073709551615 2)' 'address range overflow' 2
     Test-Run 'writeln binOpen("nonexistent-patch12-file.bin" "rb")' 'cannot open file' 2
 
-    foreach ($bad in @('binOpen("a" "r")','mode = "rb" binOpen("a" mode)',
+    foreach ($bad in @('createDir()', 'removeDir(3)', 'fsError(1)', 'tryMovePath("a")',
+        'tryCopyFile("a" 2)', 'existsDir("a" "b")', 'pathKind(1)', 'pathHidden()',
+        'function bad() { createDir("x") return uint64 1 } threadStart("bad")',
+        'binOpen("a" "r")','mode = "rb" binOpen("a" mode)',
         'binOpen("a")','binSeek(1 0)','binWrite(1 2)','memRealloc(1)','memClone(1)')) {
         $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
         $failed = $false

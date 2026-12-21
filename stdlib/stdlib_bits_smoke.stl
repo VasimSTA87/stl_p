@@ -1,0 +1,65 @@
+// Run in Interpreter and Native x64 from this directory.
+// Expected output: PASS STL bit library
+import stl stlbits
+
+function bitCheck(ok message) {
+    if ok { return 0 }
+    writeln "FAIL " + message
+    return 1
+}
+
+function bitTestFields() {
+    stlBitTestFieldFailures = 0
+    stlBitTestFieldFailures += bitCheck(bitsMask(0) == uint64 0 "zero mask")
+    stlBitTestFieldFailures += bitCheck(bitsMask(8) == uint64 255 "byte mask")
+    stlBitTestFieldFailures += bitCheck(bitsMask(64) == uint64 #FFFFFFFFFFFFFFFF "full mask")
+    stlBitTestFieldFailures += bitCheck(bitsMask(100) == uint64 #FFFFFFFFFFFFFFFF "clamped mask")
+    stlBitTestFieldFailures += bitCheck(bitsTest(uint64 #8000000000000000 63) == uint1 1 "top bit")
+    stlBitTestFieldFailures += bitCheck(bitsTest(uint64 #FFFFFFFFFFFFFFFF 64) == uint1 0 "outside read")
+    stlBitTestFieldFailures += bitCheck(bitsSet(0 63) == uint64 #8000000000000000 "set top")
+    stlBitTestFieldFailures += bitCheck(bitsClear(uint64 #FFFFFFFFFFFFFFFF 63) == uint64 #7FFFFFFFFFFFFFFF "clear top")
+    stlBitTestFieldFailures += bitCheck(bitsToggle(10 1) == uint64 8 "toggle")
+    stlBitTestFieldFailures += bitCheck(bitsToggle(10 70) == uint64 10 "outside toggle")
+    stlBitTestFieldFailures += bitCheck(bitsExtract(uint64 #12345678 8 8) == uint64 #56 "extract")
+    stlBitTestFieldFailures += bitCheck(bitsExtract(uint64 #8000000000000000 63 10) == uint64 1 "clamped extract")
+    stlBitTestFieldFailures += bitCheck(bitsExtract(42 64 4) == uint64 0 "outside extract")
+    stlBitTestFieldFailures += bitCheck(bitsInsert(uint64 #12345678 8 8 uint64 #AB) == uint64 #1234AB78 "insert")
+    stlBitTestFieldFailures += bitCheck(bitsInsert(0 63 64 3) == uint64 #8000000000000000 "clamped insert")
+    return stlBitTestFieldFailures
+}
+
+function bitTestCounts() {
+    stlBitTestCountFailures = 0
+    stlBitTestCountFailures += bitCheck(bitsPopCount(0) == uint64 0 "zero population")
+    stlBitTestCountFailures += bitCheck(bitsPopCount(uint64 #FFFFFFFFFFFFFFFF) == uint64 64 "full population")
+    stlBitTestCountFailures += bitCheck(bitsPopCount(uint64 #5555555555555555) == uint64 32 "alternating population")
+    stlBitTestCountFailures += bitCheck(bitsLeadingZeros(1) == uint64 63 "clz")
+    stlBitTestCountFailures += bitCheck(bitsLeadingZeros(0) == uint64 64 "clz zero")
+    stlBitTestCountFailures += bitCheck(bitsTrailingZeros(uint64 #8000000000000000) == uint64 63 "ctz")
+    stlBitTestCountFailures += bitCheck(bitsTrailingZeros(0) == uint64 64 "ctz zero")
+    stlBitTestCountFailures += bitCheck(bitsParity(7) == uint1 1 "odd parity")
+    stlBitTestCountFailures += bitCheck(bitsParity(3) == uint1 0 "even parity")
+    stlBitTestCountFailures += bitCheck(bitsIsPowerOfTwo(0) == uint1 0 "zero not power")
+    stlBitTestCountFailures += bitCheck(bitsIsPowerOfTwo(uint64 #8000000000000000) == uint1 1 "top power")
+    stlBitTestCountFailures += bitCheck(bitsIsPowerOfTwo(24) == uint1 0 "not power")
+    return stlBitTestCountFailures
+}
+
+function bitTestTransforms() {
+    stlBitTestTransformFailures = 0
+    stlBitTestTransformFailures += bitCheck(bitsRotateLeft(1 63) == uint64 #8000000000000000 "rotate left")
+    stlBitTestTransformFailures += bitCheck(bitsRotateRight(1 1) == uint64 #8000000000000000 "rotate right")
+    stlBitTestTransformFailures += bitCheck(bitsRotateLeft(42 64) == uint64 42 "rotate full width")
+    stlBitTestTransformFailures += bitCheck(bitsRotateLeft(1 65) == uint64 2 "rotate normalized")
+    stlBitTestTransformFailures += bitCheck(bitsByteSwap(uint64 #0123456789ABCDEF) == uint64 #EFCDAB8967452301 "byte swap")
+    stlBitTestTransformFailures += bitCheck(bitsReverse(1) == uint64 #8000000000000000 "bit reversal")
+    stlBitTestTransformFailures += bitCheck(bitsReverse(bitsReverse(uint64 #0123456789ABCDEF)) == uint64 #0123456789ABCDEF "reverse twice")
+    return stlBitTestTransformFailures
+}
+
+stdlibBitsFailures = bitTestFields() + bitTestCounts() + bitTestTransforms()
+if stdlibBitsFailures == 0 {
+    writeln "PASS STL bit library"
+} else {
+    writeln "FAILURES " + stdlibBitsFailures
+}

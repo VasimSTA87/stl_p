@@ -28,7 +28,10 @@ namespace STL.Parser
             {
                 BlockStatement statements = new BlockStatement();
                 while (!Check(TokenType.EOF))
+                {
+                    if (Match(TokenType.Semicolon)) continue;
                     statements.Add(StatementOrBlock());
+                }
                 return statements;
             }
             catch (Exception exception)
@@ -56,6 +59,7 @@ namespace STL.Parser
             Consume(TokenType.LBrace);
             while (!Check(TokenType.RBrace) && !Check(TokenType.EOF))
             {
+                if (Match(TokenType.Semicolon)) continue;
                 blockStatement.Add(Statement());
             }
             Consume(TokenType.RBrace);
@@ -190,33 +194,32 @@ namespace STL.Parser
 
                 if (Match(TokenType.LBracket))
                 {
-                    Expression index = Expression();
-                    Consume(TokenType.RBracket);
+                    var indices = ParseIndices();
 
                     if (Match(TokenType.EQ))
-                        return new ArrayAssigmentStatement(variable, index, Expression());
+                        return BuildElementWrite(variable, indices, Expression());
                     if (Match(TokenType.PlusEQ))
-                        return BuildArrayCompoundAssigment(variable, index, '+', Expression());
+                        return BuildArrayCompoundAssigment(variable, indices, '+', Expression());
                     if (Match(TokenType.MinusEQ))
-                        return BuildArrayCompoundAssigment(variable, index, '-', Expression());
+                        return BuildArrayCompoundAssigment(variable, indices, '-', Expression());
                     if (Match(TokenType.StarEQ))
-                        return BuildArrayCompoundAssigment(variable, index, '*', Expression());
+                        return BuildArrayCompoundAssigment(variable, indices, '*', Expression());
                     if (Match(TokenType.SlashEQ))
-                        return BuildArrayCompoundAssigment(variable, index, '/', Expression());
+                        return BuildArrayCompoundAssigment(variable, indices, '/', Expression());
                     if (Match(TokenType.AMPEQ))
-                        return BuildArrayCompoundAssigment(variable, index, "&", Expression());
+                        return BuildArrayCompoundAssigment(variable, indices, "&", Expression());
                     if (Match(TokenType.BAREQ))
-                        return BuildArrayCompoundAssigment(variable, index, "|", Expression());
+                        return BuildArrayCompoundAssigment(variable, indices, "|", Expression());
                     if (Match(TokenType.CARETEQ))
-                        return BuildArrayCompoundAssigment(variable, index, "^", Expression());
+                        return BuildArrayCompoundAssigment(variable, indices, "^", Expression());
                     if (Match(TokenType.LTLTEQ))
-                        return BuildArrayCompoundAssigment(variable, index, "<<", Expression());
+                        return BuildArrayCompoundAssigment(variable, indices, "<<", Expression());
                     if (Match(TokenType.GTGTEQ))
-                        return BuildArrayCompoundAssigment(variable, index, ">>", Expression());
+                        return BuildArrayCompoundAssigment(variable, indices, ">>", Expression());
                     if (Match(TokenType.PlusPlus))
-                        return BuildArrayCompoundAssigment(variable, index, '+', One());
+                        return BuildArrayCompoundAssigment(variable, indices, '+', One());
                     if (Match(TokenType.MinusMinus))
-                        return BuildArrayCompoundAssigment(variable, index, '-', One());
+                        return BuildArrayCompoundAssigment(variable, indices, '-', One());
 
                     throw new StlException(StlErrorKind.Syntax,
                         "Expected assignment operator after array element.",
@@ -238,15 +241,52 @@ namespace STL.Parser
                 new BinaryExpression(operation, new VariableExpression(variable), value));
         }
 
-        private Statement BuildArrayCompoundAssigment(string variable, Expression index, char operation, Expression value)
+        private List<Expression> ParseIndices()
         {
-            return BuildArrayCompoundAssigment(variable, index, operation.ToString(), value);
+            var indices = new List<Expression>();
+            do
+            {
+                if (Check(TokenType.EOF) || Check(TokenType.RBracket) || Check(TokenType.Comma))
+                    throw new StlException(StlErrorKind.Syntax,
+                        "Expected an array index. Separate indices with spaces.", sourceFile, pos);
+                indices.Add(Expression());
+            } while (!Match(TokenType.RBracket));
+            return indices;
         }
 
-        private Statement BuildArrayCompoundAssigment(string variable, Expression index, string operation, Expression value)
+        // Keep single-index access (including strings) on the original path.
+        // Both backends already implement multi-index calls and their bounds checks.
+        private static FunctionalExpression IndexedCall(string name, string variable, List<Expression> indices)
         {
-            return new ArrayAssigmentStatement(variable, index,
-                new BinaryExpression(operation, new ArrayAccesExpression(variable, index), value));
+            var call = new FunctionalExpression(name);
+            call.AddArguments(new VariableExpression(variable));
+            foreach (var index in indices) call.AddArguments(index);
+            return call;
+        }
+
+        private static Expression BuildElementRead(string variable, List<Expression> indices)
+        {
+            if (indices.Count == 1) return new ArrayAccesExpression(variable, indices[0]);
+            return IndexedCall("arrGet", variable, indices);
+        }
+
+        private static Statement BuildElementWrite(string variable, List<Expression> indices, Expression value)
+        {
+            if (indices.Count == 1) return new ArrayAssigmentStatement(variable, indices[0], value);
+            var call = IndexedCall("arrSet", variable, indices);
+            call.AddArguments(value);
+            return new FunctionalStatement(call);
+        }
+
+        private Statement BuildArrayCompoundAssigment(string variable, List<Expression> indices, char operation, Expression value)
+        {
+            return BuildArrayCompoundAssigment(variable, indices, operation.ToString(), value);
+        }
+
+        private Statement BuildArrayCompoundAssigment(string variable, List<Expression> indices, string operation, Expression value)
+        {
+            return BuildElementWrite(variable, indices,
+                new BinaryExpression(operation, BuildElementRead(variable, indices), value));
         }
 
         private Expression One()
@@ -592,9 +632,7 @@ namespace STL.Parser
         {
             string variable = Consume(TokenType.Word).GetText();
             Consume(TokenType.LBracket);
-            Expression index = Expression();
-            Consume(TokenType.RBracket);
-            return new ArrayAccesExpression(variable, index);
+            return BuildElementRead(variable, ParseIndices());
         }
 
         private Expression Expression()
@@ -849,8 +887,94 @@ namespace STL.Parser
             return new LambdaExpression(parameters, body);
         }
 
+        // Semicolons group cells into rows. Nested literals need no separator.
+        // Unary keeps negative cells distinct. Group binary expressions with ().
+        private Expression ArrayLiteral(string inheritedType = null)
+        {
+            string kind = inheritedType;
+            var rows = new List<Expression>();
+            var cells = new List<Expression>();
+            int width = 0;
+            while (!Match(TokenType.RBrace))
+            {
+                if (Check(TokenType.EOF))
+                    throw new StlException(StlErrorKind.Syntax, "Expected '}' after array.", sourceFile, pos);
+                if (!Match(TokenType.Semicolon))
+                {
+                    Expression cell;
+                    if (Match(TokenType.LBrace))
+                        cell = ArrayLiteral(kind);
+                    else if ((kind == "int64" || kind == "uint64") &&
+                        (Check(TokenType.Number) || Check(TokenType.HEX) ||
+                        (Check(TokenType.Minus) && (LookMatch(1, TokenType.Number) || LookMatch(1, TokenType.HEX)))))
+                    {
+                        // Avoid rounding subsequent 64-bit literals through double.
+                        bool negative = Match(TokenType.Minus);
+                        bool hex = Check(TokenType.HEX);
+                        cell = new ExplicitTypeExpression(kind,
+                            Consume(hex ? TokenType.HEX : TokenType.Number).GetText(), hex, negative);
+                    }
+                    else cell = Unary();
+                    if (kind == null && rows.Count == 0 && cells.Count == 0)
+                    {
+                        var prefix = cell as ExplicitTypeExpression;
+                        var child = cell as FunctionalExpression;
+                        if (prefix != null) kind = prefix.TypeName;
+                        else if (child != null) kind = child.LiteralElementType;
+                    }
+                    cells.Add(cell);
+                    continue;
+                }
+                if (cells.Count == 0)
+                    throw new StlException(StlErrorKind.Syntax, "Empty array row.", sourceFile, pos);
+                if (width != 0 && cells.Count != width)
+                    throw new StlException(StlErrorKind.Syntax,
+                        "Array row " + (rows.Count + 1) + " has " + cells.Count +
+                        " columns, expected " + width + ".", sourceFile, pos);
+                width = cells.Count;
+                rows.Add(new FunctionalExpression(Expressions.FunctionalExpression.ArrayLiteral, cells));
+                cells = new List<Expression>();
+            }
+            if (rows.Count != 0 && cells.Count != 0)
+                throw new StlException(StlErrorKind.Syntax, "Expected ';' after final row.", sourceFile, pos);
+            var literal = new FunctionalExpression(Expressions.FunctionalExpression.ArrayLiteral,
+                rows.Count == 0 ? cells : rows);
+            if (kind != null && inheritedType == null)
+                BindTypedLiteral(literal, kind, new List<int>(), 0);
+            else if (kind != null)
+                literal.LiteralElementType = kind;
+            return literal;
+        }
+
+        // Traverse the syntax tree only. No initializer is evaluated here.
+        private void BindTypedLiteral(FunctionalExpression node, string kind, List<int> shape, int depth)
+        {
+            var items = node.NativeArguments;
+            if (depth >= 8 || items.Count == 0)
+                throw new StlException(StlErrorKind.Syntax,
+                    "Typed arrays require 1..8 nonempty dimensions.", sourceFile, pos);
+            bool first = depth == shape.Count;
+            if (first) shape.Add(items.Count);
+            else if (shape[depth] != items.Count)
+                throw new StlException(StlErrorKind.Syntax,
+                    "Typed array dimensions must match.", sourceFile, pos);
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                var child = items[i] as FunctionalExpression;
+                bool nested = child != null && child.NativeName == Expressions.FunctionalExpression.ArrayLiteral;
+                if (!(first && i == 0) && nested != (depth + 1 < shape.Count))
+                    throw new StlException(StlErrorKind.Syntax,
+                        "Typed array elements must have the same rank.", sourceFile, pos);
+                if (nested) BindTypedLiteral(child, kind, shape, depth + 1);
+            }
+            node.LiteralElementType = kind;
+            node.LiteralRank = shape.Count - depth;
+        }
+
         private Expression Primary()
         {
+            if (Match(TokenType.LBrace)) return ArrayLiteral();
             if (LookMatch(0, TokenType.Word) && LookMatch(1, TokenType.EQ))
                 return ParseArrayComprehension();
             if (Check(TokenType.Colon)) return new FunctionalExpression(DirectRegisterName());

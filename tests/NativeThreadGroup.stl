@@ -1,0 +1,35 @@
+function blocked(gate) {
+    syncWait(gate 4294967295)
+    return uint64 42
+}
+function immediate() {
+    gcRequest()
+    return uint64 18446744073709551615
+}
+
+writeln threadWaitAny(0)
+writeln threadWaitAll(0)
+gate = eventCreate(1 0)
+slow = threadStart("blocked" gate)
+writeln threadReadyAny()
+writeln threadWaitAll(1)
+fast = threadStart("immediate")
+winner = threadWaitAny(10000)
+writeln winner == fast
+writeln threadReadyAny() == fast
+writeln threadReadyAll()
+writeln threadResult(fast)
+writeln threadResult(fast)
+writeln threadCount()
+writeln gcPending()
+writeln threadJoin(fast)
+writeln gcPending()
+writeln threadReadyAny()
+eventSet(gate)
+writeln threadWaitAll(10000)
+writeln threadReadyAll()
+writeln threadResult(slow)
+writeln threadJoin(slow)
+writeln threadReadyAny()
+writeln threadReadyAll()
+syncClose(gate)

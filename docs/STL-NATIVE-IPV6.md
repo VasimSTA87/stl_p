@@ -2,8 +2,8 @@
 
 Apply after patch 23. This extends Native Windows x64 networking using
 Winsock 2.2 directly, with no additional STL networking DLL or runtime
-installation. All existing IPv4 calls keep their signatures. TCP and UDP
-remain owner-thread-only, and the interpreter does not emulate socket APIs.
+installation. All existing IPv4 calls keep their signatures. Patch 33 adds
+[worker-local TCP and UDP](STL-NATIVE-THREAD-NETWORK.md). Text conversion and DNS require the owner.
 
 ## Functions
 
@@ -170,7 +170,8 @@ Neither test runs the C# compiler or emitted Windows PE.
 
 Patch 25 provides separate HTTPS requests via WinHTTP (see STL-NATIVE-HTTPS.md).
 Patch 26 adds multicast membership, source filters and options (see STL-NATIVE-MULTICAST.md).
-Still pending: raw TLS/DTLS sockets, asynchronous DNS and IOCP/thread-safe sockets. IPv6 networking alone is not encrypted or
+Patch 27 provides a separate TLS 1.2 client for connected IPv4/IPv6 TCP sockets (STL-NATIVE-TLS.md).
+See patches 28–33 for IOCP, DNS, TLS 1.3, TLS servers and worker-local sockets. IPv6 networking alone is not encrypted or
 authenticated.
 
 Microsoft API references:

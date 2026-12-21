@@ -1,0 +1,68 @@
+// Non-cryptographic checksums and hashing for arrays of bytes.
+// Input elements must be integers in 0..255. No implicit text encoding.
+// For incremental use, pass the previous finalized result as seed.
+
+public function hashFnv1a32Update(data seed) {
+    stlHashFnvState = uint32 0
+    stlHashFnvState = seed
+    stlHashFnvByte = uint8 0
+    stlHashFnvIndex = 0
+    stlHashFnvSize = len(data)
+    while stlHashFnvIndex < stlHashFnvSize {
+        stlHashFnvByte = data[stlHashFnvIndex]
+        stlHashFnvWide = uint64 (stlHashFnvState ^ stlHashFnvByte)
+        stlHashFnvState = uint32 ((stlHashFnvWide * uint64 16777619) & uint64 #FFFFFFFF)
+        stlHashFnvIndex++
+    }
+    return stlHashFnvState
+}
+
+public function hashFnv1a32(data) {
+    return hashFnv1a32Update(data uint32 #811C9DC5)
+}
+
+// CRC-32/ISO-HDLC, reflected polynomial, initial and final XOR FFFFFFFF.
+public function hashCrc32Update(data seed) {
+    stlHashCrcState = uint32 0
+    stlHashCrcState = seed
+    stlHashCrcState = stlHashCrcState ^ uint32 #FFFFFFFF
+    stlHashCrcByte = uint8 0
+    stlHashCrcIndex = 0
+    stlHashCrcSize = len(data)
+    while stlHashCrcIndex < stlHashCrcSize {
+        stlHashCrcByte = data[stlHashCrcIndex]
+        stlHashCrcState = stlHashCrcState ^ stlHashCrcByte
+        stlHashCrcBit = 0
+        while stlHashCrcBit < 8 {
+            if (stlHashCrcState & uint32 1) == uint32 1 {
+                stlHashCrcState = (stlHashCrcState >> 1) ^ uint32 #EDB88320
+            } else {
+                stlHashCrcState = stlHashCrcState >> 1
+            }
+            stlHashCrcBit++
+        }
+        stlHashCrcIndex++
+    }
+    return stlHashCrcState ^ uint32 #FFFFFFFF
+}
+
+public function hashCrc32(data) {
+    return hashCrc32Update(data uint32 0)
+}
+
+public function hashAdler32(data) {
+    stlHashAdlerA = uint32 1
+    stlHashAdlerB = uint32 0
+    stlHashAdlerByte = uint8 0
+    stlHashAdlerIndex = 0
+    stlHashAdlerSize = len(data)
+    while stlHashAdlerIndex < stlHashAdlerSize {
+        stlHashAdlerByte = data[stlHashAdlerIndex]
+        stlHashAdlerA += stlHashAdlerByte
+        if stlHashAdlerA >= uint32 65521 { stlHashAdlerA -= uint32 65521 }
+        stlHashAdlerB += stlHashAdlerA
+        if stlHashAdlerB >= uint32 65521 { stlHashAdlerB -= uint32 65521 }
+        stlHashAdlerIndex++
+    }
+    return (stlHashAdlerB << 16) | stlHashAdlerA
+}

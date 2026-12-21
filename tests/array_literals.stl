@@ -1,0 +1,40 @@
+function newArray(n) {
+    items = {}
+    while len(items) < n {
+        items = addToArr(items 0)
+    }
+    return items
+}
+
+function newMatrix(x) {
+    return { x; }
+}
+
+function newNDArray(x) {
+    return { x }
+}
+
+empty = {}
+writeln len(empty)
+single = newNDArray(7)
+writeln len(single)
+writeln single[0]
+row = newMatrix(7)
+writeln row[0 0]
+grid = {
+    1 2 3;
+    4 5 6;
+    7 8 9;
+}
+writeln grid[1 1]
+grid[1 1] += 2
+writeln grid[1 1]
+cube = { { 1 2; 3 4; } { 5 6; 7 8; } }
+writeln cube[1 0 1]
+vector = { 1 -2 (3 + 4) }
+writeln vector[1]
+writeln vector[2]
+buffer = newArray(4)
+writeln len(buffer)
+buffer[3] = 9
+writeln buffer[3]

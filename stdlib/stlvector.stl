@@ -1,0 +1,85 @@
+// Nonempty float64 vectors. Use newNDArray(size float64 0).
+// Keep inputs and intermediate results finite. Requires stlmath from 01.
+import stl stlmath
+
+public function vecMaxAbs(values) {
+    stlVA = float64 0
+    stlVI = 0
+    while stlVI < len(values) {
+        stlVAbs = mathAbs(values[stlVI])
+        if stlVAbs > stlVA { stlVA = stlVAbs }
+        stlVI++
+    }
+    return stlVA
+}
+
+// Scale before squaring to avoid overflow and underflow.
+public function vecNorm(values) {
+    stlVNScale = vecMaxAbs(values)
+    if stlVNScale == float64 0 { return float64 0 }
+    stlVNSum = float64 0
+    stlVNI = 0
+    while stlVNI < len(values) {
+        stlVNPart = values[stlVNI] / stlVNScale
+        stlVNSum += stlVNPart * stlVNPart
+        stlVNI++
+    }
+    return stlVNScale * mathSqrt(stlVNSum)
+}
+
+// Return 0 for a zero vector or mismatched lengths. dest stays unchanged.
+public function vecNormalizeInto(values dest) {
+    if len(values) != len(dest) { return uint1 0 }
+    stlUnitScale = vecMaxAbs(values)
+    if stlUnitScale == float64 0 { return uint1 0 }
+    stlUnitI = 0
+    while stlUnitI < len(values) {
+        dest[stlUnitI] = values[stlUnitI] / stlUnitScale
+        stlUnitI++
+    }
+    stlUnitNorm = vecNorm(dest)
+    stlUnitI = 0
+    while stlUnitI < len(dest) {
+        dest[stlUnitI] = dest[stlUnitI] / stlUnitNorm
+        stlUnitI++
+    }
+    return uint1 1
+}
+
+// Dot product goes in dest[0]. Returns 0 for incompatible dimensions.
+public function vecDotInto(a b dest) {
+    if len(a) != len(b) || len(dest) < 1 { return uint1 0 }
+    stlDotSum = float64 0
+    stlDotI = 0
+    while stlDotI < len(a) {
+        stlDotSum += a[stlDotI] * b[stlDotI]
+        stlDotI++
+    }
+    dest[0] = stlDotSum
+    return uint1 1
+}
+
+public function vecCrossInto(a b dest) {
+    if len(a) != 3 || len(b) != 3 || len(dest) != 3 { return uint1 0 }
+    stlCrossX = a[1] * b[2] - a[2] * b[1]
+    stlCrossY = a[2] * b[0] - a[0] * b[2]
+    stlCrossZ = a[0] * b[1] - a[1] * b[0]
+    dest[0] = stlCrossX
+    dest[1] = stlCrossY
+    dest[2] = stlCrossZ
+    return uint1 1
+}
+
+public function vecOuter(a b) {
+    stlOuter = newMatrix(len(a) len(b) float64 0)
+    stlOuterI = 0
+    while stlOuterI < len(a) {
+        stlOuterJ = 0
+        while stlOuterJ < len(b) {
+            matrixSet(stlOuter stlOuterI stlOuterJ a[stlOuterI] * b[stlOuterJ])
+            stlOuterJ++
+        }
+        stlOuterI++
+    }
+    return stlOuter
+}

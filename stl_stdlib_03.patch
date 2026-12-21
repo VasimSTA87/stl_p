@@ -1,0 +1,538 @@
+diff --git a/stdlib/stdlib_codec_smoke.stl b/stdlib/stdlib_codec_smoke.stl
+new file mode 100644
+index 0000000..9600992
+--- /dev/null
++++ b/stdlib/stdlib_codec_smoke.stl
+@@ -0,0 +1,67 @@
++// Interpreter or Native x64. Expected output is PASS STL codecs
++import stl stlencoding
++import stl stlhash
++
++function codecCheckText() {
++    codecPacked = newArray(uint8 0 15 128 255)
++    if encodingHex(codecPacked) != "000F80FF" { return 1 }
++    if encodingHex(encodingFromHex("000f80Ff")) != "000F80FF" { return 2 }
++    if encodingIsHex("F") { return 3 }
++    if encodingIsHex("0G") { return 4 }
++    if len(encodingFromHex("0G")) != 0 { return 5 }
++    if encodingBase64(encodingFromHex("66")) != "Zg==" { return 6 }
++    if encodingBase64(encodingFromHex("666F")) != "Zm8=" { return 7 }
++    if encodingBase64(encodingFromHex("666F6F")) != "Zm9v" { return 8 }
++    if encodingBase64(codecPacked) != "AA+A/w==" { return 9 }
++    if encodingBase64(newArray(0)) != "" { return 10 }
++    return 0
++}
++
++function codecCheckUnicode() {
++    codecKyiv = encodingFromHex("D09AD0B8D197D0B2")
++    if encodingUtf8Decode(codecKyiv) != "Київ" { return 11 }
++    if encodingUtf8Count(codecKyiv) != 4 { return 12 }
++    codecFace = encodingFromHex("F09F9880")
++    if encodingUtf8Count(codecFace) != 1 { return 13 }
++    if encodingUtf8Scalar(codecFace 0) != 128512 { return 14 }
++    if len(encodingUtf8Decode(codecFace)) != 2 { return 15 }
++    if encodingUtf8Count(encodingFromHex("C080")) != -1 { return 16 }
++    if encodingUtf8Count(encodingFromHex("EDA080")) != -1 { return 17 }
++    if encodingUtf8Count(encodingFromHex("F4908080")) != -1 { return 18 }
++    if encodingUtf8Count(encodingFromHex("E282")) != -1 { return 19 }
++    if encodingUtf8Count(encodingFromHex("E220AC")) != -1 { return 20 }
++    if encodingUtf8Decode(encodingFromHex("410042")) != "" { return 21 }
++    if encodingUtf8Decode(encodingFromHex("41E282AC")) != "A€" { return 22 }
++    if encodingUtf8Count(encodingFromHex("00")) != 1 { return 23 }
++    codecPoints = newArray(uint32 65 1031 8364 128512)
++    if encodingHex(encodingUtf8FromScalars(codecPoints)) != "41D087E282ACF09F9880" { return 32 }
++    if len(encodingUtf8FromScalars(newArray(65 55296))) != 0 { return 33 }
++    return 0
++}
++
++function codecCheckHash() {
++    codecData = encodingFromHex("313233343536373839")
++    codecLeft = newArray(uint8 49 50 51 52)
++    codecRight = newArray(uint8 53 54 55 56 57)
++    codecEmpty = newArray(0)
++    if hashCrc32(codecData) != uint32 #CBF43926 { return 24 }
++    if hashAdler32(codecData) != uint32 #091E01DE { return 25 }
++    if hashFnv1a32(codecData) != uint32 #BB86B11C { return 26 }
++    if hashCrc32Update(codecRight hashCrc32(codecLeft)) != hashCrc32(codecData) { return 27 }
++    if hashFnv1a32Update(codecRight hashFnv1a32(codecLeft)) != hashFnv1a32(codecData) { return 28 }
++    if hashCrc32(codecEmpty) != uint32 0 { return 29 }
++    if hashAdler32(codecEmpty) != uint32 1 { return 30 }
++    if hashFnv1a32(codecEmpty) != uint32 #811C9DC5 { return 31 }
++    return 0
++}
++
++codecTextStatus = codecCheckText()
++codecUnicodeStatus = codecCheckUnicode()
++codecHashStatus = codecCheckHash()
++if codecTextStatus + codecUnicodeStatus + codecHashStatus == 0 {
++    writeln "PASS STL codecs"
++} else {
++    writeln codecTextStatus
++    writeln codecUnicodeStatus
++    writeln codecHashStatus
++}
+diff --git a/stdlib/stdlib_memory_smoke.stl b/stdlib/stdlib_memory_smoke.stl
+new file mode 100644
+index 0000000..a83a1b3
+--- /dev/null
++++ b/stdlib/stdlib_memory_smoke.stl
+@@ -0,0 +1,44 @@
++// Native x64 only. Expected output is PASS STL memory
++import stl stlmemory
++import stl stlhash
++import stl stlhashx64
++
++function memoryCheckFields(block) {
++    memoryWrite16LE(block 1 uint16 #CAFE)
++    if memoryRead16BE(block 1) != uint16 #FECA { return 1 }
++    memoryWrite16BE(block 1 uint16 #1234)
++    if memoryRead16LE(block 1) != uint16 #3412 { return 2 }
++    memoryWrite32LE(block 3 uint32 #12345678)
++    if memoryRead32BE(block 3) != uint32 #78563412 { return 3 }
++    memoryWrite32BE(block 3 uint32 #ABCDEF01)
++    if memoryRead32LE(block 3) != uint32 #01EFCDAB { return 4 }
++    memoryWrite64BE(block 7 uint64 #FEDCBA9876543210)
++    if memoryRead64LE(block 7) != uint64 #1032547698BADCFE { return 5 }
++    memoryWrite64LE(block 7 uint64 #0123456789ABCDEF)
++    if memoryRead64BE(block 7) != uint64 #EFCDAB8967452301 { return 6 }
++    return 0
++}
++
++memoryBefore = memLiveCount()
++memoryBlock = memAlloc(16)
++memoryFailures = memoryCheckFields(memoryBlock)
++memoryBlock = memoryResizeZeroed(memoryBlock 32)
++if !memoryAllZero(memoryBlock + uint64 16 16) { memoryFailures++ }
++if memoryRead64LE(memoryBlock 7) != uint64 #0123456789ABCDEF { memoryFailures++ }
++memoryMove(memoryBlock + uint64 8 memoryBlock + uint64 7 8)
++if memoryRead64LE(memoryBlock 8) != uint64 #0123456789ABCDEF { memoryFailures++ }
++memoryZero(memoryBlock 16)
++if !memoryEqual(memoryBlock memoryBlock + uint64 16 16) { memoryFailures++ }
++memoryBlock = memoryResizeZeroed(memoryBlock 8)
++if memSize(memoryBlock) != uint64 8 { memoryFailures++ }
++memFree(memoryBlock)
++if memLiveCount() != memoryBefore { memoryFailures++ }
++memoryBytes = newArray(uint8 0 1 127 128 255)
++if hashX64Fnv1a32(memoryBytes) != hashFnv1a32(memoryBytes) { memoryFailures++ }
++if hashX64Fnv1a32(newArray(0)) != uint32 #811C9DC5 { memoryFailures++ }
++if memoryFailures == 0 {
++    writeln "PASS STL memory"
++} else {
++    writeln "FAIL STL memory"
++    writeln memoryFailures
++}
+diff --git a/stdlib/stlencoding.stl b/stdlib/stlencoding.stl
+new file mode 100644
+index 0000000..3874c2a
+--- /dev/null
++++ b/stdlib/stlencoding.stl
+@@ -0,0 +1,225 @@
++// Byte arrays may be ordinary numeric arrays or packed uint8 arrays.
++// Invalid numeric byte values trigger a checked conversion error.
++public function encodingByte(value) {
++    stlEncChecked = uint8 0
++    stlEncChecked = value
++    return toNum(float64 stlEncChecked)
++}
++
++public function encodingHex(data) {
++    stlEncDigits = "0123456789ABCDEF"
++    stlEncHexOut = ""
++    stlEncHexIndex = 0
++    stlEncHexSize = len(data)
++    while stlEncHexIndex < stlEncHexSize {
++        stlEncHexByte = encodingByte(data[stlEncHexIndex])
++        stlEncHexOut = stlEncHexOut + stlEncDigits[stlEncHexByte >> 4] + stlEncDigits[stlEncHexByte & 15]
++        stlEncHexIndex++
++    }
++    return stlEncHexOut
++}
++
++public function encodingHexDigit(character) {
++    stlEncUpper = "0123456789ABCDEF"
++    stlEncLower = "0123456789abcdef"
++    stlEncDigitIndex = 0
++    while stlEncDigitIndex < 16 {
++        if stlEncUpper[stlEncDigitIndex] == character { return stlEncDigitIndex }
++        if stlEncLower[stlEncDigitIndex] == character { return stlEncDigitIndex }
++        stlEncDigitIndex++
++    }
++    return -1
++}
++
++// Strict pairs of hex digits. No prefixes or whitespace.
++public function encodingIsHex(text) {
++    stlEncCheckSize = len(text)
++    if (stlEncCheckSize & 1) != 0 { return uint1 0 }
++    stlEncCheckIndex = 0
++    while stlEncCheckIndex < stlEncCheckSize {
++        if encodingHexDigit(text[stlEncCheckIndex]) < 0 { return uint1 0 }
++        stlEncCheckIndex++
++    }
++    return uint1 1
++}
++
++// Empty array for invalid input. Use encodingIsHex to distinguish empty text.
++public function encodingFromHex(text) {
++    if !encodingIsHex(text) { return newArray(0) }
++    stlEncPairs = len(text) / 2
++    stlEncBytes = newArray(stlEncPairs)
++    stlEncPair = 0
++    while stlEncPair < stlEncPairs {
++        stlEncHigh = encodingHexDigit(text[stlEncPair * 2])
++        stlEncLow = encodingHexDigit(text[stlEncPair * 2 + 1])
++        stlEncBytes[stlEncPair] = stlEncHigh * 16 + stlEncLow
++        stlEncPair++
++    }
++    return stlEncBytes
++}
++
++// Standard Base64 alphabet and padding, without line breaks.
++public function encodingBase64(data) {
++    stlEncAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
++    stlEncBaseOut = ""
++    stlEncBaseIndex = 0
++    stlEncBaseSize = len(data)
++    while stlEncBaseIndex < stlEncBaseSize {
++        stlEncBaseA = encodingByte(data[stlEncBaseIndex])
++        stlEncBaseB = 0
++        stlEncBaseC = 0
++        if stlEncBaseIndex + 1 < stlEncBaseSize {
++            stlEncBaseB = encodingByte(data[stlEncBaseIndex + 1])
++        }
++        if stlEncBaseIndex + 2 < stlEncBaseSize {
++            stlEncBaseC = encodingByte(data[stlEncBaseIndex + 2])
++        }
++        stlEncBaseOut = stlEncBaseOut + stlEncAlphabet[stlEncBaseA >> 2]
++        stlEncBaseOut = stlEncBaseOut + stlEncAlphabet[((stlEncBaseA & 3) << 4) | (stlEncBaseB >> 4)]
++        if stlEncBaseIndex + 1 < stlEncBaseSize {
++            stlEncBaseOut = stlEncBaseOut + stlEncAlphabet[((stlEncBaseB & 15) << 2) | (stlEncBaseC >> 6)]
++        } else { stlEncBaseOut = stlEncBaseOut + "=" }
++        if stlEncBaseIndex + 2 < stlEncBaseSize {
++            stlEncBaseOut = stlEncBaseOut + stlEncAlphabet[stlEncBaseC & 63]
++        } else { stlEncBaseOut = stlEncBaseOut + "=" }
++        stlEncBaseIndex += 3
++    }
++    return stlEncBaseOut
++}
++
++// Return a Unicode scalar or -1. Offset must be a nonnegative integer.
++// Reject overlong forms, truncated sequences, surrogates and values above U+10FFFF.
++public function encodingUtf8Scalar(data offset) {
++    stlEncLimit = len(data)
++    stlEncAt = uint64 0
++    stlEncAt = offset
++    if stlEncAt >= uint64 stlEncLimit { return -1 }
++    stlEncPos = toNum(float64 stlEncAt)
++    stlEncLead = encodingByte(data[stlEncPos])
++    if stlEncLead < 128 { return stlEncLead }
++    if stlEncLead < 194 { return -1 }
++    if stlEncLead > 244 { return -1 }
++    stlEncNeed = 1
++    stlEncMin = 128
++    stlEncCode = stlEncLead & 31
++    if stlEncLead >= 224 {
++        stlEncNeed = 2
++        stlEncMin = 2048
++        stlEncCode = stlEncLead & 15
++    }
++    if stlEncLead >= 240 {
++        stlEncNeed = 3
++        stlEncMin = 65536
++        stlEncCode = stlEncLead & 7
++    }
++    if stlEncPos + stlEncNeed >= stlEncLimit { return -1 }
++    while stlEncNeed > 0 {
++        stlEncPos++
++        stlEncTail = encodingByte(data[stlEncPos])
++        if (stlEncTail & 192) != 128 { return -1 }
++        stlEncCode = stlEncCode * 64 + (stlEncTail & 63)
++        stlEncNeed--
++    }
++    if stlEncCode < stlEncMin { return -1 }
++    if stlEncCode > 1114111 { return -1 }
++    if stlEncCode >= 55296 {
++        if stlEncCode <= 57343 { return -1 }
++    }
++    return stlEncCode
++}
++
++// Count Unicode scalar values, not UTF-16 units. -1 means invalid UTF-8.
++// U+0000 is valid UTF-8 but cannot be embedded in a native STL string.
++public function encodingUtf8Count(data) {
++    stlEncCountIndex = 0
++    stlEncCountTotal = 0
++    stlEncCountSize = len(data)
++    while stlEncCountIndex < stlEncCountSize {
++        stlEncCountCode = encodingUtf8Scalar(data stlEncCountIndex)
++        if stlEncCountCode < 0 { return -1 }
++        stlEncCountIndex++
++        if stlEncCountCode >= 128 { stlEncCountIndex++ }
++        if stlEncCountCode >= 2048 { stlEncCountIndex++ }
++        if stlEncCountCode >= 65536 { stlEncCountIndex++ }
++        stlEncCountTotal++
++    }
++    return stlEncCountTotal
++}
++
++// Invalid sequences or embedded NUL return empty text, never a partial result.
++// Decode supplementary scalars through a complete UTF-16 surrogate pair.
++public function encodingUtf8Decode(data) {
++    stlEncDecodeIndex = 0
++    stlEncDecodeSize = len(data)
++    stlEncDecodeOut = ""
++    while stlEncDecodeIndex < stlEncDecodeSize {
++        stlEncScalar = encodingUtf8Scalar(data stlEncDecodeIndex)
++        if stlEncScalar <= 0 { return "" }
++        stlEncDecodeIndex++
++        if stlEncScalar >= 128 { stlEncDecodeIndex++ }
++        if stlEncScalar >= 2048 { stlEncDecodeIndex++ }
++        if stlEncScalar < 65536 {
++            stlEncBmp = newArray((stlEncScalar & 255) (stlEncScalar >> 8))
++            stlEncDecodeOut = stlEncDecodeOut + utf16Decode(stlEncBmp 1)
++        } else {
++            stlEncDecodeIndex++
++            stlEncExtra = stlEncScalar - 65536
++            stlEncFirst = 55296 + (stlEncExtra >> 10)
++            stlEncSecond = 56320 + (stlEncExtra & 1023)
++            stlEncPairBytes = newArray((stlEncFirst & 255) (stlEncFirst >> 8) (stlEncSecond & 255) (stlEncSecond >> 8))
++            stlEncDecodeOut = stlEncDecodeOut + utf16Decode(stlEncPairBytes 2)
++        }
++    }
++    return stlEncDecodeOut
++}
++
++// Encode an array of Unicode scalar values as ordinary numeric UTF-8 bytes.
++// Surrogates and out-of-range scalar values return an empty array.
++// Fractional and negative inputs fail checked uint32 conversion.
++public function encodingUtf8FromScalars(points) {
++    stlEncPoint = uint32 0
++    stlEncPointIndex = 0
++    stlEncPointCount = len(points)
++    stlEncByteCount = 0
++    while stlEncPointIndex < stlEncPointCount {
++        stlEncPoint = points[stlEncPointIndex]
++        if stlEncPoint > uint32 1114111 { return newArray(0) }
++        if stlEncPoint >= uint32 55296 {
++            if stlEncPoint <= uint32 57343 { return newArray(0) }
++        }
++        stlEncByteCount++
++        if stlEncPoint >= uint32 128 { stlEncByteCount++ }
++        if stlEncPoint >= uint32 2048 { stlEncByteCount++ }
++        if stlEncPoint >= uint32 65536 { stlEncByteCount++ }
++        stlEncPointIndex++
++    }
++    stlEncOutput = newArray(stlEncByteCount)
++    stlEncPointIndex = 0
++    stlEncWrite = 0
++    while stlEncPointIndex < stlEncPointCount {
++        stlEncPoint = points[stlEncPointIndex]
++        stlEncNumber = toNum(float64 stlEncPoint)
++        if stlEncNumber < 128 {
++            stlEncOutput[stlEncWrite] = stlEncNumber
++        } else {
++            if stlEncNumber < 2048 {
++                stlEncOutput[stlEncWrite] = 192 + (stlEncNumber >> 6)
++            } else {
++                if stlEncNumber < 65536 {
++                    stlEncOutput[stlEncWrite] = 224 + (stlEncNumber >> 12)
++                } else {
++                    stlEncOutput[stlEncWrite] = 240 + (stlEncNumber >> 18)
++                    stlEncWrite++
++                    stlEncOutput[stlEncWrite] = 128 + ((stlEncNumber >> 12) & 63)
++                }
++                stlEncWrite++
++                stlEncOutput[stlEncWrite] = 128 + ((stlEncNumber >> 6) & 63)
++            }
++            stlEncWrite++
++            stlEncOutput[stlEncWrite] = 128 + (stlEncNumber & 63)
++        }
++        stlEncWrite++
++        stlEncPointIndex++
++    }
++    return stlEncOutput
++}
+diff --git a/stdlib/stlhash.stl b/stdlib/stlhash.stl
+new file mode 100644
+index 0000000..761eed3
+--- /dev/null
++++ b/stdlib/stlhash.stl
+@@ -0,0 +1,68 @@
++// Non-cryptographic checksums and hashing for arrays of bytes.
++// Input elements must be integers in 0..255. No implicit text encoding.
++// For incremental use, pass the previous finalized result as seed.
++
++public function hashFnv1a32Update(data seed) {
++    stlHashFnvState = uint32 0
++    stlHashFnvState = seed
++    stlHashFnvByte = uint8 0
++    stlHashFnvIndex = 0
++    stlHashFnvSize = len(data)
++    while stlHashFnvIndex < stlHashFnvSize {
++        stlHashFnvByte = data[stlHashFnvIndex]
++        stlHashFnvWide = uint64 (stlHashFnvState ^ stlHashFnvByte)
++        stlHashFnvState = uint32 ((stlHashFnvWide * uint64 16777619) & uint64 #FFFFFFFF)
++        stlHashFnvIndex++
++    }
++    return stlHashFnvState
++}
++
++public function hashFnv1a32(data) {
++    return hashFnv1a32Update(data uint32 #811C9DC5)
++}
++
++// CRC-32/ISO-HDLC, reflected polynomial, initial and final XOR FFFFFFFF.
++public function hashCrc32Update(data seed) {
++    stlHashCrcState = uint32 0
++    stlHashCrcState = seed
++    stlHashCrcState = stlHashCrcState ^ uint32 #FFFFFFFF
++    stlHashCrcByte = uint8 0
++    stlHashCrcIndex = 0
++    stlHashCrcSize = len(data)
++    while stlHashCrcIndex < stlHashCrcSize {
++        stlHashCrcByte = data[stlHashCrcIndex]
++        stlHashCrcState = stlHashCrcState ^ stlHashCrcByte
++        stlHashCrcBit = 0
++        while stlHashCrcBit < 8 {
++            if (stlHashCrcState & uint32 1) == uint32 1 {
++                stlHashCrcState = (stlHashCrcState >> 1) ^ uint32 #EDB88320
++            } else {
++                stlHashCrcState = stlHashCrcState >> 1
++            }
++            stlHashCrcBit++
++        }
++        stlHashCrcIndex++
++    }
++    return stlHashCrcState ^ uint32 #FFFFFFFF
++}
++
++public function hashCrc32(data) {
++    return hashCrc32Update(data uint32 0)
++}
++
++public function hashAdler32(data) {
++    stlHashAdlerA = uint32 1
++    stlHashAdlerB = uint32 0
++    stlHashAdlerByte = uint8 0
++    stlHashAdlerIndex = 0
++    stlHashAdlerSize = len(data)
++    while stlHashAdlerIndex < stlHashAdlerSize {
++        stlHashAdlerByte = data[stlHashAdlerIndex]
++        stlHashAdlerA += stlHashAdlerByte
++        if stlHashAdlerA >= uint32 65521 { stlHashAdlerA -= uint32 65521 }
++        stlHashAdlerB += stlHashAdlerA
++        if stlHashAdlerB >= uint32 65521 { stlHashAdlerB -= uint32 65521 }
++        stlHashAdlerIndex++
++    }
++    return (stlHashAdlerB << 16) | stlHashAdlerA
++}
+diff --git a/stdlib/stlhashx64.stl b/stdlib/stlhashx64.stl
+new file mode 100644
+index 0000000..98d613e
+--- /dev/null
++++ b/stdlib/stlhashx64.stl
+@@ -0,0 +1,15 @@
++// Native x64. EAX multiplication wraps modulo 2^32.
++public function hashX64Fnv1a32(data) {
++    :eax = uint32 #811C9DC5
++    :ecx = uint32 16777619
++    :ebx = 0
++    stlHashNativeIndex = 0
++    stlHashNativeSize = len(data)
++    while stlHashNativeIndex < stlHashNativeSize {
++        :bl = data[stlHashNativeIndex]
++        :eax ^ :ebx
++        :eax * :ecx
++        stlHashNativeIndex++
++    }
++    return :eax
++}
+diff --git a/stdlib/stlmemory.stl b/stdlib/stlmemory.stl
+new file mode 100644
+index 0000000..4f1bd43
+--- /dev/null
++++ b/stdlib/stlmemory.stl
+@@ -0,0 +1,83 @@
++// Native x64. Operations borrow live STL allocations and check their ranges.
++// Offsets and lengths are in bytes. Only memoryResizeZeroed changes ownership.
++// Do not free, resize or concurrently modify a borrowed block during a call.
++
++public function memoryZero(address size) {
++    return memFill(memCheck(address size) 0 size)
++}
++
++// memCopy has memmove semantics, including overlapping regions.
++public function memoryMove(destination source size) {
++    return memCopy(memCheck(destination size) memCheck(source size) size)
++}
++
++public function memoryEqual(left right size) {
++    return memEqual(memCheck(left size) memCheck(right size) size)
++}
++
++public function memoryAllZero(address size) {
++    stlMemZeroSize = uint64 0
++    stlMemZeroSize = size
++    return memCount(memCheck(address stlMemZeroSize) 0 stlMemZeroSize) == stlMemZeroSize
++}
++
++// Pass a live base or zero. Replace the old address with the return value.
++// All old aliases become invalid. Release the new base with memFree.
++public function memoryResizeZeroed(address size) {
++    stlMemOldSize = memSize(address)
++    stlMemNewBase = memRealloc(address size)
++    stlMemNewSize = memSize(stlMemNewBase)
++    if stlMemNewSize > stlMemOldSize {
++        memoryZero(stlMemNewBase + stlMemOldSize stlMemNewSize - stlMemOldSize)
++    }
++    return stlMemNewBase
++}
++
++// Validate the whole range before the first access, including unaligned fields.
++public function memoryRead16LE(address offset) {
++    return memLoad16(memSlice(address offset 2))
++}
++
++public function memoryRead16BE(address offset) {
++    return memLoad16BE(memSlice(address offset 2))
++}
++
++public function memoryRead32LE(address offset) {
++    return memLoad32(memSlice(address offset 4))
++}
++
++public function memoryRead32BE(address offset) {
++    return memLoad32BE(memSlice(address offset 4))
++}
++
++public function memoryRead64LE(address offset) {
++    return memLoad64(memSlice(address offset 8))
++}
++
++public function memoryRead64BE(address offset) {
++    return memLoad64BE(memSlice(address offset 8))
++}
++
++public function memoryWrite16LE(address offset value) {
++    return memStore16(memSlice(address offset 2) value)
++}
++
++public function memoryWrite16BE(address offset value) {
++    return memStore16BE(memSlice(address offset 2) value)
++}
++
++public function memoryWrite32LE(address offset value) {
++    return memStore32(memSlice(address offset 4) value)
++}
++
++public function memoryWrite32BE(address offset value) {
++    return memStore32BE(memSlice(address offset 4) value)
++}
++
++public function memoryWrite64LE(address offset value) {
++    return memStore64(memSlice(address offset 8) value)
++}
++
++public function memoryWrite64BE(address offset value) {
++    return memStore64BE(memSlice(address offset 8) value)
++}

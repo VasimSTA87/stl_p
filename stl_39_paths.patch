@@ -1,0 +1,498 @@
+diff --git a/ROADMAP.md b/ROADMAP.md
+index 88b8a41..6955cad 100644
+--- a/ROADMAP.md
++++ b/ROADMAP.md
+@@ -242 +242,9 @@
+   місць і взаємодії з GC. Повний запуск на Windows x64 ще потрібен.
++
++### 0.3 — патч 39. Каталоги та операції зі шляхами
++
++- [Файлова система Windows](docs/STL-PATHS.md) для Native x64 та інтерпретатора.
++  Перевірка типу й атрибутів, створення та видалення каталогів, копіювання,
++  переміщення й видалення файлів із перевіркою коду помилки.
++- Додано спільний тест обох режимів у NativeBinaryFilesSmoke.ps1.
++  Потрібен запуск на Windows. Перелік вмісту каталогів поки не реалізовано.
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 87422b8..feef82e 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -843,2 +843,4 @@ namespace STL.Compiler.Native
+         }
++        private bool createDirUsed, removeDirUsed;
++        private ForeignSignature createDirectoryImport, removeDirectoryImport;
+         private bool groupWaitUsed;
+@@ -1267,2 +1269,4 @@ namespace STL.Compiler.Native
+             InferSignatures(root);
++            if (createDirUsed) createDirectoryImport = ThreadImport("kernel32.dll", "CreateDirectoryW");
++            if (removeDirUsed) removeDirectoryImport = ThreadImport("kernel32.dll", "RemoveDirectoryW");
+             PrepareParallelImports();
+@@ -2097,2 +2101,10 @@ namespace STL.Compiler.Native
+                 }
++                int pathArity = PathFunction.Arity(call.NativeName);
++                if (pathArity >= 0)
++                {
++                    if (args.Count != pathArity) throw BuiltinArity(call.NativeName, pathArity);
++                    if (call.NativeName == "createDir") createDirUsed = true;
++                    if (call.NativeName == "removeDir") removeDirUsed = true;
++                    return ValueKind.Number;
++                }
+                 if (call.NativeName == "parallelPair" || call.NativeName == "parallelMap")
+@@ -3841,2 +3853,11 @@ namespace STL.Compiler.Native
+             var args = call.NativeArguments;
++            int pathArity = PathFunction.Arity(call.NativeName);
++            if (pathArity >= 0)
++            {
++                if (args.Count != pathArity) throw BuiltinArity(call.NativeName, pathArity);
++                int sourcePath = pathArity > 0 ? EmitTextArgument(args[0], false) : -1;
++                int targetPath = pathArity > 1 ? EmitTextArgument(args[1], false) : -1;
++                emitter.PathOperation(call.NativeName, sourcePath, targetPath, createDirectoryImport, removeDirectoryImport);
++                return ValueKind.Number;
++            }
+             if (IsKernel32Function(call.NativeName))
+@@ -5719,3 +5740,3 @@ namespace STL.Compiler.Native
+             string alias = words[0], library = words[1], export = words[2];
+-            if (alias.Length > 128 || !Letter(alias[0]) || Reserved.Contains(alias) || NativeCompiler.IsMachineIntrinsic(alias))
++            if (alias.Length > 128 || !Letter(alias[0]) || Reserved.Contains(alias) || PathFunction.Arity(alias) >= 0 || NativeCompiler.IsMachineIntrinsic(alias))
+                 throw Invalid("invalid or reserved alias '" + alias + "'.");
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 9e51a3d..494852c 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -6286,2 +6286,56 @@ namespace STL.Compiler.Native
+ 
++        private int pathError = -1;
++
++        public void PathOperation(string name, int source, int target, ForeignSignature create, ForeignSignature remove)
++        {
++            if (pathError < 0) pathError = ReserveData(new byte[4], 4);
++            if (name == "fsError")
++            {
++                Emit(0x8B, 0x05); DataReference(pathError);
++                PathNumber();
++                return;
++            }
++            int from = WidePath(source);
++            int to = target < 0 ? -1 : WidePath(target);
++            LoadPointerRcx(from);
++            bool query = false;
++            switch (name)
++            {
++                case "createDir":
++                    Emit(0x31, 0xD2); CallImport(create.IatOffset); break;
++                case "removeDir": CallImport(remove.IatOffset); break;
++                case "tryDeleteFile": CallImport(PeWriter.DeleteFileWIat); break;
++                case "tryCopyFile":
++                    LoadPointerRdx(to);
++                    Emit(0x41, 0xB8); Int32(1); // fail if destination exists
++                    CallImport(PeWriter.CopyFileWIat); break;
++                case "tryMovePath":
++                    LoadPointerRdx(to); CallImport(PeWriter.MoveFileWIat); break;
++                default:
++                    query = true; CallImport(PeWriter.GetFileAttributesWIat); break;
++            }
++            if (query) Emit(0x83, 0xF8, 0xFF); // INVALID_FILE_ATTRIBUTES
++            else Emit(0x85, 0xC0);
++            var success = new Label(); var done = new Label();
++            JumpCondition(0x85, success);
++            CallImport(PeWriter.GetLastErrorIat);
++            Emit(0x89, 0x05); DataReference(pathError);
++            Emit(0x31, 0xC0); Jump(done);
++            Mark(success);
++            Emit(0x31, 0xD2, 0x89, 0x15); DataReference(pathError);
++            if (!query || name == "existsPath") { Emit(0xB8); Int32(1); }
++            else if (name != "pathAttributes")
++            {
++                Emit(0xA9); Int32(STL.LIb.PathFunction.Mask(name));
++                Emit(0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0);
++                if (name == "pathKind") Emit(0xFF, 0xC0);
++            }
++            Mark(done); PathNumber();
++        }
++
++        private void PathNumber()
++        {
++            Emit(0x89, 0xC0, 0xF2, 0x48, 0x0F, 0x2A, 0xC0); // unsigned DWORD to Number
++        }
++
+         public void FileExists(int path)
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index 6b2c183..ca0f64a 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -72,3 +72,3 @@ namespace STL.Editor
+         private const string AsyncBuiltins = "netAsyncAttach netAsyncSend netAsyncRecv netAsyncWait netAsyncStatus netAsyncBytes netAsyncOpError netAsyncCopy netAsyncCancel netAsyncRelease netAsyncClose netAsyncCount netAsyncOpCount netAsyncError netAsyncErrorDomain netAsyncCloseAll netAsyncSocket netAsyncKind netAsyncPending netAsyncResolve4 netAsyncConnect4 netAsyncListen4 netAsyncAccept netAsyncPort netAsyncTake netAsyncAddress4 netAsyncResolve6 netAsyncAddress6 netAsyncConnect6 netAsyncListen6 netAsyncUdp4 netAsyncUdp6 netAsyncSendTo4 netAsyncSendTo6 netAsyncRecvFrom netAsyncSender4 netAsyncSenderPort netAsyncSender6 netAsyncTlsUpgrade netAsyncTlsUpgrade13 netAsyncTlsShutdown netAsyncTlsProtocol netAsyncTlsPending netAsyncTlsErrorDomain netAsyncTlsSetTimeouts netAsyncTlsWrite netAsyncTlsRead tlsUpgrade13 netAsyncWaitMany tlsAccept tlsAccept13 tlsServerReady tlsServerReady13 tlsIsServer netAsyncTlsAccept netAsyncTlsAccept13 threadNetBuffer threadNetCapacity";
+-        private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins + " " + MulticastBuiltins + " " + TlsBuiltins + " " + AsyncBuiltins + " " + STL.Compiler.Native.NativeCompiler.SharedBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.GcBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.ThreadGroupNames);
++        private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins + " " + MulticastBuiltins + " " + TlsBuiltins + " " + AsyncBuiltins + " " + STL.Compiler.Native.NativeCompiler.SharedBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.GcBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.ThreadGroupNames + " " + STL.LIb.PathFunction.Names);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+@@ -835,3 +835,3 @@ namespace STL.Editor
+             string prefix = c.GetTextRange(start, end - start);
+-            var candidates = Words(Keywords + " " + Types + " " + Builtins + " " + MulticastBuiltins + " " + TlsBuiltins + " " + AsyncBuiltins + " " + STL.Compiler.Native.NativeCompiler.SharedBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.GcBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.ThreadGroupNames + " pi e zero");
++            var candidates = Words(Keywords + " " + Types + " " + Builtins + " " + MulticastBuiltins + " " + TlsBuiltins + " " + AsyncBuiltins + " " + STL.Compiler.Native.NativeCompiler.SharedBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.GcBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.ThreadGroupNames + " " + STL.LIb.PathFunction.Names + " pi e zero");
+             foreach (Match m in Tokens.Matches(source)) if (m.Groups["word"].Success) candidates.Add(m.Value);
+diff --git a/STL/LIb/Functions.cs b/STL/LIb/Functions.cs
+index 23c62ab..efb6766 100644
+--- a/STL/LIb/Functions.cs
++++ b/STL/LIb/Functions.cs
+@@ -4,2 +4,3 @@ using System.IO;
+ using System.Reflection;
++using System.Runtime.InteropServices;
+ using System.Runtime.Remoting.Messaging;
+@@ -58,4 +59,15 @@ namespace STL.LIb
+ 
++        static Functions()
++        {
++            foreach (string name in PathFunction.Names.Split(' '))
++            {
++                var value = new PathFunction(name);
++                builtins.Add(name, value);
++                functions.Add(name, value);
++            }
++        }
++
+         internal static void Reset()
+         {
++            PathFunction.ResetError();
+             // Restore even built-ins replaced by a user function or imported DLL.
+@@ -642,2 +654,74 @@ namespace STL.LIb
+ 
++    // Same wide Win32 operations and error codes as the native backend.
++    internal sealed class PathFunction : Function
++    {
++        internal const string Names = "existsPath existsDir pathKind pathAttributes pathHidden pathReadOnly pathReparse " +
++            "createDir removeDir tryCopyFile tryMovePath tryDeleteFile fsError";
++        private static readonly HashSet<string> names = new HashSet<string>(Names.Split(' '), StringComparer.Ordinal);
++        private readonly string name;
++        [ThreadStatic] private static int lastError;
++        internal PathFunction(string operation) { name = operation; }
++        internal static void ResetError() { lastError = 0; }
++        internal static int Arity(string operation)
++        {
++            if (!names.Contains(operation)) return -1;
++            if (operation == "fsError") return 0;
++            return operation == "tryCopyFile" || operation == "tryMovePath" ? 2 : 1;
++        }
++
++        internal static int Mask(string operation)
++        {
++            switch (operation)
++            {
++                case "pathHidden": return 2;
++                case "pathReadOnly": return 1;
++                case "pathReparse": return 1024;
++                case "existsDir": case "pathKind": return 16;
++                default: return 0;
++            }
++        }
++
++        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
++        private static extern uint GetFileAttributesW(string path);
++        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
++        private static extern bool CreateDirectoryW(string path, IntPtr security);
++        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
++        private static extern bool RemoveDirectoryW(string path);
++        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
++        private static extern bool CopyFileW(string source, string target, bool failIfExists);
++        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
++        private static extern bool MoveFileW(string source, string target);
++        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
++        private static extern bool DeleteFileW(string path);
++
++        public Value Execute(Value[] args)
++        {
++            if (args.Length != Arity(name)) throw new ArgumentException(name + ": incorrect argument count");
++            foreach (Value arg in args)
++                if (!(arg is StringValue)) throw new ArgumentException(name + ": expected a path string");
++            if (name == "fsError") return new DoubleValue((uint)lastError);
++            string path = args[0].ToString();
++            bool ok;
++            switch (name)
++            {
++                case "createDir": ok = CreateDirectoryW(path, IntPtr.Zero); break;
++                case "removeDir": ok = RemoveDirectoryW(path); break;
++                case "tryCopyFile": ok = CopyFileW(path, args[1].ToString(), true); break;
++                case "tryMovePath": ok = MoveFileW(path, args[1].ToString()); break;
++                case "tryDeleteFile": ok = DeleteFileW(path); break;
++                default:
++                    uint attributes = GetFileAttributesW(path);
++                    lastError = attributes == uint.MaxValue ? Marshal.GetLastWin32Error() : 0;
++                    if (attributes == uint.MaxValue) return new DoubleValue(0);
++                    if (name == "pathAttributes") return new DoubleValue(attributes);
++                    if (name == "existsPath") return new DoubleValue(1);
++                    bool flag = (attributes & (uint)Mask(name)) != 0;
++                    if (name == "pathKind") return new DoubleValue(flag ? 2 : 1);
++                    return new DoubleValue(flag);
++            }
++            lastError = ok ? 0 : Marshal.GetLastWin32Error();
++            return new DoubleValue(ok);
++        }
++    }
++
+     class Exists : Function
+diff --git a/docs/STL-PATHS.md b/docs/STL-PATHS.md
+new file mode 100644
+index 0000000..7a23104
+--- /dev/null
++++ b/docs/STL-PATHS.md
+@@ -0,0 +1,52 @@
++# Каталоги та операції зі шляхами у Windows
++
++Патч 39. Нативний компілятор x64 та інтерпретатор. Аргументи шляхів
++мають бути рядками. Відносні шляхи залежать від робочого каталогу процесу.
++Використовуйте абсолютні шляхи, якщо редактор і скомпільована програма
++стартують з різних каталогів. Усі результати мають тип Number.
++
++| Виклик | Результат |
++|---|---|
++| existsPath(path) | 1 для доступного файлу або каталогу |
++| existsDir(path) | 1 для каталогу |
++| pathKind(path) | 1 для файлу, 2 для каталогу, 0 при помилці запиту |
++| pathAttributes(path) | Маска атрибутів Win32 або 0 при помилці |
++| pathHidden(path) | Ознака прихованого об’єкта |
++| pathReadOnly(path) | Атрибут лише для читання. Права доступу перевіряються окремо |
++| pathReparse(path) | Ознака точки повторної обробки, зокрема символьного посилання |
++| createDir(path) | Створює один каталог. Батьківський каталог має існувати |
++| removeDir(path) | Видаляє порожній каталог без рекурсивного обходу |
++| tryCopyFile(from to) | Копіює файл без перезапису |
++| tryMovePath(from to) | Переміщує або перейменовує файл чи каталог без заміни цілі |
++| tryDeleteFile(path) | Видаляє файл. За відсутності файлу повертає 0 |
++| fsError() | Код останньої помилки цих операцій, початково 0 |
++
++Операції зміни повертають 1 при успіху та 0 при відмові Windows.
++Перевірки ознак повертають 0 і за відсутності ознаки, і за помилки.
++Читайте fsError() перед наступною операцією з таблиці. Успіх скидає
++код до 0. Саме читання fsError() його зберігає. Старі функції existsFile,
++readf, copy, move, del і binOpen залишаються зі своїми правилами.
++Помилки типів, кількості аргументів і перетворення рядка залишаються
++помилками програми. Нові операції недоступні у функціях threadStart.
++
++```stl
++if createDir("reports") {
++    writeln "Created"
++} else {
++    writeln fsError()
++}
++writeln pathKind("reports")
++```
++
++Якщо папка вже існує, CreateDirectoryW повертає помилку 183.
++Не визначайте доступність шляху за старою перевіркою перед зміною.
++Перевіряйте результат самої операції. Для каталогів між різними томами
++tryMovePath може повернути помилку. Функції не обходять дерево каталогів.
++Для посилань і точок з’єднання діють правила Windows.
++
++## Перевірка
++
++Тест NativeBinaryFilesSmoke.ps1 запускає NativePaths.stl окремо в обох
++режимах у тимчасових каталогах. Маркер __ROOT__ підставляє тестовий
++сценарій. verify_path_operations.py перевіряє обробку кодів Windows
++машинними інструкціями на Linux x64 зі змодельованими результатами API.
+diff --git a/tests/NativeBinaryFilesSmoke.ps1 b/tests/NativeBinaryFilesSmoke.ps1
+index 569f4b6..feac4c8 100644
+--- a/tests/NativeBinaryFilesSmoke.ps1
++++ b/tests/NativeBinaryFilesSmoke.ps1
+@@ -52,2 +52,26 @@ try {
+ 
++    # Use absolute paths so the interpreter never relies on the host working directory.
++    $template = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativePaths.stl')
++    $pathExpected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativePaths.expected.txt')).Trim() -replace "`r`n","`n"
++    foreach ($engine in @('native', 'interpreter')) {
++        $folder = Join-Path $root $engine
++        [void][IO.Directory]::CreateDirectory($folder)
++        $seed = Join-Path $folder 'seed.txt'
++        [IO.File]::WriteAllBytes($seed, [byte[]](0,1,255,42))
++        [IO.File]::WriteAllText((Join-Path $folder 'other.txt'), 'different')
++        $program = $template.Replace('__ROOT__', $folder.Replace('\','/'))
++        if ($engine -eq 'native') { Test-Run $program $pathExpected }
++        else {
++            $result = Invoke-StlExecute -Service $service -Source $program -BaseDirectory $folder -CurrentFile '<main>'
++            if ($result.Error) { throw $result.Error }
++            $actual = $result.Output.Trim() -replace "`r`n","`n"
++            if ($actual -cne $pathExpected) { throw "Interpreter paths mismatch: $actual" }
++        }
++        $saved = [IO.File]::ReadAllBytes((Join-Path $folder 'saved.txt'))
++        if ([BitConverter]::ToString($saved) -cne '00-01-FF-2A') { throw "Unexpected overwrite by $engine" }
++        if (@(Get-ChildItem -LiteralPath $folder -Directory -Force).Count) { throw "Directory left by $engine" }
++    }
++    Test-Run 'writeln createDir("missing/child") writeln fsError()>0 writeln existsDir("missing")' "0`n1`n0"
++    Write-Host 'PASS native/interpreter Unicode paths, nonempty directory, no overwrite and error reset'
++
+     # Verify ordinary operations and external imports still resolve after IAT relocation.
+@@ -69,3 +93,6 @@ try {
+ 
+-    foreach ($bad in @('binOpen("a" "r")','mode = "rb" binOpen("a" mode)',
++    foreach ($bad in @('createDir()', 'removeDir(3)', 'fsError(1)', 'tryMovePath("a")',
++        'tryCopyFile("a" 2)', 'existsDir("a" "b")', 'pathKind(1)', 'pathHidden()',
++        'function bad() { createDir("x") return uint64 1 } threadStart("bad")',
++        'binOpen("a" "r")','mode = "rb" binOpen("a" mode)',
+         'binOpen("a")','binSeek(1 0)','binWrite(1 2)','memRealloc(1)','memClone(1)')) {
+diff --git a/tests/NativePaths.expected.txt b/tests/NativePaths.expected.txt
+new file mode 100644
+index 0000000..6ea5603
+--- /dev/null
++++ b/tests/NativePaths.expected.txt
+@@ -0,0 +1,36 @@
++0
++0
++1
++1
++0
++0
++1
++1
++1
++2
++0
++1
++0
++1
++1
++0
++1
++0
++0
++1
++0
++1
++0
++1
++0
++1
++1
++0
++0
++1
++0
++1
++1
++1
++0
++1
+diff --git a/tests/NativePaths.stl b/tests/NativePaths.stl
+new file mode 100644
+index 0000000..1d1e6a7
+--- /dev/null
++++ b/tests/NativePaths.stl
+@@ -0,0 +1,41 @@
++folder = "__ROOT__/Тека 39"
++original = "__ROOT__/Тека 39/дані.txt"
++duplicate = "__ROOT__/Тека 39/копія.txt"
++renamed = "__ROOT__/Тека 39/нова назва.txt"
++
++writeln fsError()
++writeln existsPath(folder)
++writeln fsError() > 0
++writeln createDir(folder)
++writeln fsError()
++writeln createDir(folder)
++writeln fsError() == 183
++writeln fsError() == 183
++writeln existsDir(folder)
++writeln pathKind(folder)
++writeln existsFile(folder)
++writeln pathAttributes(folder) > 0
++writeln pathReparse(folder)
++writeln tryCopyFile("__ROOT__/seed.txt" original)
++writeln pathKind(original)
++writeln existsDir(original)
++writeln existsPath(original)
++writeln pathHidden(original)
++writeln pathReadOnly(original)
++writeln tryCopyFile(original duplicate)
++writeln tryCopyFile("__ROOT__/other.txt" duplicate)
++writeln fsError() > 0
++writeln tryMovePath(original duplicate)
++writeln existsFile(original)
++writeln removeDir(folder)
++writeln fsError() > 0
++writeln tryMovePath(duplicate renamed)
++writeln fsError()
++writeln pathKind(duplicate)
++writeln tryDeleteFile(original)
++writeln tryDeleteFile(original)
++writeln fsError() > 0
++writeln tryMovePath(renamed "__ROOT__/saved.txt")
++writeln removeDir(folder)
++writeln existsDir(folder)
++writeln fsError() > 0
+diff --git a/tests/verify_path_operations.py b/tests/verify_path_operations.py
+new file mode 100644
+index 0000000..eba4e3f
+--- /dev/null
++++ b/tests/verify_path_operations.py
+@@ -0,0 +1,76 @@
++"""Linux x64. Exercise emitted result handling with synthetic Win32 replies."""
++import ctypes as c
++import mmap
++from pathlib import Path
++import re
++import struct
++
++root = Path(__file__).resolve().parents[1]
++src = (root/'STL/Compiler/Native/X64Emitter.cs').read_text()
++lib = (root/'STL/LIb/Functions.cs').read_text()
++body = src.split('public void PathOperation(',1)[1].split('private void PathNumber()',1)[0]
++convert = src.split('private void PathNumber()',1)[1].split('}',1)[0]
++code = bytearray()
++page = mmap.mmap(-1,8192,prot=mmap.PROT_READ|mmap.PROT_WRITE)
++base = c.addressof(c.c_char.from_buffer(page))
++error = c.c_uint32.from_address(base+4096)
++masks = {'existsDir':16,'pathKind':16,'pathHidden':2,'pathReadOnly':1,'pathReparse':1024}
++for name,mask in masks.items():
++    assert re.search('case "' + name + '":.*?return '+str(mask)+';',lib)
++
++def assemble(name):
++    query = name in masks or name in ('pathAttributes','existsPath')
++    if name=='fsError':
++        path=body.split('if (name == "fsError")',1)[1].split('return;',1)[0]
++    else:
++        path='if (query)'+body.split('if (query)',1)[1]
++        path=re.sub(r'if \(query\) (.*?;).*?\n\s*else (.*?;)',lambda m:m[1 if query else 2],path)
++        head,tail=path.split('if (!query || name == "existsPath")')
++        simple,flags=tail.split('else if (name != "pathAttributes")')
++        flags,end=flags.split('Mark(done);')
++        path=head+(simple if not query or name=='existsPath' else '' if name=='pathAttributes' else flags)+'Mark(done);'+end
++        path=path.replace('if (name == "pathKind") Emit(0xFF, 0xC0);','Emit(0xFF, 0xC0);' if name=='pathKind' else '')
++        path=path.replace('STL.LIb.PathFunction.Mask(name)',str(masks.get(name,0)))
++    path=path.replace('PathNumber();',convert)
++    path=re.sub('//[^\n]*','',path)
++    start=len(code)
++    code.extend(bytes.fromhex('89f8')) # EDI is the simulated API result
++    labels={'pathError':4096}
++    refs=[]
++    for op,arg in re.findall(r'(\w+)\(([^()]*)\);',path):
++        if op=='Emit': code.extend(int(x,0) for x in arg.split(','))
++        elif op=='Int32': code.extend(struct.pack('<I',int(arg)))
++        elif op=='CallImport':
++            assert arg=='PeWriter.GetLastErrorIat'
++            code.extend(bytes.fromhex('89f0')) # ESI is the simulated error
++        elif op=='Mark': labels[arg]=len(code)
++        elif op in ('JumpCondition','Jump','DataReference'):
++            if op=='JumpCondition':
++                cc,arg=arg.split(', ')
++                code.extend([15,int(cc,0)])
++            if op=='Jump': code.append(233)
++            refs.append((len(code),arg))
++            code.extend(bytes(4))
++        else: assert op=='Label',op
++    code.append(195)
++    for pos,target in refs:
++        struct.pack_into('<i',code,pos,labels[target]-pos-4)
++    return c.CFUNCTYPE(c.c_double,c.c_uint32,c.c_uint32)(base+start)
++
++actions=['createDir','removeDir','tryDeleteFile','tryMovePath','tryCopyFile']
++functions={name:assemble(name) for name in list(masks)+['existsPath','pathAttributes','fsError']+actions}
++assert len(code)<4096
++page.write(code)
++assert c.CDLL(None).mprotect(c.c_void_p(base),4096,5)==0
++read=functions['fsError']
++assert read(0,0)==0
++for name,fn in functions.items():
++    if name=='fsError': continue
++    for err in (2,5,80,145,183,0x80000001):
++        assert fn(0 if name in actions else 0xffffffff,err)==0
++        assert read(0,0)==err and read(0,0)==err
++        for attr in (1,2,3,16,32,1024,1040,0x80000012):
++            expected=attr if name=='pathAttributes' else 1
++            if name in masks: expected=int(bool(attr&masks[name]))+int(name=='pathKind')
++            assert fn(attr,err)==expected and read(0,0)==0
++print('PASS 13 path operations: flags, unsigned DWORDs, error persistence and reset (simulated Win32 replies)')

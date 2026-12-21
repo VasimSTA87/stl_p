@@ -31,7 +31,7 @@ static int fdof(uint64_t handle) {
     return (int)(uint32_t)handle;
 }
 ABI uint64_t fake_open(int family,int kind,int protocol,void *info,uint32_t group,uint32_t flags) {
-    assert(family==2 && kind==1 && protocol==6 && !info && !group && flags==0x80);
+    assert(family==2 && kind==1 && protocol==6 && !info && !group && flags==0x81);
     if (fail_open) { errno=EMFILE; return UINT64_MAX; }
     return wrap(socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC,IPPROTO_TCP));
 }

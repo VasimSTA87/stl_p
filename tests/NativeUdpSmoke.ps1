@@ -52,6 +52,7 @@ function Test-Rejected([string]$bad) {
 }
 
 try {
+    Test-Run 'function one() { return udpOpen() } a=threadStart("one") b=threadStart("one") writeln threadJoin(a)!=threadJoin(b) writeln udpCount()' "1`n0"
     $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeUdp.stl')
     $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeUdp.expected.txt')).Trim() -replace "`r`n","`n"
     Test-Run $source $expected
@@ -81,8 +82,6 @@ try {
     foreach ($bad in @(
         'udpOpen(1)', 'udpSendTo(1 2 3 4)', 'udpReceiveFrom(1 2)', 'udpSenderPort()', 'udpError(1)',
         'udpBind(1 "localhost" 80)', 'udpSetBroadcast(1 "yes")', 'netPollMany(1 2)',
-        'function bad() { udpOpen() return uint64 1 } threadStart("bad")',
-        'function bad(x) { udpPoll(x 1 0) return x } threadStart("bad" 1)',
         'function udpOpen() { return uint64 1 }',
         'extern("udpSendTo" "kernel32.dll" "GetTickCount64" "uint64")'
     )) { Test-Rejected $bad }

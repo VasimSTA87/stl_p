@@ -4,8 +4,8 @@ Native Windows x64 UDP sockets now support group membership, per-source
 filters, interface selection, hop limits, local delivery settings and
 port sharing. All 28 new intrinsics use the existing Winsock registry
 and cached udpError(). No external library installation is needed.
-They are owner-thread-only; the interpreter and restricted native
-worker/callback expressions do not implement these intrinsics.
+Patch 33 adds [worker-local multicast](STL-NATIVE-THREAD-NETWORK.md).
+The interpreter and restricted callbacks do not implement these intrinsics.
 
 ## Membership (12 functions)
 

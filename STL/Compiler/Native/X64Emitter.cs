@@ -420,6 +420,112 @@ namespace STL.Compiler.Native
 
         // Unmanaged memory belongs to the program, not the STL heap/GC.
         // The address and all payloads travel as exact uint64 machine words.
+        private readonly Label sharedDispatch = new Label();
+        private int sharedWorld = -1;
+
+        public void InitializeShared(ForeignSignature[] imports)
+        {
+            if (imports.Length != 4) throw new InvalidOperationException("Shared memory ABI");
+            sharedWorld = ReserveData(new byte[SharedMemoryBlob.WorldSize], 16);
+            for (int i = 0; i < imports.Length; i++)
+            {
+                Emit(0x48, 0x8B, 0x05); DataReference(imports[i].IatOffset);
+                Emit(0x48, 0x89, 0x05); DataReference(sharedWorld + i * 8);
+            }
+        }
+
+        public int SharedArguments()
+        {
+            // Reserve before evaluating nested calls. Each invocation owns
+            // five contiguous words, including the full-width result slot.
+            int first = NewSlot();
+            for (int i = 1; i < 5; i++) NewSlot();
+            for (int i = 0; i < 5; i++)
+            { Emit(0x48, 0xC7, 0x84, 0x24); Int32(first + i * 8); Int32(0); }
+            return first;
+        }
+
+        public void SharedCall(int op, int frame)
+        {
+            if (sharedWorld < 0) throw new InvalidOperationException("Missing shared memory imports.");
+            Emit(0x48, 0x8D, 0x0D); DataReference(sharedWorld);
+            Emit(0xBA); Int32(op);
+            Emit(0x4C, 0x8D, 0x84, 0x24); Int32(frame);
+            CallRaw(sharedDispatch);
+            CheckEaxZero(op == 0 || op == 8 ? "shared: release failed" :
+                "shared: invalid handle or range");
+            LoadSlot(frame);
+        }
+
+        public void EmitSharedRuntime()
+        {
+            while (code.Count % SharedMemoryBlob.Alignment != 0) Emit(0x90);
+            Mark(sharedDispatch);
+            Emit(SharedMemoryBlob.Code);
+        }
+
+        private readonly Label workerMemoryDispatch = new Label();
+        private int workerMemory = -1;
+        public bool HasWorkerMemory { get { return workerMemory >= 0; } }
+
+        public void BeginWorkerMemory(ForeignSignature[] imports)
+        {
+            if (!nativeThreadFrame || HasWorkerMemory || imports.Length != 5)
+                throw new InvalidOperationException("Worker memory ABI mismatch.");
+            // Persistent rootless slots hold the private dispatch context.
+            workerMemory = NewVariableSlot();
+            for (int offset = 8; offset < WorkerMemoryBlob.WorldSize; offset += 8)
+                NewVariableSlot();
+            for (int i = 0; i < imports.Length; i++)
+            {
+                Emit(0x48, 0x8B, 0x05); DataReference(imports[i].IatOffset);
+                Emit(0x48, 0x89, 0x84, 0x24); Int32(workerMemory + i * 8);
+            }
+            Emit(0x31, 0xC0);
+            for (int offset = 40; offset < WorkerMemoryBlob.WorldSize; offset += 8)
+            { Emit(0x48, 0x89, 0x84, 0x24); Int32(workerMemory + offset); }
+            if (workerNet)
+            {
+                Emit(0x49, 0x8D, 0x87); Int32(WorkerData);
+                Emit(0x48, 0x89, 0x84, 0x24); Int32(workerMemory + 72);
+            }
+        }
+
+        public void WorkerMemoryCall(int op, int first = -1, int second = -1, int third = -1)
+        {
+            if (!HasWorkerMemory) throw new InvalidOperationException();
+            Emit(0x48, 0x8D, 0x8C, 0x24); Int32(workerMemory);
+            Emit(0xBA); Int32(op);
+            if (first < 0) Emit(0x45, 0x31, 0xC0); else LoadR8(first);
+            if (second < 0) Emit(0x45, 0x31, 0xC9); else LoadR9(second);
+            if (third < 0) Emit(0x31, 0xC0);
+            else { Emit(0x48, 0x8B, 0x84, 0x24); Int32(third); }
+            Emit(0x48, 0x89, 0x44, 0x24, 0x20);
+            CallRaw(workerMemoryDispatch);
+            Emit(0x48, 0x83, 0xBC, 0x24); Int32(workerMemory + 80); Emit(0);
+            string message = op == 0 ? "worker heap cleanup failed" :
+                op == 2 ? "worker heap requires a live allocation base" :
+                op == 1 || op == 3 ? "worker heap allocation failed (check base and size 1..64 MiB)" :
+                op == 13 ? "worker heap clone failed" : "worker memory range invalid";
+            RuntimeCheck(0x84, message);
+            RaxToValue();
+        }
+
+        public void EndWorkerMemory()
+        {
+            int saved = NewSlot(); StoreSlot(saved);
+            WorkerMemoryCall(0);
+            LoadSlot(saved);
+            workerMemory = -1;
+        }
+
+        public void EmitWorkerMemoryRuntime()
+        {
+            while (code.Count % WorkerMemoryBlob.Alignment != 0) Emit(0x90);
+            Mark(workerMemoryDispatch);
+            Emit(WorkerMemoryBlob.Code);
+        }
+
         public void MachineAlloc()
         {
             ValueToRax();
@@ -2258,17 +2364,80 @@ namespace STL.Compiler.Native
             Mark(done);
         }
 
+        // Only the owner can change the registry. The wait is non-alertable,
+        // so one process-local snapshot suffices for all group wait sites.
+        private int groupSnapshot = -1;
+
+        public void MachineThreadGroupWait(int timeout, bool all, ForeignSignature id, ForeignSignature wait)
+        {
+            CheckThreadOwner(id);
+            if (groupSnapshot < 0) groupSnapshot = ReserveData(new byte[ThreadCapacity * 16], 16);
+            int registry = ThreadRegistry();
+            int handles = groupSnapshot, tokens = handles + ThreadCapacity * 8;
+            var scan = new Label(); var next = new Label(); var empty = new Label();
+            var timedOut = new Label(); var done = new Label();
+            Emit(0x48, 0x8D, 0x05); DataReference(registry + ThreadHeaderSize);
+            Emit(0x48, 0x8D, 0x15); DataReference(handles);
+            Emit(0x4C, 0x8D, 0x05); DataReference(tokens);
+            Emit(0x31, 0xC9, 0x41, 0xB9); Int32(ThreadCapacity);
+            Mark(scan);
+            Emit(0x4C, 0x8B, 0x50, 0x28); // r10 = token, zero for an empty slot
+            Emit(0x4D, 0x85, 0xD2); JumpCondition(0x84, next);
+            Emit(0x4C, 0x8B, 0x58, 0x30); // r11 = handle
+            Emit(0x4C, 0x89, 0x1C, 0xCA); // handles[count]
+            Emit(0x4D, 0x89, 0x14, 0xC8); // tokens[count]
+            Emit(0xFF, 0xC1);
+            Mark(next);
+            Emit(0x48, 0x83, 0xC0, ThreadSlotSize);
+            Emit(0x41, 0xFF, 0xC9); JumpCondition(0x85, scan);
+            Emit(0x85, 0xC9); JumpCondition(0x84, empty);
+            Emit(0x41, 0xB8); Int32(all ? 1 : 0);
+            if (timeout < 0) Emit(0x45, 0x31, 0xC9);
+            else LoadR9(timeout);
+            CallImport(wait.IatOffset);
+            Emit(0x3D); Int32(258); JumpCondition(0x84, timedOut);
+            // Compare the unsigned DWORD before using it as an array index.
+            Emit(0x89, 0xC0);
+            Emit(0x3B, 0x05); DataReference(registry + 16);
+            RuntimeCheck(0x82, "thread: WaitForMultipleObjects failed");
+            if (all) LoadInteger(1);
+            else
+            {
+                Emit(0x48, 0x8D, 0x15); DataReference(tokens);
+                Emit(0x48, 0x8B, 0x04, 0xC2); RaxToValue();
+            }
+            Jump(done);
+            Mark(empty); LoadInteger(all ? 1UL : 0UL); Jump(done);
+            Mark(timedOut); LoadInteger(0);
+            Mark(done);
+        }
+
+        public void MachineThreadResult(int token, ForeignSignature id, ForeignSignature wait)
+        {
+            CheckThreadOwner(id);
+            LoadPointerRcx(token); CallRaw(threadFind);
+            int context = SaveRax();
+            Emit(0x48, 0x8B, 0x48, 0x30);
+            Emit(0xBA); Int32(-1);
+            CallImport(wait.IatOffset);
+            Emit(0x85, 0xC0); RuntimeCheck(0x84, "thread: result wait failed");
+            LoadPointerRcx(context);
+            Emit(0xF2, 0x0F, 0x10, 0x41, 0x20);
+        }
+
         public void MachineThreadJoin(int token, ForeignSignature id)
         {
             CheckThreadOwner(id);
             LoadPointerRcx(token); CallRaw(threadFind);
             Emit(0x48, 0x89, 0xC1); CallRaw(threadJoinSlot);
+            PollAfterJoin();
         }
 
         public void MachineThreadJoinAll(ForeignSignature id)
         {
             CheckThreadOwner(id);
             CallRaw(threadJoinAll);
+            PollAfterJoin();
         }
 
         public void MachineThreadCount(ForeignSignature id)
@@ -2398,7 +2567,7 @@ namespace STL.Compiler.Native
             // Allocate an opaque high-bit-tagged token, without wrap/reuse.
             Emit(0x48, 0x8B, 0x05); DataReference(registry);
             Emit(0x48, 0xFF, 0xC0);
-            CompareRaxConstant(0x3FFFFFFFFFFFFFFFUL);
+            CompareRaxConstant(0x2FFFFFFFFFFFFFFFUL); // reserve 0xB for shared views
             RuntimeCheck(0x86, "sync: token space exhausted");
             Emit(0x48, 0x89, 0x05); DataReference(registry);
             Emit(0x48, 0x0F, 0xBA, 0xE8, 0x3F); // bts rax,63
@@ -2620,9 +2789,97 @@ namespace STL.Compiler.Native
             RaxToValue();
         }
 
+        // Private scope of a network worker. R15 is nonvolatile in the Win64 ABI.
+        // Only numeric, rootless worker functions and their private socket
+        // helpers use this register. No arbitrary callbacks can run here.
+        private const int WorkerData = TcpHeaderSize + TcpCapacity * TcpSlotSize;
+        private const int WorkerBytes = 65536;
+        private int savedNetworkRegister;
+        private bool workerNet;
+
+        public void BeginWorkerNetwork(ForeignSignature alloc)
+        {
+            if (!nativeThreadFrame || workerNet) throw new InvalidOperationException();
+            workerNet = true;
+            savedNetworkRegister = NewVariableSlot();
+            Emit(0x4C, 0x89, 0xBC, 0x24); Int32(savedNetworkRegister);
+            Emit(0x31, 0xC9, 0xBA); Int32(WorkerData + WorkerBytes);
+            Emit(0x41, 0xB8); Int32(0x3000); // MEM_COMMIT | MEM_RESERVE
+            Emit(0x41, 0xB9); Int32(4); // PAGE_READWRITE
+            CallImport(alloc.IatOffset);
+            CheckRaxNonzero("thread: network allocation failed");
+            Emit(0x49, 0x89, 0xC7); // r15 = zeroed registry
+        }
+
+        public void EndWorkerNetwork(ForeignSignature free)
+        {
+            int result = NewSlot(); StoreSlot(result);
+            Emit(0x31, 0xC9); CallRaw(workerCloseAll);
+            Emit(0x4C, 0x89, 0xF9, 0x31, 0xD2, 0x41, 0xB8); Int32(0x8000);
+            CallImport(free.IatOffset);
+            Emit(0x85, 0xC0); RuntimeCheck(0x85, "thread: network release failed");
+            Emit(0x4C, 0x8B, 0xBC, 0x24); Int32(savedNetworkRegister);
+            LoadSlot(result);
+            workerNet = false;
+        }
+
+        public void WorkerNetworkBuffer(bool capacity)
+        {
+            if (!workerNet) throw new CompilerException("Native: threadNetBuffer and threadNetCapacity require a threadStart worker.", 0);
+            if (capacity) LoadInteger(WorkerBytes);
+            else { Emit(0x49, 0x8D, 0x87); Int32(WorkerData); RaxToValue(); }
+        }
+
+        private void CheckNetworkRange(int address)
+        {
+            if (!workerNet) { MachineMemoryCheck(address, false); return; }
+            if (HasWorkerMemory)
+            {
+                int length = NewSlot(); StoreSlot(length);
+                WorkerMemoryCall(10, address, length);
+                return;
+            }
+            // XMM0 contains length. Check unsigned offset first, then remaining
+            // bytes, so neither ptr+len nor the caller's address can wrap.
+            ValueToRax();
+            LoadPointerRcx(address);
+            Emit(0x49, 0x8D, 0x97); Int32(WorkerData); // rdx = buffer
+            Emit(0x48, 0x29, 0xD1, 0xBA); Int32(WorkerBytes);
+            Emit(0x48, 0x39, 0xD1);
+            RuntimeCheck(0x82, "thread: expected an address inside threadNetBuffer");
+            Emit(0x48, 0x29, 0xCA, 0x48, 0x39, 0xD0);
+            RuntimeCheck(0x86, "thread: range exceeds threadNetBuffer");
+            LoadSlot(address);
+        }
+
+        private void SocketTableStart()
+        {
+            if (workerNet) Emit(0x49, 0x8D, 0x47, TcpHeaderSize);
+            else { Emit(0x48, 0x8D, 0x05); DataReference(TcpRegistry() + TcpHeaderSize); }
+        }
+
+        private void SocketCountChange(int offset, bool increment)
+        {
+            if (workerNet) Emit(0x49, 0xFF, increment ? (byte)0x47 : (byte)0x4F, (byte)offset);
+            else
+            {
+                Emit(0x48, 0xFF, increment ? (byte)0x05 : (byte)0x0D);
+                DataReference(TcpRegistry() + offset);
+            }
+        }
+
+        private readonly Label workerFind = new Label(), workerCloseSlot = new Label(),
+            workerCloseAll = new Label(), workerPoll = new Label();
+
+        private void ClearWorkerSocketError()
+        {
+            Emit(0x31, 0xD2, 0x41, 0x89, 0x57, 0x10);
+        }
+
         private void TcpClearError()
         {
             // Preserve RAX (socket/byte count from the previous call).
+            if (workerNet) { ClearWorkerSocketError(); return; }
             Emit(0x31, 0xD2, 0x89, 0x15); DataReference(TcpRegistry() + 16);
         }
 
@@ -2630,7 +2887,8 @@ namespace STL.Compiler.Native
         {
             // Must be the next imported call after the failed Winsock call.
             CallImport(error.IatOffset);
-            Emit(0x89, 0x05); DataReference(TcpRegistry() + 16);
+            if (workerNet) Emit(0x41, 0x89, 0x47, 0x10);
+            else { Emit(0x89, 0x05); DataReference(TcpRegistry() + 16); }
         }
 
         private void TcpBoolResult(ForeignSignature error)
@@ -2644,7 +2902,7 @@ namespace STL.Compiler.Native
 
         private int TcpFreeSlot()
         {
-            Emit(0x48, 0x8D, 0x05); DataReference(TcpRegistry() + TcpHeaderSize);
+            SocketTableStart();
             Emit(0xBA); Int32(TcpCapacity);
             var scan = new Label(); var found = new Label();
             Mark(scan);
@@ -2671,15 +2929,15 @@ namespace STL.Compiler.Native
             Emit(0x48, 0x89, 0x51, 0x20); // family DWORD + zero padding
             for (int offset = 40; offset < TcpSlotSize; offset += 8)
             { Emit(0x48, 0xC7, 0x41, (byte)offset); Int32(0); }
-            int registry = TcpRegistry();
-            Emit(0x48, 0x8B, 0x05); DataReference(registry);
+            // One process-wide sequence prevents cross-thread and stale aliases.
+            Emit(0xB8); Int32(1);
+            Emit(0xF0, 0x48, 0x0F, 0xC1, 0x05); DataReference(TcpRegistry()); // lock xadd
             Emit(0x48, 0xFF, 0xC0);
-            CompareRaxConstant(0x1FFFFFFFFFFFFFFFUL);
+            CompareRaxConstant(0x0FFFFFFFFFFFFFFFUL);
             RuntimeCheck(0x86, "tcp: token space exhausted");
-            Emit(0x48, 0x89, 0x05); DataReference(registry);
             Emit(0x48, 0x0F, 0xBA, 0xE8, 0x3E, 0x48, 0x0F, 0xBA, 0xE8, 0x3F);
             Emit(0x48, 0x89, 0x01);
-            Emit(0x48, 0xFF, 0x05); DataReference(registry + (kind == 2 ? 24 : 8));
+            SocketCountChange(kind == 2 ? 24 : 8, true);
             TcpClearError(); RaxToValue(); Jump(done);
             Mark(failed); TcpSaveError(error); LoadInteger(0);
             Mark(done);
@@ -2689,8 +2947,8 @@ namespace STL.Compiler.Native
         // lookup result (record pointer) is tested for nonzero.
         private void LoadTcpSocket(int token, ForeignSignature owner, int kind = 1, int family = 0)
         {
-            CheckThreadOwner(owner);
-            LoadPointerRcx(token); CallRaw(tcpFind);
+            if (!workerNet) CheckThreadOwner(owner);
+            LoadPointerRcx(token); CallRaw(workerNet ? workerFind : tcpFind);
             CheckRaxNonzero("tcp: invalid or closed token");
             if (kind != 0)
             {
@@ -2707,23 +2965,25 @@ namespace STL.Compiler.Native
 
         public void MachineTcpOpen(ForeignSignature owner, ForeignSignature open, ForeignSignature error, int kind = 1, int family = 2)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             int context = TcpFreeSlot();
             // WSASocketW(AF_INET/AF_INET6, SOCK_STREAM/DGRAM, IPPROTO_TCP/UDP, NULL, 0,
-            // WSA_FLAG_NO_HANDLE_INHERIT). Blocking, non-overlapped socket.
+            // WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_OVERLAPPED).
+            // Blocking calls remain synchronous; the overlapped attribute
+            // is required for SO_RCVTIMEO/SO_SNDTIMEO to work.
             Emit(0xB9); Int32(family);
             Emit(0xBA); Int32(kind == 2 ? 2 : 1);
             Emit(0x41, 0xB8); Int32(kind == 2 ? 17 : 6);
             Emit(0x45, 0x31, 0xC9);
             Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0);
-            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0x80);
+            Emit(0x48, 0xC7, 0x44, 0x24, 0x28); Int32(0x81);
             CallImport(open.IatOffset);
             TcpPublish(context, error, kind, family);
         }
 
         public void MachineTcpAccept(int token, ForeignSignature owner, ForeignSignature accept, ForeignSignature error)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             int context = TcpFreeSlot();
             LoadTcpSocket(token, owner);
             // accept inherits the listener's family, including dual-stack sockets.
@@ -2766,7 +3026,7 @@ namespace STL.Compiler.Native
         private void CheckIpv6EndpointBuffer(int endpoint)
         {
             LoadInteger(Ipv6EndpointSize);
-            MachineMemoryCheck(endpoint, false);
+            CheckNetworkRange(endpoint);
         }
 
         private void CopyIpv6Endpoint()
@@ -2814,7 +3074,7 @@ namespace STL.Compiler.Native
         public void MachineIpv6Parse(int text, int port, int scope, int endpoint,
             ForeignSignature owner, ForeignSignature parse, ForeignSignature error)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             CheckIpv6EndpointBuffer(endpoint);
             int scratch = TcpSockaddr(Ipv6EndpointSize);
             Emit(0xB9); Int32(23);
@@ -2837,14 +3097,15 @@ namespace STL.Compiler.Native
             TcpSaveError(error); LoadInteger(0); Jump(done);
             Mark(invalid);
             Emit(0xB8); Int32(10022); // WSAEINVAL, stable for invalid address text
-            Emit(0x89, 0x05); DataReference(TcpRegistry() + 16);
+            if (workerNet) Emit(0x41, 0x89, 0x47, 0x10);
+            else { Emit(0x89, 0x05); DataReference(TcpRegistry() + 16); }
             LoadInteger(0);
             Mark(done);
         }
 
         public void MachineIpv6Text(int endpoint, ForeignSignature owner, ForeignSignature format, ForeignSignature error)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             CheckIpv6EndpointBuffer(endpoint);
             // INET6_ADDRSTRLEN = 46 UTF-16 code units including NUL.
             int wide = TcpSockaddr(96);
@@ -2887,7 +3148,7 @@ namespace STL.Compiler.Native
         public void MachineIpv6AddressOperation(int token, int endpoint,
             ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             int address = MakeIpv6Sockaddr(endpoint);
             LoadTcpSocket(token, owner, kind, 23);
             Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
@@ -2899,7 +3160,7 @@ namespace STL.Compiler.Native
         public void MachineIpv6Endpoint(int token, int endpoint,
             ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             CheckIpv6EndpointBuffer(endpoint);
             int address = TcpSockaddr(32), length = NewSlot();
             Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(Ipv6SockaddrSize);
@@ -2920,7 +3181,7 @@ namespace STL.Compiler.Native
 
         public void MachineUdpSender6(int token, int endpoint, ForeignSignature owner)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             CheckIpv6EndpointBuffer(endpoint);
             LoadTcpSocket(token, owner, 2, 23);
             var absent = new Label(); var done = new Label();
@@ -2965,13 +3226,13 @@ namespace STL.Compiler.Native
                 CheckRaxNonzero(kind == 2 ? "udp: receive length must be positive" : "tcp: transfer length must be positive");
             CompareRaxConstant(kind == 2 ? 65507UL : 2147483647UL);
             RuntimeCheck(0x86, kind == 2 ? "udp: length exceeds 65507" : "tcp: transfer length exceeds INT_MAX");
-            LoadSlot(count); MachineMemoryCheck(buffer, false);
+            LoadSlot(count); CheckNetworkRange(buffer);
         }
 
         public void MachineTcpTransfer(int token, int buffer, int count,
             ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind = 1, bool send = false)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             CheckSocketTransfer(buffer, count, kind, send);
             LoadTcpSocket(token, owner, kind);
             if (kind == 2 && !send)
@@ -2994,7 +3255,7 @@ namespace STL.Compiler.Native
         public void MachineUdpSendTo(int token, int buffer, int count, int ip, int port,
             ForeignSignature owner, ForeignSignature operation, ForeignSignature error, bool ipv6 = false)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             CheckSocketTransfer(buffer, count, 2, true);
             int address = ipv6 ? MakeIpv6Sockaddr(ip) : TcpMakeAddress(ip, port);
             LoadTcpSocket(token, owner, 2, ipv6 ? 23 : 2);
@@ -3014,7 +3275,7 @@ namespace STL.Compiler.Native
         public void MachineUdpReceiveFrom(int token, int buffer, int count,
             ForeignSignature owner, ForeignSignature operation, ForeignSignature error, bool ipv6 = false)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             CheckSocketTransfer(buffer, count, 2, false);
             int address = TcpSockaddr(ipv6 ? 32 : 16);
             int length = NewSlot();
@@ -3112,7 +3373,7 @@ namespace STL.Compiler.Native
         public void MachineUdpMembership4(int token, int group, int source, int local, int option,
             ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             LoadSlot(group); ValueToRax();
             Emit(0xC1, 0xE8, 0x1C, 0x83, 0xF8, 0x0E); // 224.0.0.0/4
             RuntimeCheck(0x84, "multicast: IPv4 group must be in 224.0.0.0/4");
@@ -3163,7 +3424,7 @@ namespace STL.Compiler.Native
         public void MachineUdpMembership6(int token, int group, int source, int option,
             ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             CheckIpv6EndpointBuffer(group);
             if (source >= 0) CheckIpv6EndpointBuffer(source);
             // ipv6_mreq = 20 bytes. GROUP_SOURCE_REQ (Win64) = 264:
@@ -3301,14 +3562,14 @@ namespace STL.Compiler.Native
             RuntimeCheck(0x86, context + ": count must be 1..64");
             Emit(0x48, 0xC1, 0xE0, (byte)shift);
             if (triple) Emit(0x48, 0x6B, 0xC0, 0x03); // count * 8 * 3
-            RaxToValue(); MachineMemoryCheck(buffer, false);
+            RaxToValue(); CheckNetworkRange(buffer);
         }
 
         // poll record: uint64 token, uint32 requested mask, uint32 result.
         // Single-socket API uses the same helper with a private stack record.
         public void MachineTcpPoll(int token, int mask, int timeout, ForeignSignature owner, int kind = 1)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             int record = NewSlot(), interests = NewSlot();
             LoadSlot(token); StoreSlot(record);
             LoadSlot(mask); StoreSlot(interests); // clears result DWORD as well
@@ -3316,7 +3577,7 @@ namespace STL.Compiler.Native
             Emit(0xBA); Int32(1);
             LoadR8(timeout);
             Emit(0x41, 0xB9); Int32(kind); // 0 mixed, 1 TCP, 2 UDP
-            CallRaw(tcpPollRuntime);
+            CallRaw(workerNet ? workerPoll : tcpPollRuntime);
             ValueToRax();
             var done = new Label();
             Emit(0x48, 0x83, 0xF8, 0xFF); JumpCondition(0x84, done);
@@ -3327,20 +3588,21 @@ namespace STL.Compiler.Native
 
         public void MachineTcpPollMany(int buffer, int count, int timeout, ForeignSignature owner, int kind = 1)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             TcpCheckRecords(buffer, count, 4, "tcpPollMany");
             LoadPointerRcx(buffer); LoadPointerRdx(count); LoadR8(timeout);
             Emit(0x41, 0xB9); Int32(kind); // 0 mixed, 1 TCP, 2 UDP
-            CallRaw(tcpPollRuntime);
+            CallRaw(workerNet ? workerPoll : tcpPollRuntime);
         }
 
         // Private helper accepts RCX=records, RDX=count, R8D=milliseconds, R9D=kind.
         // It uses full Win64 fd_set objects (DWORD count, 4-byte padding,
         // 64 SOCKET words) in its own rootless stack frame; no caller
         // frame growth, allocation or shared scratch memory is required.
-        public void EmitTcpPollRuntime(ForeignSignature select, ForeignSignature isSet, ForeignSignature error)
+        public void EmitTcpPollRuntime(ForeignSignature select, ForeignSignature isSet, ForeignSignature error, bool worker = false)
         {
-            Mark(tcpPollRuntime); BeginFrame(false);
+            workerNet = worker;
+            Mark(workerNet ? workerPoll : tcpPollRuntime); BeginFrame(false, workerNet);
             int original = NewSlot(), count = NewSlot(), timeout = NewSlot(), kind = NewSlot();
             Emit(0x48, 0x89, 0x8C, 0x24); Int32(original);
             Emit(0x48, 0x89, 0x94, 0x24); Int32(count);
@@ -3362,7 +3624,7 @@ namespace STL.Compiler.Native
             Mark(build);
             LoadPointerRcx(cursor);
             Emit(0x48, 0x8B, 0x09);
-            CallRaw(tcpFind);
+            CallRaw(workerNet ? workerFind : tcpFind);
             CheckRaxNonzero("tcpPoll: invalid or closed token");
             var anyKind = new Label();
             Emit(0x8B, 0x94, 0x24); Int32(kind);
@@ -3374,7 +3636,8 @@ namespace STL.Compiler.Native
             Emit(0x48, 0x89, 0x94, 0x24); Int32(handle);
             // One bit per registry slot. Reject duplicate tokens instead of
             // creating duplicate descriptor entries inside a set.
-            Emit(0x4C, 0x8D, 0x15); DataReference(TcpRegistry() + TcpHeaderSize);
+            if (workerNet) Emit(0x4D, 0x8D, 0x57, TcpHeaderSize);
+            else { Emit(0x4C, 0x8D, 0x15); DataReference(TcpRegistry() + TcpHeaderSize); }
             Emit(0x4C, 0x29, 0xD0, 0x48, 0xC1, 0xE8, 0x06);
             Emit(0x48, 0x0F, 0xAB, 0x84, 0x24); Int32(seen);
             RuntimeCheck(0x83, "tcpPoll: duplicate token");
@@ -3436,7 +3699,7 @@ namespace STL.Compiler.Native
             var output = new Label();
             Mark(output);
             LoadPointerRcx(cursor);
-            Emit(0x48, 0x8B, 0x09); CallRaw(tcpFind);
+            Emit(0x48, 0x8B, 0x09); CallRaw(workerNet ? workerFind : tcpFind);
             CheckRaxNonzero("tcpPoll: invalid or closed token");
             Emit(0x48, 0x8B, 0x50, 0x08);
             Emit(0x48, 0x89, 0x94, 0x24); Int32(handle);
@@ -3467,11 +3730,12 @@ namespace STL.Compiler.Native
             LoadSlot(ready); Jump(done);
             Mark(failed); TcpSaveError(error); LoadInteger(ulong.MaxValue);
             Mark(done); EndFrame(false);
+            workerNet = false;
         }
 
         public void MachineTcpResolveOne(int host, ForeignSignature owner)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             int address = NewSlot(); ClearNamedRoot(address);
             LoadPointerRcx(host);
             Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
@@ -3487,7 +3751,7 @@ namespace STL.Compiler.Native
 
         public void MachineTcpResolveAll(int host, int buffer, int capacity, ForeignSignature owner, bool ipv6 = false)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             TcpCheckRecords(buffer, capacity, ipv6 ? 3 : 2, ipv6 ? "netResolve6" : "tcpResolveAll4", ipv6);
             LoadPointerRcx(host); LoadPointerRdx(buffer); LoadR8(capacity);
             CallRaw(ipv6 ? ipv6ResolveRuntime : tcpResolveRuntime);
@@ -3559,7 +3823,8 @@ namespace STL.Compiler.Native
             Mark(noData);
             Emit(0xB8); Int32(11004); // WSANO_DATA, no usable address
             Mark(failed);
-            Emit(0x89, 0x05); DataReference(TcpRegistry() + 16);
+            if (workerNet) Emit(0x41, 0x89, 0x47, 0x10);
+            else { Emit(0x89, 0x05); DataReference(TcpRegistry() + 16); }
             LoadInteger(ulong.MaxValue);
             Mark(done); EndFrame(false);
         }
@@ -3605,33 +3870,38 @@ namespace STL.Compiler.Native
         public void MachineTcpClose(int token, ForeignSignature owner, int kind = 1)
         {
             LoadTcpSocket(token, owner, kind);
-            Emit(0x48, 0x89, 0xC1); CallRaw(tcpCloseSlot);
+            Emit(0x48, 0x89, 0xC1); CallRaw(workerNet ? workerCloseSlot : tcpCloseSlot);
         }
 
         public void MachineTcpStats(ForeignSignature owner, bool error, int kind = 1)
         {
-            CheckThreadOwner(owner);
-            if (error) { Emit(0x48, 0x63, 0x05); DataReference(TcpRegistry() + 16); }
+            if (!workerNet) CheckThreadOwner(owner);
+            if (workerNet)
+            {
+                if (error) Emit(0x49, 0x63, 0x47, 0x10);
+                else Emit(0x49, 0x8B, 0x47, kind == 2 ? (byte)24 : (byte)8);
+            }
+            else if (error) { Emit(0x48, 0x63, 0x05); DataReference(TcpRegistry() + 16); }
             else { Emit(0x48, 0x8B, 0x05); DataReference(TcpRegistry() + (kind == 2 ? 24 : 8)); }
             RaxToValue();
         }
 
         public void MachineTcpCloseAll(ForeignSignature owner, int kind = 1)
         {
-            CheckThreadOwner(owner);
+            if (!workerNet) CheckThreadOwner(owner);
             Emit(0xB9); Int32(kind); // 0 all, otherwise one protocol
-            CallRaw(tcpCloseAll);
+            CallRaw(workerNet ? workerCloseAll : tcpCloseAll);
         }
 
-        public void EmitTcpRuntime(ForeignSignature close, ForeignSignature error)
+        public void EmitTcpRuntime(ForeignSignature close, ForeignSignature error, bool worker = false)
         {
-            int registry = TcpRegistry();
-            // RCX=token; RAX=record or zero. Top three bits must be 110.
-            Mark(tcpFind); BeginFrame(false);
+            workerNet = worker;
+            // RCX=token; RAX=record or zero. Top four bits must be 1100.
+            Mark(workerNet ? workerFind : tcpFind); BeginFrame(false, workerNet);
             var scan = new Label(); var found = new Label(); var miss = new Label();
-            Emit(0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE8, 0x3D, 0x83, 0xF8, 0x06);
+            Emit(0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE8, 0x3C, 0x83, 0xF8, 0x0C);
             JumpCondition(0x85, miss);
-            Emit(0x48, 0x8D, 0x05); DataReference(registry + TcpHeaderSize);
+            SocketTableStart();
             Emit(0xBA); Int32(TcpCapacity);
             Mark(scan);
             Emit(0x48, 0x39, 0x08); JumpCondition(0x84, found);
@@ -3642,7 +3912,7 @@ namespace STL.Compiler.Native
 
             // RCX=record. Failed closes keep the record live, so caller may
             // inspect the cached error and retry. Success reclaims the slot.
-            Mark(tcpCloseSlot); BeginFrame(false);
+            Mark(workerNet ? workerCloseSlot : tcpCloseSlot); BeginFrame(false, workerNet);
             int context = NewSlot();
             Emit(0x48, 0x89, 0x8C, 0x24); Int32(context);
             Emit(0x48, 0x8B, 0x49, 0x08);
@@ -3652,9 +3922,9 @@ namespace STL.Compiler.Native
             LoadPointerRcx(context);
             var isUdp = new Label(); var counted = new Label();
             Emit(0x83, 0x79, 0x10, 0x02); JumpCondition(0x84, isUdp);
-            Emit(0x48, 0xFF, 0x0D); DataReference(registry + 8); Jump(counted);
+            SocketCountChange(8, false); Jump(counted);
             Mark(isUdp);
-            Emit(0x48, 0xFF, 0x0D); DataReference(registry + 24);
+            SocketCountChange(24, false);
             Mark(counted);
             Emit(0x48, 0xC7, 0x01); Int32(0);
             Emit(0x48, 0xC7, 0x41, 0x08); Int32(0);
@@ -3665,10 +3935,10 @@ namespace STL.Compiler.Native
             Mark(failed); TcpSaveError(error); LoadInteger(0);
             Mark(done); EndFrame(false);
 
-            Mark(tcpCloseAll); BeginFrame(false);
+            Mark(workerNet ? workerCloseAll : tcpCloseAll); BeginFrame(false, workerNet);
             int kind = NewSlot();
             Emit(0x48, 0x89, 0x8C, 0x24); Int32(kind);
-            Emit(0x48, 0x8D, 0x05); DataReference(registry + TcpHeaderSize);
+            SocketTableStart();
             int cursor = SaveRax();
             LoadInteger(TcpCapacity);
             int remaining = NewSlot(); StoreSlot(remaining);
@@ -3683,7 +3953,7 @@ namespace STL.Compiler.Native
             Emit(0x85, 0xC0); JumpCondition(0x84, closeThis);
             Emit(0x39, 0x41, 0x10); JumpCondition(0x85, skip);
             Mark(closeThis);
-            CallRaw(tcpCloseSlot);
+            CallRaw(workerNet ? workerCloseSlot : tcpCloseSlot);
             ValueToRax(); CheckRaxNonzero("tcp: close-all failed");
             Emit(0x48, 0xFF, 0x84, 0x24); Int32(closed);
             Mark(skip);
@@ -3691,6 +3961,260 @@ namespace STL.Compiler.Native
             Emit(0x48, 0xFF, 0x8C, 0x24); Int32(remaining);
             JumpCondition(0x85, next);
             LoadSlot(closed); EndFrame(false);
+            workerNet = false;
+        }
+
+        // Native owner-only IOCP runtime. The private C blob owns all
+        // overlapped storage; user allocations are only touched during
+        // submission (send copy) and explicit completed receive copy.
+        private int netAsyncWorld = -1;
+        private readonly Label netAsyncDispatch = new Label();
+
+        private int NetAsyncWorld()
+        {
+            if (netAsyncWorld < 0)
+                netAsyncWorld = ReserveData(new byte[AsyncRuntimeBlob.WorldSize], 16);
+            return netAsyncWorld;
+        }
+
+        public void InitializeNetAsync(ForeignSignature[] imports, bool tlsEnabled)
+        {
+            if (imports.Length != 25) throw new InvalidOperationException("IOCP import table mismatch.");
+            int world = NetAsyncWorld();
+            if (tlsEnabled)
+            {
+                // TLS dispatch entry point and immutable import prefix.
+                // Each async transport gets its own private TLS registry.
+                Emit(0x48, 0x8D, 0x05); BranchReference(tlsDispatch);
+                Emit(0x48, 0x89, 0x05); DataReference(world + 1504);
+                Emit(0x48, 0x8D, 0x05); DataReference(TlsWorld());
+                Emit(0x48, 0x89, 0x05); DataReference(world + 1512);
+            }
+            for (int i = 0; i < imports.Length; i++)
+            {
+                Emit(0x48, 0x8B, 0x05); DataReference(imports[i].IatOffset);
+                Emit(0x48, 0x89, 0x05); DataReference(world + i * 8);
+            }
+        }
+
+        public void MachineNetAsyncCall(int operation, int first, int second, int third, ForeignSignature owner)
+        {
+            CheckThreadOwner(owner);
+            Emit(0x48, 0x8D, 0x0D); DataReference(NetAsyncWorld());
+            Emit(0xBA); Int32(operation);
+            if (first < 0) Emit(0x45, 0x31, 0xC0); else LoadR8(first);
+            if (second < 0) Emit(0x45, 0x31, 0xC9); else LoadR9(second);
+            if (third < 0)
+            {
+                Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0);
+            }
+            else
+            {
+                Emit(0x48, 0x8B, 0x84, 0x24); Int32(third);
+                Emit(0x48, 0x89, 0x44, 0x24, 0x20);
+            }
+            CallRaw(netAsyncDispatch);
+            CompareRaxConstant(ulong.MaxValue - 1);
+            RuntimeCheck(0x85, "netAsync: invalid or closed token or arguments");
+            CompareRaxConstant(ulong.MaxValue - 2);
+            RuntimeCheck(0x85, "netAsync: resource cleanup failed");
+            CompareRaxConstant(ulong.MaxValue - 3);
+            RuntimeCheck(0x85, "netAsync: invalid completion packet");
+            RaxToValue();
+        }
+
+        public void MachineNetAsyncAttach(int token, ForeignSignature owner)
+        {
+            // Consume the synchronous token, including on attach failure.
+            // LoadTcpSocket returns the record in RAX and full handle in RCX.
+            LoadTcpSocket(token, owner, 0);
+            int socket = NewSlot(), kind = NewSlot();
+            Emit(0x48, 0x89, 0x8C, 0x24); Int32(socket);
+            Emit(0x8B, 0x50, 0x10);
+            Emit(0x48, 0x89, 0x94, 0x24); Int32(kind);
+            for (int offset = 0; offset < TcpSlotSize; offset += 8)
+            {
+                Emit(0x48, 0xC7, 0x40, (byte)offset); Int32(0);
+            }
+            var isUdp = new Label(); var counted = new Label();
+            Emit(0x83, 0xFA, 0x02); JumpCondition(0x84, isUdp);
+            Emit(0x48, 0xFF, 0x0D); DataReference(TcpRegistry() + 8); Jump(counted);
+            Mark(isUdp);
+            Emit(0x48, 0xFF, 0x0D); DataReference(TcpRegistry() + 24);
+            Mark(counted);
+            TcpClearError();
+            MachineNetAsyncCall(0, socket, kind, -1, owner);
+        }
+
+        private void CheckNetAsyncCapacity(int count)
+        {
+            LoadSlot(count); ValueToRax();
+            CompareRaxConstant(1048576UL);
+            RuntimeCheck(0x86, "netAsync: buffer exceeds 1 MiB");
+        }
+
+        public void MachineNetAsyncBuffer(int operation, int token, int buffer, int count, ForeignSignature owner)
+        {
+            CheckThreadOwner(owner);
+            CheckNetAsyncCapacity(count);
+            var empty = new Label();
+            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, empty);
+            LoadSlot(count); MachineMemoryCheck(buffer, false);
+            Mark(empty);
+            MachineNetAsyncCall(operation, token, buffer, count, owner);
+        }
+
+        public void MachineNetAsyncReceive(int operation, int token, int count, ForeignSignature owner)
+        {
+            CheckThreadOwner(owner);
+            CheckNetAsyncCapacity(count);
+            CheckRaxNonzero("netAsync: receive capacity must be positive");
+            MachineNetAsyncCall(operation, token, count, -1, owner);
+        }
+
+        private int NetAsyncStackPointer(int offset)
+        {
+            Emit(0x48, 0x8D, 0x84, 0x24); Int32(offset);
+            return SaveRax();
+        }
+
+        public void MachineNetAsyncEndpointInput(int op, int endpoint, int backlog, ForeignSignature owner)
+        {
+            CheckThreadOwner(owner);
+            int address = MakeIpv6Sockaddr(endpoint);
+            MachineNetAsyncCall(op, NetAsyncStackPointer(address), backlog, -1, owner);
+        }
+
+        public void MachineNetAsyncEndpointOutput(int op, int token, int output, ForeignSignature owner)
+        {
+            CheckThreadOwner(owner);
+            CheckIpv6EndpointBuffer(output);
+            MachineNetAsyncCall(op, token, output, -1, owner);
+        }
+
+        public void MachineNetAsyncSendTo(int op, int socket, int data, int count, int endpoint,
+            int port, ForeignSignature owner)
+        {
+            CheckThreadOwner(owner);
+            CheckNetAsyncCapacity(count);
+            var empty = new Label();
+            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, empty);
+            LoadSlot(count); MachineMemoryCheck(data, false);
+            Mark(empty);
+            int destination = op == 32 ? TcpMakeAddress(endpoint, port) : MakeIpv6Sockaddr(endpoint);
+            // SendArgs holds count and sockaddr pointer only during dispatch.
+            // Both the destination and the payload are copied before WSASendTo.
+            int descriptor = TcpSockaddr(16);
+            LoadSlot(count); StoreSlot(descriptor);
+            Emit(0x48, 0x8D, 0x84, 0x24); Int32(destination);
+            Emit(0x48, 0x89, 0x84, 0x24); Int32(descriptor + 8);
+            MachineNetAsyncCall(op, socket, data, NetAsyncStackPointer(descriptor), owner);
+        }
+
+        public void MachineNetAsyncWaitMany(int output, int capacity, int timeout, ForeignSignature owner)
+        {
+            CheckThreadOwner(owner);
+            TcpCheckRecords(output, capacity, 3, "netAsyncWaitMany");
+            MachineNetAsyncCall(47, output, capacity, timeout, owner);
+        }
+
+        public void EmitNetAsyncRuntime()
+        {
+            while (code.Count % AsyncRuntimeBlob.Alignment != 0) Emit(0x90);
+            Mark(netAsyncDispatch);
+            Emit(AsyncRuntimeBlob.Code);
+        }
+
+        // A small freestanding position-independent Schannel client runtime.
+        // It uses the Win64 ABI and a private import table, not a shipped DLL.
+        private int tlsWorld = -1;
+        private readonly Label tlsDispatch = new Label();
+
+        private int TlsWorld()
+        {
+            if (tlsWorld < 0)
+                tlsWorld = ReserveData(new byte[TlsRuntimeBlob.WorldSize], 16);
+            return tlsWorld;
+        }
+
+        public void InitializeTls(ForeignSignature[] imports)
+        {
+            if (imports.Length != 24) throw new InvalidOperationException("TLS import table mismatch.");
+            int world = TlsWorld();
+            for (int i = 0; i < imports.Length; i++)
+            {
+                Emit(0x48, 0x8B, 0x05); DataReference(imports[i].IatOffset);
+                Emit(0x48, 0x89, 0x05); DataReference(world + i * 8);
+            }
+        }
+
+        public void MachineTlsCall(int operation, int first, int second, int third, ForeignSignature owner)
+        {
+            CheckThreadOwner(owner);
+            Emit(0x48, 0x8D, 0x0D); DataReference(TlsWorld());
+            Emit(0xBA); Int32(operation);
+            if (first < 0) Emit(0x45, 0x31, 0xC0); else LoadR8(first);
+            if (second < 0) Emit(0x45, 0x31, 0xC9); else LoadR9(second);
+            if (third < 0)
+            {
+                Emit(0x48, 0xC7, 0x44, 0x24, 0x20); Int32(0);
+            }
+            else
+            {
+                Emit(0x48, 0x8B, 0x84, 0x24); Int32(third);
+                Emit(0x48, 0x89, 0x44, 0x24, 0x20);
+            }
+            CallRaw(tlsDispatch);
+            CompareRaxConstant(ulong.MaxValue - 1);
+            RuntimeCheck(0x85, "tls: invalid or closed token or arguments");
+            CompareRaxConstant(ulong.MaxValue - 2);
+            RuntimeCheck(0x85, "tls: resource cleanup failed");
+            CompareRaxConstant(ulong.MaxValue - 3);
+            RuntimeCheck(0x85, "tls: invalid or faulted connection state");
+            RaxToValue();
+        }
+
+        public void MachineTlsUpgrade(int operation, int token, int host, ForeignSignature owner)
+        {
+            // Transfer the raw socket to the private TLS runtime. The old
+            // TCP token is consumed even if authentication/handshake fails.
+            // The runtime owns closing it on every exit path.
+            LoadTcpSocket(token, owner, 1);
+            int socket = NewSlot();
+            Emit(0x48, 0x89, 0x8C, 0x24); Int32(socket);
+            for (int offset = 0; offset < TcpSlotSize; offset += 8)
+            {
+                Emit(0x48, 0xC7, 0x40, (byte)offset); Int32(0);
+            }
+            Emit(0x48, 0xFF, 0x0D); DataReference(TcpRegistry() + 8);
+            TcpClearError();
+            MachineTlsCall(operation, socket, host, -1, owner);
+        }
+
+        public void MachineTlsBuffer(int operation, int token, int buffer, int count, ForeignSignature owner)
+        {
+            CheckThreadOwner(owner);
+            LoadSlot(count); ValueToRax();
+            CompareRaxConstant(2147483647UL);
+            RuntimeCheck(0x86, "tls: length exceeds INT_MAX");
+            var empty = new Label();
+            if (operation == 1) CheckRaxNonzero("tls: read length must be positive");
+            else
+            {
+                Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, empty);
+            }
+            LoadSlot(count); MachineMemoryCheck(buffer, false);
+            Mark(empty);
+            MachineTlsCall(operation, token, buffer, count, owner);
+        }
+
+        public void EmitTlsRuntime()
+        {
+            // The compiler-linked blob has its dispatch at offset zero,
+            // no relocations or globals, and aligned RIP-relative constants.
+            while (code.Count % TlsRuntimeBlob.Alignment != 0) Emit(0x90);
+            Mark(tlsDispatch);
+            Emit(TlsRuntimeBlob.Code);
         }
 
         // Synchronous, owner-only HTTPS requests. Each request owns one
@@ -3698,7 +4222,7 @@ namespace STL.Compiler.Native
         // Header: sequence, live count, cached GetLastError DWORD, padding.
         // Slot: token(0), session(8), connection(16), request(24),
         // state DWORD(32): 1 open, 2 faulted/sending, 3 response, 4 EOF,
-        // 5 closing; HTTP status DWORD(36). Tokens have top three bits 111.
+        // 5 closing; HTTP status DWORD(36). Tokens have top four bits 1110.
         private const int HttpsCapacity = 32, HttpsSlotSize = 64, HttpsHeaderSize = 32;
         private int httpsRegistry = -1;
         private readonly Label httpsFind = new Label(), httpsRelease = new Label(),
@@ -3938,7 +4462,7 @@ namespace STL.Compiler.Native
             int registry = HttpsRegistry();
             Emit(0x48, 0x8B, 0x05); DataReference(registry);
             Emit(0x48, 0xFF, 0xC0);
-            CompareRaxConstant(0x1FFFFFFFFFFFFFFFUL);
+            CompareRaxConstant(0x0FFFFFFFFFFFFFFFUL);
             RuntimeCheck(0x86, "https: token space exhausted");
             Emit(0x48, 0x89, 0x05); DataReference(registry);
             Emit(0x48, 0x0F, 0xBA, 0xE8, 0x3D, 0x48, 0x0F, 0xBA, 0xE8, 0x3E,
@@ -4157,7 +4681,7 @@ namespace STL.Compiler.Native
             int registry = HttpsRegistry();
             Mark(httpsFind); BeginFrame(false);
             var scan = new Label(); var miss = new Label(); var found = new Label();
-            Emit(0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE8, 0x3D, 0x83, 0xF8, 7);
+            Emit(0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE8, 0x3C, 0x83, 0xF8, 14);
             JumpCondition(0x85, miss);
             Emit(0x48, 0x8D, 0x05); DataReference(registry + HttpsHeaderSize);
             Emit(0xBA); Int32(HttpsCapacity);
@@ -5197,6 +5721,136 @@ namespace STL.Compiler.Native
             Emit(0xF2, 0x48, 0x0F, 0x2A, 0xC0); // cvtsi2sd xmm0, rax
         }
 
+        // Aligned Win64 words. Only Requested has multiple writers. The owner
+        // publishes Completed after the sweep, never from a fresh request load.
+        private const int Requested = 0, Completed = 8, Collections = 16, LastFreed = 24,
+            Freed = 32, Peak = 40, Objects = 48, Threshold = 56, Disabled = 64;
+        private int gcState = -1;
+
+        public void EnableGcControl()
+        {
+            var data = new byte[Disabled + 8];
+            BitConverter.GetBytes(8388608L).CopyTo(data, Threshold);
+            gcState = ReserveData(data, 16);
+        }
+
+        private void GcAutoFlags()
+        {
+            Emit(0x48, 0x8B, 0x05); DataReference(gcState + Disabled);
+            Emit(0x48, 0x85, 0xC0);
+        }
+
+        private void GcExchangeDisabled()
+        {
+            Emit(0x48, 0x87, 0x05); DataReference(gcState + Disabled);
+        }
+
+        private void GcEnabledResult()
+        {
+            Emit(0x48, 0x83, 0xF0, 0x01); // invert disabled bit
+            RaxToValue();
+        }
+
+        private void GcPendingFlags()
+        {
+            Emit(0x48, 0x8B, 0x05); DataReference(gcState + Requested);
+            Emit(0x48, 0x3B, 0x05); DataReference(gcState + Completed);
+        }
+
+        private void GcRequest()
+        {
+            Emit(0xB8); Int32(1);
+            Emit(0xF0, 0x48, 0x0F, 0xC1, 0x05); DataReference(gcState + Requested);
+            Emit(0x48, 0xFF, 0xC0);
+            RuntimeCheck(0x85, "gc: request counter exhausted");
+            RaxToValue();
+        }
+
+        private void GcPoll()
+        {
+            var idle = new Label(); var done = new Label();
+            GcPendingFlags(); JumpCondition(0x84, idle);
+            CallRaw(heapCollect);
+            LoadInteger(1); Jump(done);
+            Mark(idle); LoadInteger(0);
+            Mark(done);
+        }
+
+        private void PollAfterJoin()
+        {
+            if (gcState < 0) return;
+            var done = new Label();
+            GcAutoFlags(); JumpCondition(0x85, done);
+            GcPendingFlags(); JumpCondition(0x84, done);
+            int result = NewSlot(); StoreSlot(result);
+            CallRaw(heapCollect);
+            LoadSlot(result);
+            Mark(done);
+        }
+
+        public void GcControl(string name, ForeignSignature owner)
+        {
+            if (gcState < 0) throw new InvalidOperationException("Missing GC control state.");
+            int offset;
+            switch (name)
+            {
+                case "gcEnabled": GcAutoFlags(); GcEnabledResult(); return;
+                case "gcDisable":
+                case "gcEnable":
+                    CheckThreadOwner(owner);
+                    Emit(0xB8); Int32(name == "gcDisable" ? 1 : 0);
+                    GcExchangeDisabled();
+                    GcEnabledResult(); return;
+                case "gcRequest": GcRequest(); return;
+                case "gcPending":
+                    GcPendingFlags();
+                    Emit(0x0F, 0x97, 0xC0, 0x0F, 0xB6, 0xC0); // requested > completed
+                    RaxToValue(); return;
+                case "gcRequested": offset = Requested; break;
+                case "gcCompleted": offset = Completed; break;
+                case "gcPoll": CheckThreadOwner(owner); GcPoll(); return;
+                case "gcCollections": offset = Collections; break;
+                case "gcLastFreedBytes": offset = LastFreed; break;
+                case "gcFreedBytes": offset = Freed; break;
+                case "gcPeakBytes": offset = Peak; break;
+                case "gcLiveObjects": offset = Objects; break;
+                case "gcThreshold": offset = Threshold; break;
+                case "gcBudgetBytes":
+                    Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcBudget);
+                    RaxToValue(); return;
+                case "gcSetThreshold":
+                    int size = NewSlot(); StoreSlot(size);
+                    CheckThreadOwner(owner);
+                    LoadSlot(size); ValueToRax();
+                    CompareRaxConstant(131072); RuntimeCheck(0x83, "gc: threshold below 128 KiB");
+                    CompareRaxConstant(67108864); RuntimeCheck(0x86, "gc: threshold above 64 MiB");
+                    Emit(0x48, 0x87, 0x05); DataReference(gcState + Threshold);
+                    RaxToValue(); return;
+                default: throw new InvalidOperationException("Unknown GC operation.");
+            }
+            Emit(0x48, 0x8B, 0x05); DataReference(gcState + offset);
+            RaxToValue();
+        }
+
+        private void GcBeginSweep(int ticket, int before)
+        {
+            Emit(0x48, 0x8B, 0x05); DataReference(gcState + Requested);
+            Emit(0x48, 0x89, 0x84, 0x24); Int32(ticket);
+            Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcLive);
+            Emit(0x48, 0x89, 0x84, 0x24); Int32(before);
+        }
+
+        private void GcFinishSweep(int ticket, int before)
+        {
+            Emit(0x48, 0x8B, 0x84, 0x24); Int32(before);
+            Emit(0x48, 0x2B, 0x05); DataReference(PeWriter.GcLive);
+            Emit(0x48, 0x89, 0x05); DataReference(gcState + LastFreed);
+            Emit(0x48, 0x01, 0x05); DataReference(gcState + Freed);
+            Emit(0x48, 0xFF, 0x05); DataReference(gcState + Collections);
+            Emit(0x48, 0x8B, 0x84, 0x24); Int32(ticket);
+            Emit(0x48, 0x89, 0x05); DataReference(gcState + Completed);
+        }
+
         public void GcLiveBytes()
         {
             Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcLive);
@@ -5324,8 +5978,18 @@ namespace STL.Compiler.Native
             Emit(0xB8); Int32(131072); // at least one collection per 64 small allocations
             Mark(useSize);
             Emit(0x48, 0x89, 0x84, 0x24); Int32(charge);
+            var collect = new Label();
+            if (gcState >= 0)
+            {
+                GcAutoFlags(); JumpCondition(0x85, allocate);
+                GcPendingFlags(); JumpCondition(0x85, collect);
+                Emit(0x48, 0x8B, 0x84, 0x24); Int32(charge);
+            }
             Emit(0x48, 0x03, 0x05); DataReference(PeWriter.GcBudget);
-            Emit(0x48, 0x3D); Int32(8388608); JumpCondition(0x82, allocate);
+            if (gcState >= 0) { Emit(0x48, 0x3B, 0x05); DataReference(gcState + Threshold); }
+            else { Emit(0x48, 0x3D); Int32(8388608); }
+            JumpCondition(0x82, allocate);
+            Mark(collect);
             CallRaw(heapCollect);
             Mark(allocate);
             LoadPointerRcx(size);
@@ -5340,6 +6004,16 @@ namespace STL.Compiler.Native
             Emit(0x48, 0x89, 0x48, 0x08); // [rax+8] = size + header
             Emit(0x48, 0x01, 0x0D); DataReference(PeWriter.GcLive);
             Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcObjects);
+            if (gcState >= 0)
+            {
+                var skipPeak = new Label();
+                Emit(0x48, 0xFF, 0x05); DataReference(gcState + Objects);
+                Emit(0x48, 0x8B, 0x0D); DataReference(PeWriter.GcLive);
+                Emit(0x48, 0x3B, 0x0D); DataReference(gcState + Peak);
+                JumpCondition(0x86, skipPeak);
+                Emit(0x48, 0x89, 0x0D); DataReference(gcState + Peak);
+                Mark(skipPeak);
+            }
             LoadPointerRcx(charge);
             Emit(0x48, 0x01, 0x0D); DataReference(PeWriter.GcBudget);
             Emit(0x48, 0x83, 0xC0, 0x10); // return payload, not allocation header
@@ -5352,6 +6026,12 @@ namespace STL.Compiler.Native
             Mark(heapCollect);
             BeginFrame(false);
             int link = NewSlot(); int changed = NewSlot();
+            int ticket = -1, before = -1;
+            if (gcState >= 0)
+            {
+                ticket = NewSlot(); before = NewSlot();
+                GcBeginSweep(ticket, before);
+            }
             var pass = new Label(); var candidate = new Label(); var frame = new Label(); var scan = new Label();
             var nextFrame = new Label(); var mark = new Label(); var advance = new Label(); var passEnd = new Label();
             var heapScan = new Label(); var owner = new Label(); var cell = new Label(); var nextCell = new Label(); var nextOwner = new Label();
@@ -5412,6 +6092,7 @@ namespace STL.Compiler.Native
             Emit(0x48, 0x89, 0x10);
             Emit(0x8B, 0x51, 0x08); // size only, not flags
             Emit(0x48, 0x29, 0x15); DataReference(PeWriter.GcLive);
+            if (gcState >= 0) { Emit(0x48, 0xFF, 0x0D); DataReference(gcState + Objects); }
             CallImport(PeWriter.FreeIat); Jump(sweep);
             Mark(keep);
             Emit(0x83, 0x61, 0x0C, 0xFE); // clear mark, preserve array flag
@@ -5419,6 +6100,7 @@ namespace STL.Compiler.Native
             Mark(done);
             Emit(0x31, 0xC0);
             Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcBudget);
+            if (gcState >= 0) GcFinishSweep(ticket, before);
             Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcLive);
             EndFrame(false);
         }
@@ -5666,6 +6348,60 @@ namespace STL.Compiler.Native
                 TransferFile(file, text, count, true);
             }
             CloseFile(file); LoadNumber(0);
+        }
+
+        private int pathError = -1;
+
+        public void PathOperation(string name, int source, int target, ForeignSignature create, ForeignSignature remove)
+        {
+            if (pathError < 0) pathError = ReserveData(new byte[4], 4);
+            if (name == "fsError")
+            {
+                Emit(0x8B, 0x05); DataReference(pathError);
+                PathNumber();
+                return;
+            }
+            int from = WidePath(source);
+            int to = target < 0 ? -1 : WidePath(target);
+            LoadPointerRcx(from);
+            bool query = false;
+            switch (name)
+            {
+                case "createDir":
+                    Emit(0x31, 0xD2); CallImport(create.IatOffset); break;
+                case "removeDir": CallImport(remove.IatOffset); break;
+                case "tryDeleteFile": CallImport(PeWriter.DeleteFileWIat); break;
+                case "tryCopyFile":
+                    LoadPointerRdx(to);
+                    Emit(0x41, 0xB8); Int32(1); // fail if destination exists
+                    CallImport(PeWriter.CopyFileWIat); break;
+                case "tryMovePath":
+                    LoadPointerRdx(to); CallImport(PeWriter.MoveFileWIat); break;
+                default:
+                    query = true; CallImport(PeWriter.GetFileAttributesWIat); break;
+            }
+            if (query) Emit(0x83, 0xF8, 0xFF); // INVALID_FILE_ATTRIBUTES
+            else Emit(0x85, 0xC0);
+            var success = new Label(); var done = new Label();
+            JumpCondition(0x85, success);
+            CallImport(PeWriter.GetLastErrorIat);
+            Emit(0x89, 0x05); DataReference(pathError);
+            Emit(0x31, 0xC0); Jump(done);
+            Mark(success);
+            Emit(0x31, 0xD2, 0x89, 0x15); DataReference(pathError);
+            if (!query || name == "existsPath") { Emit(0xB8); Int32(1); }
+            else if (name != "pathAttributes")
+            {
+                Emit(0xA9); Int32(STL.LIb.PathFunction.Mask(name));
+                Emit(0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0);
+                if (name == "pathKind") Emit(0xFF, 0xC0);
+            }
+            Mark(done); PathNumber();
+        }
+
+        private void PathNumber()
+        {
+            Emit(0x89, 0xC0, 0xF2, 0x48, 0x0F, 0x2A, 0xC0); // unsigned DWORD to Number
         }
 
         public void FileExists(int path)

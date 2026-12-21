@@ -1,0 +1,63 @@
+// Disjoint sets. Header holds component count. Vertex v uses slot v+1.
+// Roots store negative sizes, other slots store parent vertex IDs.
+// Union by size with path compression. Even queries may shorten paths.
+public function ufCreate(size) {
+    stlUfN = int64 size
+    if stlUfN < int64 0 { stlUfN = int64 0 }
+    stlUfNew = newNDArray(stlUfN + int64 1 int64 0)
+    stlUfNew[0] = stlUfN
+    while stlUfN > int64 0 {
+        stlUfNew[stlUfN] = int64 -1
+        stlUfN -= int64 1
+    }
+    return stlUfNew
+}
+
+public function ufCount(sets) {
+    return sets[0]
+}
+
+public function ufFind(sets vertex) {
+    stlUfV = int64 vertex
+    if stlUfV < int64 0 || stlUfV >= int64 len(sets) - int64 1 { return int64 -1 }
+    stlUfRoot = stlUfV
+    while sets[stlUfRoot + int64 1] >= int64 0 {
+        stlUfRoot = sets[stlUfRoot + int64 1]
+    }
+    while stlUfV != stlUfRoot {
+        stlUfNext = sets[stlUfV + int64 1]
+        sets[stlUfV + int64 1] = stlUfRoot
+        stlUfV = stlUfNext
+    }
+    return stlUfRoot
+}
+
+public function ufSize(sets vertex) {
+    stlUfLeader = ufFind(sets vertex)
+    if stlUfLeader < int64 0 { return int64 0 }
+    return int64 0 - sets[stlUfLeader + int64 1]
+}
+
+public function ufConnected(sets a b) {
+    stlUfFirst = ufFind(sets a)
+    if stlUfFirst < int64 0 { return uint1 0 }
+    if stlUfFirst == ufFind(sets b) { return uint1 1 }
+    return uint1 0
+}
+
+// Returns 1 only when two distinct components were merged.
+public function ufUnion(sets a b) {
+    stlUfA = ufFind(sets a) + int64 1
+    stlUfB = ufFind(sets b) + int64 1
+    if stlUfA == int64 0 || stlUfB == int64 0 { return uint1 0 }
+    if stlUfA == stlUfB { return uint1 0 }
+    if sets[stlUfA] > sets[stlUfB] {
+        stlUfSwap = stlUfA
+        stlUfA = stlUfB
+        stlUfB = stlUfSwap
+    }
+    sets[stlUfA] = sets[stlUfA] + sets[stlUfB]
+    sets[stlUfB] = stlUfA - int64 1
+    sets[0] = sets[0] - int64 1
+    return uint1 1
+}

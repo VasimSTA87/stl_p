@@ -6,6 +6,9 @@ machine words.
 
 ## Ownership
 
+These rules describe the owner thread. Patch 34 provides a separate
+[private heap for threadStart workers](STL-WORKER-MEMORY.md).
+
 All successful allocations made via memAlloc, memRealloc(0 n), memClone,
 structAlloc and arrayToMem are registered in a separate manual-heap list.
 The actual payload remains an ordinary CRT allocation at its original address,

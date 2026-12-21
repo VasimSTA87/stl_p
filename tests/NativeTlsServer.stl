@@ -1,0 +1,39 @@
+// Replace this sample thumbprint with a CurrentUser My certificate.
+cert = "0123456789ABCDEF0123456789ABCDEF01234567"
+if tlsServerReady(cert) {
+    listener = tcpOpen()
+    if listener != uint64 0 {
+        if tcpBind(listener ipv4(127 0 0 1) 0) {
+            if tcpListen(listener 1) {
+                writeln tcpLocalPort(listener)
+                peer = tcpAccept(listener)
+                if peer != uint64 0 {
+                    session = tlsAccept(peer cert)
+                    if session != uint64 0 {
+                        writeln tlsIsServer(session)
+                        writeln tlsProtocol(session)
+                        data = memAlloc(1)
+                        if data != uint64 0 {
+                            if tlsRead(session data 1) == int64 1 {
+                                writeln tlsWrite(session data 1)
+                            }
+                            memFree(data)
+                        }
+                        writeln tlsClose(session)
+                    } else {
+                        writeln tlsErrorDomain()
+                        writeln tlsError()
+                    }
+                }
+            }
+        }
+        tcpClose(listener)
+    }
+} else {
+    writeln "Certificate unavailable"
+    writeln tlsErrorDomain()
+    writeln tlsError()
+}
+writeln tlsCount()
+writeln tcpCount()
+writeln memLiveCount()

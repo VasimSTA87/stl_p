@@ -144,7 +144,9 @@
     <Compile Include="Editor\EditorSettings.cs" />
     <Compile Include="Editor\EditorTheme.cs" />
     <Compile Include="Editor\EditorChrome.cs" />
-    <Compile Include="Editor\EditorTabs.cs" />
+    <Compile Include="Editor\EditorTabs.cs">
+      <SubType>Component</SubType>
+    </Compile>
     <Compile Include="Editor\LocalizationService.cs" />
     <Compile Include="Editor\ProjectService.cs" />
     <Compile Include="Editor\SourceFileService.cs" />
@@ -163,6 +165,10 @@
     <Compile Include="Compiler\Native\NativeCompiler.cs" />
     <Compile Include="Compiler\Native\NativeCompiler.Closures.cs" />
     <Compile Include="Compiler\Native\X64Emitter.cs" />
+    <Compile Include="Compiler\Native\TlsRuntimeBlob.cs" />
+    <Compile Include="Compiler\Native\AsyncRuntimeBlob.cs" />
+    <Compile Include="Compiler\Native\WorkerMemoryBlob.cs" />
+    <Compile Include="Compiler\Native\SharedMemoryBlob.cs" />
     <Compile Include="Compiler\Native\PeWriter.cs" />
     <Compile Include="Expressions\ExplicitTypeExpression.cs" />
     <Compile Include="Expressions\LambdaExpression.cs" />

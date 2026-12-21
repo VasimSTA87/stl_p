@@ -1,0 +1,24 @@
+// Optional live TLS 1.2 request with Windows certificate validation.
+ip = tcpResolve4("example.com")
+writeln ip >= int64 0
+s = tcpOpen()
+writeln tcpConnect(s ip 443)
+t = tlsUpgrade(s "example.com")
+writeln t != uint64 0
+writeln tcpCount()
+writeln tlsCount()
+writeln tlsProtocol(t)
+writeln tlsSetTimeouts(t 10000 10000)
+a = newArray(uint8 71 uint8 69 uint8 84 uint8 32 uint8 47 uint8 32 uint8 72 uint8 84 uint8 84 uint8 80 uint8 47 uint8 49 uint8 46 uint8 49 uint8 13 uint8 10 uint8 72 uint8 111 uint8 115 uint8 116 uint8 58 uint8 32 uint8 101 uint8 120 uint8 97 uint8 109 uint8 112 uint8 108 uint8 101 uint8 46 uint8 99 uint8 111 uint8 109 uint8 13 uint8 10 uint8 67 uint8 111 uint8 110 uint8 110 uint8 101 uint8 99 uint8 116 uint8 105 uint8 111 uint8 110 uint8 58 uint8 32 uint8 99 uint8 108 uint8 111 uint8 115 uint8 101 uint8 13 uint8 10 uint8 13 uint8 10)
+p = arrayToMem(a)
+writeln tlsWrite(t p arrayByteSize(a)) == int64 56
+memFree(p)
+q = memAlloc(4096)
+n = tlsRead(t q 4096)
+writeln n > int64 0
+writeln memLoad8(q) == uint8 72
+writeln tlsPending(t) >= uint64 0
+memFree(q)
+tlsClose(t)
+writeln tlsCount()
+writeln memLiveCount()

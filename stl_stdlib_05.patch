@@ -1,0 +1,424 @@
+diff --git a/stdlib/stdlib_bitset_x64_smoke.stl b/stdlib/stdlib_bitset_x64_smoke.stl
+new file mode 100644
+index 0000000..8c37548
+--- /dev/null
++++ b/stdlib/stdlib_bitset_x64_smoke.stl
+@@ -0,0 +1,15 @@
++// Native x64. Requires package 02.
++import stl stlbitset
++import stl stlbitsetx64
++
++stlTestBits = bitSetCreate(130)
++stlTestPos = 0
++while stlTestPos < 130 {
++    bitSetAdd(stlTestBits stlTestPos)
++    stlTestPos += 3
++}
++if bitSetCountX64(stlTestBits) == uint64 44 {
++    writeln "PASS STL bitset x64"
++} else {
++    writeln "FAIL STL bitset x64"
++}
+diff --git a/stdlib/stdlib_structures_smoke.stl b/stdlib/stdlib_structures_smoke.stl
+new file mode 100644
+index 0000000..cdc7e1e
+--- /dev/null
++++ b/stdlib/stdlib_structures_smoke.stl
+@@ -0,0 +1,91 @@
++// Expected output: PASS STL structures. Requires package 02.
++import stl stldeque
++import stl stlminheap
++import stl stlbitset
++
++function checkDeque() {
++    stlQ = dequeCreate(3)
++    if dequePushBack(dequeCreate(0) 1) { return 1 }
++    if !dequePushBack(stlQ 10) { return 2 }
++    dequePushBack(stlQ 20)
++    dequePushBack(stlQ 30)
++    if dequePushFront(stlQ 40) { return 3 }
++    if dequePopFront(stlQ) != int64 10 { return 4 }
++    dequePushBack(stlQ 40)
++    if dequeAt(stlQ 2) != int64 40 { return 5 }
++    if dequePopBack(stlQ) != int64 40 { return 6 }
++    dequePushFront(stlQ int64 -3)
++    if dequeFront(stlQ) != int64 -3 { return 7 }
++    if dequeBack(stlQ) != int64 30 { return 8 }
++    dequeClear(stlQ)
++    if dequeSize(stlQ) != int64 0 { return 9 }
++    dequePushFront(stlQ int64 9007199254740993)
++    if dequePopBack(stlQ) != int64 9007199254740993 { return 10 }
++    if dequePopFront(stlQ) != int64 0 { return 11 }
++    return 0
++}
++
++function checkMinHeap() {
++    stlH = minHeapCreate(6)
++    minHeapPush(stlH 7)
++    minHeapPush(stlH 3)
++    minHeapPush(stlH int64 -2)
++    minHeapPush(stlH 0)
++    minHeapPush(stlH 3)
++    minHeapPush(stlH 1)
++    if minHeapPush(stlH 9) { return 20 }
++    if minHeapPeek(stlH) != int64 -2 { return 21 }
++    if minHeapPop(stlH) != int64 -2 { return 22 }
++    if minHeapPop(stlH) != int64 0 { return 23 }
++    if minHeapPop(stlH) != int64 1 { return 24 }
++    if minHeapPop(stlH) != int64 3 { return 25 }
++    if minHeapPop(stlH) != int64 3 { return 26 }
++    if minHeapPop(stlH) != int64 7 { return 27 }
++    if minHeapSize(stlH) != int64 0 { return 28 }
++    if minHeapPop(stlH) != int64 0 { return 29 }
++    minHeapPush(stlH 42)
++    minHeapClear(stlH)
++    if minHeapSize(stlH) != int64 0 { return 30 }
++    return 0
++}
++
++function checkBitSet() {
++    stlA = bitSetCreate(65)
++    stlB = bitSetCreate(65)
++    bitSetAdd(stlA 0)
++    bitSetAdd(stlA 63)
++    bitSetAdd(stlA 64)
++    if bitSetAdd(stlA 65) { return 40 }
++    if bitSetRemove(stlA int64 -1) { return 41 }
++    if bitSetCount(stlA) != uint64 3 { return 42 }
++    bitSetAdd(stlB 63)
++    bitSetAdd(stlB 12)
++    if bitSetUnion(stlA bitSetCreate(64)) { return 43 }
++    bitSetUnion(stlA stlB)
++    if bitSetCount(stlA) != uint64 4 { return 44 }
++    bitSetSubtract(stlA stlB)
++    if bitSetHas(stlA 63) { return 45 }
++    if !bitSetHas(stlA 64) { return 46 }
++    bitSetToggle(stlA 12)
++    bitSetIntersect(stlA stlB)
++    if bitSetCount(stlA) != uint64 1 { return 47 }
++    bitSetXor(stlA stlB)
++    if !bitSetHas(stlA 63) { return 48 }
++    bitSetRemove(stlA 63)
++    if bitSetCount(stlA) != uint64 0 { return 49 }
++    bitSetClear(stlB)
++    if bitSetCount(stlB) != uint64 0 { return 50 }
++    if bitSetHas(bitSetCreate(0) 0) { return 51 }
++    return 0
++}
++
++stlQStatus = checkDeque()
++stlHStatus = checkMinHeap()
++stlBStatus = checkBitSet()
++if stlQStatus + stlHStatus + stlBStatus == 0 {
++    writeln "PASS STL structures"
++} else {
++    writeln stlQStatus
++    writeln stlHStatus
++    writeln stlBStatus
++}
+diff --git a/stdlib/stlbitset.stl b/stdlib/stlbitset.stl
+new file mode 100644
+index 0000000..6eee290
+--- /dev/null
++++ b/stdlib/stlbitset.stl
+@@ -0,0 +1,117 @@
++// Packed set of indexes [0,size). Slot 0 stores size, then 64 bits per word.
++// Updates mutate the first argument. Invalid indexes or different sizes
++// return 0 without writing. A successful update returns 1 even if unchanged.
++import stl stlbits
++
++public function bitSetCreate(size) {
++    stlSetSize = int64 size
++    if stlSetSize < int64 0 { stlSetSize = int64 0 }
++    stlSetWords = (uint64 stlSetSize + uint64 63) >> uint64 6
++    stlSetNew = newNDArray(stlSetWords + uint64 1 uint64 0)
++    stlSetNew[0] = uint64 stlSetSize
++    return stlSetNew
++}
++
++public function bitSetSize(items) {
++    return items[0]
++}
++
++public function bitSetHas(items index) {
++    if int64 index < int64 0 { return uint1 0 }
++    stlSetIndex = uint64 index
++    if stlSetIndex >= items[0] { return uint1 0 }
++    stlSetSlot = (stlSetIndex >> uint64 6) + uint64 1
++    return bitsTest(items[stlSetSlot] stlSetIndex & uint64 63)
++}
++
++public function bitSetAdd(items index) {
++    if int64 index < int64 0 { return uint1 0 }
++    stlSetIndex = uint64 index
++    if stlSetIndex >= items[0] { return uint1 0 }
++    stlSetSlot = (stlSetIndex >> uint64 6) + uint64 1
++    items[stlSetSlot] = bitsSet(items[stlSetSlot] stlSetIndex & uint64 63)
++    return uint1 1
++}
++
++public function bitSetRemove(items index) {
++    if int64 index < int64 0 { return uint1 0 }
++    stlSetIndex = uint64 index
++    if stlSetIndex >= items[0] { return uint1 0 }
++    stlSetSlot = (stlSetIndex >> uint64 6) + uint64 1
++    items[stlSetSlot] = bitsClear(items[stlSetSlot] stlSetIndex & uint64 63)
++    return uint1 1
++}
++
++public function bitSetToggle(items index) {
++    if int64 index < int64 0 { return uint1 0 }
++    stlSetIndex = uint64 index
++    if stlSetIndex >= items[0] { return uint1 0 }
++    stlSetSlot = (stlSetIndex >> uint64 6) + uint64 1
++    items[stlSetSlot] = bitsToggle(items[stlSetSlot] stlSetIndex & uint64 63)
++    return uint1 1
++}
++
++public function bitSetClear(left) {
++    stlSetI = 1
++    stlSetEnd = len(left)
++    while stlSetI < stlSetEnd {
++        left[stlSetI] = uint64 0
++        stlSetI++
++    }
++    return uint1 1
++}
++
++public function bitSetUnion(left right) {
++    if left[0] != right[0] { return uint1 0 }
++    stlSetI = 1
++    stlSetEnd = len(left)
++    while stlSetI < stlSetEnd {
++        left[stlSetI] = left[stlSetI] | right[stlSetI]
++        stlSetI++
++    }
++    return uint1 1
++}
++
++public function bitSetIntersect(left right) {
++    if left[0] != right[0] { return uint1 0 }
++    stlSetI = 1
++    stlSetEnd = len(left)
++    while stlSetI < stlSetEnd {
++        left[stlSetI] = left[stlSetI] & right[stlSetI]
++        stlSetI++
++    }
++    return uint1 1
++}
++
++public function bitSetSubtract(left right) {
++    if left[0] != right[0] { return uint1 0 }
++    stlSetI = 1
++    stlSetEnd = len(left)
++    while stlSetI < stlSetEnd {
++        left[stlSetI] = left[stlSetI] & bnot(right[stlSetI])
++        stlSetI++
++    }
++    return uint1 1
++}
++
++public function bitSetXor(left right) {
++    if left[0] != right[0] { return uint1 0 }
++    stlSetI = 1
++    stlSetEnd = len(left)
++    while stlSetI < stlSetEnd {
++        left[stlSetI] = left[stlSetI] ^ right[stlSetI]
++        stlSetI++
++    }
++    return uint1 1
++}
++
++public function bitSetCount(items) {
++    stlSetTotal = uint64 0
++    stlSetCursor = 1
++    stlSetLimit = len(items)
++    while stlSetCursor < stlSetLimit {
++        stlSetTotal += bitsPopCount(items[stlSetCursor])
++        stlSetCursor++
++    }
++    return stlSetTotal
++}
+diff --git a/stdlib/stlbitsetx64.stl b/stdlib/stlbitsetx64.stl
+new file mode 100644
+index 0000000..1ff3d15
+--- /dev/null
++++ b/stdlib/stlbitsetx64.stl
+@@ -0,0 +1,13 @@
++// Native x64 only. The register implementation comes from package 02.
++import stl stlbitsx64
++
++public function bitSetCountX64(items) {
++    stlSetTotal = uint64 0
++    stlSetCursor = 1
++    stlSetLimit = len(items)
++    while stlSetCursor < stlSetLimit {
++        stlSetTotal += bitsX64PopCount(items[stlSetCursor])
++        stlSetCursor++
++    }
++    return stlSetTotal
++}
+diff --git a/stdlib/stldeque.stl b/stdlib/stldeque.stl
+new file mode 100644
+index 0000000..92e7886
+--- /dev/null
++++ b/stdlib/stldeque.stl
+@@ -0,0 +1,81 @@
++// Bounded int64 ring. Slots 0 and 1 hold size and head, then payload.
++// FIFO: push back, pop front. Stack: push back, pop back.
++// Push returns 0 if full. Empty reads and pops return 0, so check size
++// first when zero is a valid value. Capacity zero is always full and empty.
++public function dequeCreate(capacity) {
++    stlDQCapacity = int64 capacity
++    if stlDQCapacity < int64 0 { stlDQCapacity = int64 0 }
++    return newNDArray(stlDQCapacity + int64 2 int64 0)
++}
++
++public function dequeSize(items) {
++    return items[0]
++}
++
++public function dequeCapacity(items) {
++    return int64 len(items) - int64 2
++}
++
++public function dequeClear(items) {
++    items[0] = int64 0
++    items[1] = int64 0
++    return items
++}
++
++public function dequePushBack(items value) {
++    stlDQMax = dequeCapacity(items)
++    if items[0] >= stlDQMax { return uint1 0 }
++    stlDQTail = items[1] + items[0]
++    if stlDQTail >= stlDQMax { stlDQTail -= stlDQMax }
++    items[stlDQTail + int64 2] = int64 value
++    items[0] = items[0] + int64 1
++    return uint1 1
++}
++
++public function dequePushFront(items value) {
++    stlDQBound = dequeCapacity(items)
++    if items[0] >= stlDQBound { return uint1 0 }
++    stlDQNewHead = items[1]
++    if stlDQNewHead == int64 0 { stlDQNewHead = stlDQBound }
++    stlDQNewHead -= int64 1
++    items[stlDQNewHead + int64 2] = int64 value
++    items[1] = stlDQNewHead
++    items[0] = items[0] + int64 1
++    return uint1 1
++}
++
++// Logical zero-based index from the front. Invalid indexes return zero.
++public function dequeAt(items index) {
++    stlDQOffset = int64 index
++    if stlDQOffset < int64 0 { return int64 0 }
++    if stlDQOffset >= items[0] { return int64 0 }
++    stlDQSlot = items[1] + stlDQOffset
++    stlDQLimit = dequeCapacity(items)
++    if stlDQSlot >= stlDQLimit { stlDQSlot -= stlDQLimit }
++    return items[stlDQSlot + int64 2]
++}
++
++public function dequeFront(items) {
++    return dequeAt(items int64 0)
++}
++
++public function dequeBack(items) {
++    return dequeAt(items items[0] - int64 1)
++}
++
++public function dequePopFront(items) {
++    if items[0] == int64 0 { return int64 0 }
++    stlDQFirst = dequeFront(items)
++    stlDQNext = items[1] + int64 1
++    if stlDQNext == dequeCapacity(items) { stlDQNext = int64 0 }
++    items[1] = stlDQNext
++    items[0] = items[0] - int64 1
++    return stlDQFirst
++}
++
++public function dequePopBack(items) {
++    if items[0] == int64 0 { return int64 0 }
++    stlDQLast = dequeBack(items)
++    items[0] = items[0] - int64 1
++    return stlDQLast
++}
+diff --git a/stdlib/stlminheap.stl b/stdlib/stlminheap.stl
+new file mode 100644
+index 0000000..4aa0336
+--- /dev/null
++++ b/stdlib/stlminheap.stl
+@@ -0,0 +1,71 @@
++// Bounded int64 minimum priority queue. Slot 0 stores the count.
++// Push returns 0 if full. Check size before peek/pop to distinguish
++// an empty heap from a stored zero. Negative capacities become zero.
++public function minHeapCreate(capacity) {
++    stlHeapCap = int64 capacity
++    if stlHeapCap < int64 0 { stlHeapCap = int64 0 }
++    return newNDArray(stlHeapCap + int64 1 int64 0)
++}
++
++public function minHeapSize(items) {
++    return items[0]
++}
++
++public function minHeapCapacity(items) {
++    return int64 len(items) - int64 1
++}
++
++public function minHeapClear(items) {
++    items[0] = int64 0
++    return items
++}
++
++public function minHeapPeek(items) {
++    if items[0] == int64 0 { return int64 0 }
++    return items[1]
++}
++
++public function minHeapPush(items value) {
++    if items[0] >= minHeapCapacity(items) { return uint1 0 }
++    stlHeapValue = int64 value
++    stlHeapHole = items[0] + int64 1
++    items[0] = stlHeapHole
++    while stlHeapHole > int64 1 {
++        stlHeapParent = stlHeapHole / int64 2
++        if items[stlHeapParent] <= stlHeapValue {
++            items[stlHeapHole] = stlHeapValue
++            return uint1 1
++        }
++        items[stlHeapHole] = items[stlHeapParent]
++        stlHeapHole = stlHeapParent
++    }
++    items[stlHeapHole] = stlHeapValue
++    return uint1 1
++}
++
++public function minHeapPop(items) {
++    stlHeapEnd = items[0]
++    if stlHeapEnd == int64 0 { return int64 0 }
++    stlHeapMin = items[1]
++    stlHeapLast = items[stlHeapEnd]
++    stlHeapEnd -= int64 1
++    items[0] = stlHeapEnd
++    if stlHeapEnd == int64 0 { return stlHeapMin }
++    stlHeapPos = int64 1
++    while stlHeapPos * int64 2 <= stlHeapEnd {
++        stlHeapChild = stlHeapPos * int64 2
++        if stlHeapChild < stlHeapEnd {
++            if items[stlHeapChild + int64 1] < items[stlHeapChild] {
++                stlHeapChild += int64 1
++            }
++        }
++        if items[stlHeapChild] >= stlHeapLast {
++            items[stlHeapPos] = stlHeapLast
++            return stlHeapMin
++        }
++        items[stlHeapPos] = items[stlHeapChild]
++        stlHeapPos = stlHeapChild
++    }
++    items[stlHeapPos] = stlHeapLast
++    return stlHeapMin
++}

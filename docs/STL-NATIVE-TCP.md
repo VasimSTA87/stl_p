@@ -4,7 +4,7 @@ Apply after patch 20. The native Windows x64 compiler imports Winsock 2.2
 directly from the system ws2_32.dll; no additional STL networking DLL is
 required. The intrinsics are Native-only (including the pure IPv4 helper)
 and are not emulated by the interpreter. Sockets initially use blocking
-IPv4/TCP and belong to the main/owner thread. Patch 22 adds
+IPv4/TCP and belong to the creating scope. Patch 22 adds
 [nonblocking readiness and IPv4 name resolution](STL-NATIVE-TCP-READY.md).
 Patch 23 adds [UDP and mixed TCP/UDP readiness](STL-NATIVE-UDP.md).
 Patch 24 adds [IPv6 and dual-stack sockets](STL-NATIVE-IPV6.md); the generic
@@ -79,14 +79,16 @@ not replace validation of application-level messages received from a peer.
   or block the GUI event loop on network I/O.
 - No worker may access or modify a buffer during socket I/O. The compiler
   cannot establish shared raw-pointer ownership; enforce that in the caller.
-  Workers cannot call these intrinsics, including via user functions.
+  Patch 33 adds [worker-local sockets and buffers](STL-NATIVE-THREAD-NETWORK.md).
 
 ## Lifetime and implementation
 
 WSAStartup(0x0202, WSADATA*) runs once when a program uses socket APIs.
 The opaque token is neither an operating-system SOCKET nor a pointer.
-Since patch 25, the high three bits of a TCP or UDP token are 110 with
-a unique low-61-bit sequence; HTTPS request tokens have high bits 111.
+Since patch 28, the high four bits of a synchronous TCP/UDP token are
+1100 with a unique low-60-bit sequence. IOCP socket tokens use 11010
+and IOCP operation tokens 11011. HTTPS tokens use 1110 and raw TLS
+tokens use 1111.
 Synchronization tokens have high two bits 10 and thread tokens have the high bit clear.
 The 64 records are shared with UDP from patch 23 and are reused, but
 their tokens never are. TCP calls reject UDP tokens and vice versa. Zero and foreign or
@@ -95,12 +97,15 @@ does not consume a record; failed close retains it.
 
 The Win64 SOCKET is a full machine word, and INVALID_SOCKET is all ones,
 not zero. The emitter never converts it to binary64 or returns it directly.
-WSASocketW requests a non-inheritable, non-overlapped socket using the
+Since patch 27, WSASocketW requests WSA_FLAG_OVERLAPPED to make socket
+timeouts effective; ordinary send/recv still block unless explicitly
+switched to nonblocking mode. WSASocketW requests a non-inheritable socket using the
 Windows 7 SP1-or-later flag. Win64 shadow space and fifth/sixth arguments
 are handled directly. On normal program exit, unjoined workers are joined,
 remaining synchronization objects and sockets are closed, and WSACleanup
 runs once. Fatal errors terminate the process; normal cleanup is not a
-guarantee after process termination.
+guarantee after process termination. Connected socket ownership can be
+transferred to IOCP using netAsyncAttach (see STL-NATIVE-ASYNC.md).
 
 ## Local example
 

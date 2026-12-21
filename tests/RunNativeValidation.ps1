@@ -77,6 +77,8 @@ try {
     $results += Invoke-Suite 'native-ipv6' (Join-Path $PSScriptRoot 'NativeIpv6Smoke.ps1') ''
     $results += Invoke-Suite 'native-https' (Join-Path $PSScriptRoot 'NativeHttpsSmoke.ps1') ''
     $results += Invoke-Suite 'native-multicast' (Join-Path $PSScriptRoot 'NativeMulticastSmoke.ps1') ''
+    $results += Invoke-Suite 'native-tls' (Join-Path $PSScriptRoot 'NativeTlsSmoke.ps1') ''
+    $results += Invoke-Suite 'native-async' (Join-Path $PSScriptRoot 'NativeAsyncSmoke.ps1') ''
     if ($AggregateFixture) {
         $fixture = (Resolve-Path -LiteralPath $AggregateFixture).Path
         $results += Invoke-Suite 'aggregate-abi' (Join-Path $PSScriptRoot 'NativeAggregateABISmoke.ps1') (' -FixtureDll "' + $fixture + '"')

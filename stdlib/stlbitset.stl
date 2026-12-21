@@ -1,0 +1,117 @@
+// Packed set of indexes [0,size). Slot 0 stores size, then 64 bits per word.
+// Updates mutate the first argument. Invalid indexes or different sizes
+// return 0 without writing. A successful update returns 1 even if unchanged.
+import stl stlbits
+
+public function bitSetCreate(size) {
+    stlSetSize = int64 size
+    if stlSetSize < int64 0 { stlSetSize = int64 0 }
+    stlSetWords = (uint64 stlSetSize + uint64 63) >> uint64 6
+    stlSetNew = newNDArray(stlSetWords + uint64 1 uint64 0)
+    stlSetNew[0] = uint64 stlSetSize
+    return stlSetNew
+}
+
+public function bitSetSize(items) {
+    return items[0]
+}
+
+public function bitSetHas(items index) {
+    if int64 index < int64 0 { return uint1 0 }
+    stlSetIndex = uint64 index
+    if stlSetIndex >= items[0] { return uint1 0 }
+    stlSetSlot = (stlSetIndex >> uint64 6) + uint64 1
+    return bitsTest(items[stlSetSlot] stlSetIndex & uint64 63)
+}
+
+public function bitSetAdd(items index) {
+    if int64 index < int64 0 { return uint1 0 }
+    stlSetIndex = uint64 index
+    if stlSetIndex >= items[0] { return uint1 0 }
+    stlSetSlot = (stlSetIndex >> uint64 6) + uint64 1
+    items[stlSetSlot] = bitsSet(items[stlSetSlot] stlSetIndex & uint64 63)
+    return uint1 1
+}
+
+public function bitSetRemove(items index) {
+    if int64 index < int64 0 { return uint1 0 }
+    stlSetIndex = uint64 index
+    if stlSetIndex >= items[0] { return uint1 0 }
+    stlSetSlot = (stlSetIndex >> uint64 6) + uint64 1
+    items[stlSetSlot] = bitsClear(items[stlSetSlot] stlSetIndex & uint64 63)
+    return uint1 1
+}
+
+public function bitSetToggle(items index) {
+    if int64 index < int64 0 { return uint1 0 }
+    stlSetIndex = uint64 index
+    if stlSetIndex >= items[0] { return uint1 0 }
+    stlSetSlot = (stlSetIndex >> uint64 6) + uint64 1
+    items[stlSetSlot] = bitsToggle(items[stlSetSlot] stlSetIndex & uint64 63)
+    return uint1 1
+}
+
+public function bitSetClear(left) {
+    stlSetI = 1
+    stlSetEnd = len(left)
+    while stlSetI < stlSetEnd {
+        left[stlSetI] = uint64 0
+        stlSetI++
+    }
+    return uint1 1
+}
+
+public function bitSetUnion(left right) {
+    if left[0] != right[0] { return uint1 0 }
+    stlSetI = 1
+    stlSetEnd = len(left)
+    while stlSetI < stlSetEnd {
+        left[stlSetI] = left[stlSetI] | right[stlSetI]
+        stlSetI++
+    }
+    return uint1 1
+}
+
+public function bitSetIntersect(left right) {
+    if left[0] != right[0] { return uint1 0 }
+    stlSetI = 1
+    stlSetEnd = len(left)
+    while stlSetI < stlSetEnd {
+        left[stlSetI] = left[stlSetI] & right[stlSetI]
+        stlSetI++
+    }
+    return uint1 1
+}
+
+public function bitSetSubtract(left right) {
+    if left[0] != right[0] { return uint1 0 }
+    stlSetI = 1
+    stlSetEnd = len(left)
+    while stlSetI < stlSetEnd {
+        left[stlSetI] = left[stlSetI] & bnot(right[stlSetI])
+        stlSetI++
+    }
+    return uint1 1
+}
+
+public function bitSetXor(left right) {
+    if left[0] != right[0] { return uint1 0 }
+    stlSetI = 1
+    stlSetEnd = len(left)
+    while stlSetI < stlSetEnd {
+        left[stlSetI] = left[stlSetI] ^ right[stlSetI]
+        stlSetI++
+    }
+    return uint1 1
+}
+
+public function bitSetCount(items) {
+    stlSetTotal = uint64 0
+    stlSetCursor = 1
+    stlSetLimit = len(items)
+    while stlSetCursor < stlSetLimit {
+        stlSetTotal += bitsPopCount(items[stlSetCursor])
+        stlSetCursor++
+    }
+    return stlSetTotal
+}

@@ -1,0 +1,22 @@
+// No peer data: cancellation must produce a completion before release.
+ip = ipv4(127 0 0 1)
+l = tcpOpen()
+tcpBind(l ip 0)
+tcpListen(l 2)
+c = tcpOpen()
+tcpConnect(c ip tcpLocalPort(l))
+p = tcpAccept(l)
+a = netAsyncAttach(p)
+r = netAsyncRecv(a 16)
+writeln r != uint64 0
+writeln netAsyncCancel(r)
+writeln netAsyncWait(5000) == r
+writeln netAsyncStatus(r)
+writeln netAsyncOpError(r) == uint32 995
+writeln netAsyncRelease(r)
+writeln netAsyncRecv(a 1) == uint64 0
+writeln netAsyncClose(a)
+tcpClose(c)
+tcpClose(l)
+writeln netAsyncOpCount()
+writeln netAsyncCount()

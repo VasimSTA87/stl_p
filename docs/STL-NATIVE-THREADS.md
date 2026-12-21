@@ -37,6 +37,42 @@ termination, cancellation, priority or affinity API is provided.
 Use an atomic shared flag and join for cooperative stopping. A worker
 waiting forever can prevent both join and normal shutdown.
 
+## Group waits and retained results (patch 38)
+
+Only the owner may use these functions. Each group covers all outstanding
+threadStart tokens, including finished workers that have not been joined.
+
+| Call | Result |
+|---|---|
+| threadWaitAny(ms) | uint64 token of a finished worker, 0 on timeout or empty group |
+| threadReadyAny() | Same as threadWaitAny(0) |
+| threadWaitAll(ms) | uint1, 1 if all finished or the group is empty, 0 on timeout |
+| threadReadyAll() | Same as threadWaitAll(0) |
+| threadResult(token) | Wait indefinitely and read the full uint64 result, retaining the token |
+
+The timeout is a uint32 in milliseconds. 4294967295 waits indefinitely.
+A nonempty group uses one WaitForMultipleObjects call. If multiple workers
+are ready, the lowest occupied ready slot wins. Slot reuse means this is
+not a chronological ordering. Waits and result reads leave GC requests
+pending. Join each winner before asking for another, or the same token can
+win repeatedly. Only join and joinAll consume tokens.
+
+```stl
+function twice(x) {
+    return x + x
+}
+threadStart("twice" 21)
+threadStart("twice" 10)
+while threadCount() > uint64 0 {
+    t = threadWaitAny(4294967295)
+    writeln threadJoin(t)
+}
+```
+
+The two lines contain 42 and 20 in either order. A repeated threadResult
+read copies the same integer. If it represents a shared block, the read
+does not increase its reference count.
+
 ## Worker subset and exact results
 
 A worker must be a user function with 0–4 parameters, matching the number
@@ -49,6 +85,10 @@ local-variable, branch and numeric rules.
 
 Workers may use:
 
+- Since patch 36, [GC requests and progress queries](STL-GC-CONTROL.md).
+- Since patch 35, [shared byte blocks](STL-SHARED-MEMORY.md) with independent handles, slices and synchronized operations.
+- Since patch 34, [checked worker memory](STL-WORKER-MEMORY.md) with automatic cleanup.
+- Since patch 33, [private TCP and UDP sockets](STL-NATIVE-THREAD-NETWORK.md), polling and numeric endpoints.
 - Local numeric assignments, arithmetic, comparisons, integer conversions,
   branches, loops, break, continue and return.
 - The fixed-width atomic and bit operations of patch 18.
@@ -57,10 +97,18 @@ Workers may use:
   mutexRelease, clockTicks/clockFrequency. Object creation/closure/counting
   remain owner-only; see [synchronization](STL-NATIVE-SYNC.md).
 
-They may not call other user functions (including recursive calls), raw
-non-atomic memory intrinsics, register/machine blocks, arbitrary DLLs,
+Patch 37 allows calls to other user functions from threadStart workers.
+The compiler checks every reachable helper against the same restrictions
+and emits separate worker code for helper calls. Direct and indirect
+recursion are rejected. Each helper using private memory or networking
+owns its own resources for that invocation. Do not pass private pointers
+or socket tokens between frames. Use shared handles for shared buffers.
+Workers can read gcEnabled() and request collection. Only the owner can
+change automatic GC. parallelPair and parallelMap retain their original rules.
+
+Workers may not use register/machine blocks, arbitrary DLLs,
 console/file/GUI I/O, constructors, structure helpers, array/string
-operations, GC, the manual allocator or thread lifecycle operations.
+operations, direct garbage collection, the owner allocator or thread lifecycle operations.
 
 This conservative whitelist keeps worker frames off the global GC root
 registry. It does not make GC or the manual allocation registry thread-safe.

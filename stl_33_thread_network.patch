@@ -1,0 +1,1120 @@
+diff --git a/ROADMAP.md b/ROADMAP.md
+index 607202f..aa35e0f 100644
+--- a/ROADMAP.md
++++ b/ROADMAP.md
+@@ -198,3 +198,10 @@
+   строку дії та отримання серверних облікових даних без експорту ключа.
+ - [Приклад і перевірка](docs/STL-NATIVE-TLS-SERVER.md). Реальний обмін
+   на Windows ще слід перевірити. Далі — доступ до мережі з потоків користувача.
++
++### 0.3 — патч 33. Мережа в робочих потоках
++- Додано ізольовані TCP/UDP-сокети, числові адреси IPv4/IPv6, multicast
++  і перевірку готовності сокетів у функціях threadStart.
++- [Буфер потоку й правила володіння](docs/STL-NATIVE-THREAD-NETWORK.md).
++  DNS, TLS, HTTPS та черга IOCP залишаються в головному потоці.
++- Додано локальні тести. Потрібна перевірка скомпільованих програм на Windows x64.
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 6469a65..93fc926 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -2620,9 +2620,91 @@ namespace STL.Compiler.Native
+             RaxToValue();
+         }
+ 
++        // Private scope of a network worker. R15 is nonvolatile in the Win64 ABI.
++        // Only numeric, rootless worker functions and their private socket
++        // helpers use this register. No arbitrary callbacks can run here.
++        private const int WorkerData = TcpHeaderSize + TcpCapacity * TcpSlotSize;
++        private const int WorkerBytes = 65536;
++        private int savedNetworkRegister;
++        private bool workerNet;
++
++        public void BeginWorkerNetwork(ForeignSignature alloc)
++        {
++            if (!nativeThreadFrame || workerNet) throw new InvalidOperationException();
++            workerNet = true;
++            savedNetworkRegister = NewVariableSlot();
++            Emit(0x4C, 0x89, 0xBC, 0x24); Int32(savedNetworkRegister);
++            Emit(0x31, 0xC9, 0xBA); Int32(WorkerData + WorkerBytes);
++            Emit(0x41, 0xB8); Int32(0x3000); // MEM_COMMIT | MEM_RESERVE
++            Emit(0x41, 0xB9); Int32(4); // PAGE_READWRITE
++            CallImport(alloc.IatOffset);
++            CheckRaxNonzero("thread: network allocation failed");
++            Emit(0x49, 0x89, 0xC7); // r15 = zeroed registry
++        }
++
++        public void EndWorkerNetwork(ForeignSignature free)
++        {
++            int result = NewSlot(); StoreSlot(result);
++            Emit(0x31, 0xC9); CallRaw(workerCloseAll);
++            Emit(0x4C, 0x89, 0xF9, 0x31, 0xD2, 0x41, 0xB8); Int32(0x8000);
++            CallImport(free.IatOffset);
++            Emit(0x85, 0xC0); RuntimeCheck(0x85, "thread: network release failed");
++            Emit(0x4C, 0x8B, 0xBC, 0x24); Int32(savedNetworkRegister);
++            LoadSlot(result);
++            workerNet = false;
++        }
++
++        public void WorkerNetworkBuffer(bool capacity)
++        {
++            if (!workerNet) throw new CompilerException("Native: threadNetBuffer and threadNetCapacity require a threadStart worker.", 0);
++            if (capacity) LoadInteger(WorkerBytes);
++            else { Emit(0x49, 0x8D, 0x87); Int32(WorkerData); RaxToValue(); }
++        }
++
++        private void CheckNetworkRange(int address)
++        {
++            if (!workerNet) { MachineMemoryCheck(address, false); return; }
++            // XMM0 contains length. Check unsigned offset first, then remaining
++            // bytes, so neither ptr+len nor the caller's address can wrap.
++            ValueToRax();
++            LoadPointerRcx(address);
++            Emit(0x49, 0x8D, 0x97); Int32(WorkerData); // rdx = buffer
++            Emit(0x48, 0x29, 0xD1, 0xBA); Int32(WorkerBytes);
++            Emit(0x48, 0x39, 0xD1);
++            RuntimeCheck(0x82, "thread: expected an address inside threadNetBuffer");
++            Emit(0x48, 0x29, 0xCA, 0x48, 0x39, 0xD0);
++            RuntimeCheck(0x86, "thread: range exceeds threadNetBuffer");
++            LoadSlot(address);
++        }
++
++        private void SocketTableStart()
++        {
++            if (workerNet) Emit(0x49, 0x8D, 0x47, TcpHeaderSize);
++            else { Emit(0x48, 0x8D, 0x05); DataReference(TcpRegistry() + TcpHeaderSize); }
++        }
++
++        private void SocketCountChange(int offset, bool increment)
++        {
++            if (workerNet) Emit(0x49, 0xFF, increment ? (byte)0x47 : (byte)0x4F, (byte)offset);
++            else
++            {
++                Emit(0x48, 0xFF, increment ? (byte)0x05 : (byte)0x0D);
++                DataReference(TcpRegistry() + offset);
++            }
++        }
++
++        private readonly Label workerFind = new Label(), workerCloseSlot = new Label(),
++            workerCloseAll = new Label(), workerPoll = new Label();
++
++        private void ClearWorkerSocketError()
++        {
++            Emit(0x31, 0xD2, 0x41, 0x89, 0x57, 0x10);
++        }
++
+         private void TcpClearError()
+         {
+             // Preserve RAX (socket/byte count from the previous call).
++            if (workerNet) { ClearWorkerSocketError(); return; }
+             Emit(0x31, 0xD2, 0x89, 0x15); DataReference(TcpRegistry() + 16);
+         }
+ 
+@@ -2630,7 +2712,8 @@ namespace STL.Compiler.Native
+         {
+             // Must be the next imported call after the failed Winsock call.
+             CallImport(error.IatOffset);
+-            Emit(0x89, 0x05); DataReference(TcpRegistry() + 16);
++            if (workerNet) Emit(0x41, 0x89, 0x47, 0x10);
++            else { Emit(0x89, 0x05); DataReference(TcpRegistry() + 16); }
+         }
+ 
+         private void TcpBoolResult(ForeignSignature error)
+@@ -2644,7 +2727,7 @@ namespace STL.Compiler.Native
+ 
+         private int TcpFreeSlot()
+         {
+-            Emit(0x48, 0x8D, 0x05); DataReference(TcpRegistry() + TcpHeaderSize);
++            SocketTableStart();
+             Emit(0xBA); Int32(TcpCapacity);
+             var scan = new Label(); var found = new Label();
+             Mark(scan);
+@@ -2671,15 +2754,15 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0x89, 0x51, 0x20); // family DWORD + zero padding
+             for (int offset = 40; offset < TcpSlotSize; offset += 8)
+             { Emit(0x48, 0xC7, 0x41, (byte)offset); Int32(0); }
+-            int registry = TcpRegistry();
+-            Emit(0x48, 0x8B, 0x05); DataReference(registry);
++            // One process-wide sequence prevents cross-thread and stale aliases.
++            Emit(0xB8); Int32(1);
++            Emit(0xF0, 0x48, 0x0F, 0xC1, 0x05); DataReference(TcpRegistry()); // lock xadd
+             Emit(0x48, 0xFF, 0xC0);
+             CompareRaxConstant(0x0FFFFFFFFFFFFFFFUL);
+             RuntimeCheck(0x86, "tcp: token space exhausted");
+-            Emit(0x48, 0x89, 0x05); DataReference(registry);
+             Emit(0x48, 0x0F, 0xBA, 0xE8, 0x3E, 0x48, 0x0F, 0xBA, 0xE8, 0x3F);
+             Emit(0x48, 0x89, 0x01);
+-            Emit(0x48, 0xFF, 0x05); DataReference(registry + (kind == 2 ? 24 : 8));
++            SocketCountChange(kind == 2 ? 24 : 8, true);
+             TcpClearError(); RaxToValue(); Jump(done);
+             Mark(failed); TcpSaveError(error); LoadInteger(0);
+             Mark(done);
+@@ -2689,8 +2772,8 @@ namespace STL.Compiler.Native
+         // lookup result (record pointer) is tested for nonzero.
+         private void LoadTcpSocket(int token, ForeignSignature owner, int kind = 1, int family = 0)
+         {
+-            CheckThreadOwner(owner);
+-            LoadPointerRcx(token); CallRaw(tcpFind);
++            if (!workerNet) CheckThreadOwner(owner);
++            LoadPointerRcx(token); CallRaw(workerNet ? workerFind : tcpFind);
+             CheckRaxNonzero("tcp: invalid or closed token");
+             if (kind != 0)
+             {
+@@ -2707,7 +2790,7 @@ namespace STL.Compiler.Native
+ 
+         public void MachineTcpOpen(ForeignSignature owner, ForeignSignature open, ForeignSignature error, int kind = 1, int family = 2)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             int context = TcpFreeSlot();
+             // WSASocketW(AF_INET/AF_INET6, SOCK_STREAM/DGRAM, IPPROTO_TCP/UDP, NULL, 0,
+             // WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_OVERLAPPED).
+@@ -2725,7 +2808,7 @@ namespace STL.Compiler.Native
+ 
+         public void MachineTcpAccept(int token, ForeignSignature owner, ForeignSignature accept, ForeignSignature error)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             int context = TcpFreeSlot();
+             LoadTcpSocket(token, owner);
+             // accept inherits the listener's family, including dual-stack sockets.
+@@ -2768,7 +2851,7 @@ namespace STL.Compiler.Native
+         private void CheckIpv6EndpointBuffer(int endpoint)
+         {
+             LoadInteger(Ipv6EndpointSize);
+-            MachineMemoryCheck(endpoint, false);
++            CheckNetworkRange(endpoint);
+         }
+ 
+         private void CopyIpv6Endpoint()
+@@ -2816,7 +2899,7 @@ namespace STL.Compiler.Native
+         public void MachineIpv6Parse(int text, int port, int scope, int endpoint,
+             ForeignSignature owner, ForeignSignature parse, ForeignSignature error)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             CheckIpv6EndpointBuffer(endpoint);
+             int scratch = TcpSockaddr(Ipv6EndpointSize);
+             Emit(0xB9); Int32(23);
+@@ -2839,14 +2922,15 @@ namespace STL.Compiler.Native
+             TcpSaveError(error); LoadInteger(0); Jump(done);
+             Mark(invalid);
+             Emit(0xB8); Int32(10022); // WSAEINVAL, stable for invalid address text
+-            Emit(0x89, 0x05); DataReference(TcpRegistry() + 16);
++            if (workerNet) Emit(0x41, 0x89, 0x47, 0x10);
++            else { Emit(0x89, 0x05); DataReference(TcpRegistry() + 16); }
+             LoadInteger(0);
+             Mark(done);
+         }
+ 
+         public void MachineIpv6Text(int endpoint, ForeignSignature owner, ForeignSignature format, ForeignSignature error)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             CheckIpv6EndpointBuffer(endpoint);
+             // INET6_ADDRSTRLEN = 46 UTF-16 code units including NUL.
+             int wide = TcpSockaddr(96);
+@@ -2889,7 +2973,7 @@ namespace STL.Compiler.Native
+         public void MachineIpv6AddressOperation(int token, int endpoint,
+             ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             int address = MakeIpv6Sockaddr(endpoint);
+             LoadTcpSocket(token, owner, kind, 23);
+             Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
+@@ -2901,7 +2985,7 @@ namespace STL.Compiler.Native
+         public void MachineIpv6Endpoint(int token, int endpoint,
+             ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             CheckIpv6EndpointBuffer(endpoint);
+             int address = TcpSockaddr(32), length = NewSlot();
+             Emit(0x48, 0xC7, 0x84, 0x24); Int32(length); Int32(Ipv6SockaddrSize);
+@@ -2922,7 +3006,7 @@ namespace STL.Compiler.Native
+ 
+         public void MachineUdpSender6(int token, int endpoint, ForeignSignature owner)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             CheckIpv6EndpointBuffer(endpoint);
+             LoadTcpSocket(token, owner, 2, 23);
+             var absent = new Label(); var done = new Label();
+@@ -2967,13 +3051,13 @@ namespace STL.Compiler.Native
+                 CheckRaxNonzero(kind == 2 ? "udp: receive length must be positive" : "tcp: transfer length must be positive");
+             CompareRaxConstant(kind == 2 ? 65507UL : 2147483647UL);
+             RuntimeCheck(0x86, kind == 2 ? "udp: length exceeds 65507" : "tcp: transfer length exceeds INT_MAX");
+-            LoadSlot(count); MachineMemoryCheck(buffer, false);
++            LoadSlot(count); CheckNetworkRange(buffer);
+         }
+ 
+         public void MachineTcpTransfer(int token, int buffer, int count,
+             ForeignSignature owner, ForeignSignature operation, ForeignSignature error, int kind = 1, bool send = false)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             CheckSocketTransfer(buffer, count, kind, send);
+             LoadTcpSocket(token, owner, kind);
+             if (kind == 2 && !send)
+@@ -2996,7 +3080,7 @@ namespace STL.Compiler.Native
+         public void MachineUdpSendTo(int token, int buffer, int count, int ip, int port,
+             ForeignSignature owner, ForeignSignature operation, ForeignSignature error, bool ipv6 = false)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             CheckSocketTransfer(buffer, count, 2, true);
+             int address = ipv6 ? MakeIpv6Sockaddr(ip) : TcpMakeAddress(ip, port);
+             LoadTcpSocket(token, owner, 2, ipv6 ? 23 : 2);
+@@ -3016,7 +3100,7 @@ namespace STL.Compiler.Native
+         public void MachineUdpReceiveFrom(int token, int buffer, int count,
+             ForeignSignature owner, ForeignSignature operation, ForeignSignature error, bool ipv6 = false)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             CheckSocketTransfer(buffer, count, 2, false);
+             int address = TcpSockaddr(ipv6 ? 32 : 16);
+             int length = NewSlot();
+@@ -3114,7 +3198,7 @@ namespace STL.Compiler.Native
+         public void MachineUdpMembership4(int token, int group, int source, int local, int option,
+             ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             LoadSlot(group); ValueToRax();
+             Emit(0xC1, 0xE8, 0x1C, 0x83, 0xF8, 0x0E); // 224.0.0.0/4
+             RuntimeCheck(0x84, "multicast: IPv4 group must be in 224.0.0.0/4");
+@@ -3165,7 +3249,7 @@ namespace STL.Compiler.Native
+         public void MachineUdpMembership6(int token, int group, int source, int option,
+             ForeignSignature owner, ForeignSignature operation, ForeignSignature error)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             CheckIpv6EndpointBuffer(group);
+             if (source >= 0) CheckIpv6EndpointBuffer(source);
+             // ipv6_mreq = 20 bytes. GROUP_SOURCE_REQ (Win64) = 264:
+@@ -3303,14 +3387,14 @@ namespace STL.Compiler.Native
+             RuntimeCheck(0x86, context + ": count must be 1..64");
+             Emit(0x48, 0xC1, 0xE0, (byte)shift);
+             if (triple) Emit(0x48, 0x6B, 0xC0, 0x03); // count * 8 * 3
+-            RaxToValue(); MachineMemoryCheck(buffer, false);
++            RaxToValue(); CheckNetworkRange(buffer);
+         }
+ 
+         // poll record: uint64 token, uint32 requested mask, uint32 result.
+         // Single-socket API uses the same helper with a private stack record.
+         public void MachineTcpPoll(int token, int mask, int timeout, ForeignSignature owner, int kind = 1)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             int record = NewSlot(), interests = NewSlot();
+             LoadSlot(token); StoreSlot(record);
+             LoadSlot(mask); StoreSlot(interests); // clears result DWORD as well
+@@ -3318,7 +3402,7 @@ namespace STL.Compiler.Native
+             Emit(0xBA); Int32(1);
+             LoadR8(timeout);
+             Emit(0x41, 0xB9); Int32(kind); // 0 mixed, 1 TCP, 2 UDP
+-            CallRaw(tcpPollRuntime);
++            CallRaw(workerNet ? workerPoll : tcpPollRuntime);
+             ValueToRax();
+             var done = new Label();
+             Emit(0x48, 0x83, 0xF8, 0xFF); JumpCondition(0x84, done);
+@@ -3329,20 +3413,21 @@ namespace STL.Compiler.Native
+ 
+         public void MachineTcpPollMany(int buffer, int count, int timeout, ForeignSignature owner, int kind = 1)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             TcpCheckRecords(buffer, count, 4, "tcpPollMany");
+             LoadPointerRcx(buffer); LoadPointerRdx(count); LoadR8(timeout);
+             Emit(0x41, 0xB9); Int32(kind); // 0 mixed, 1 TCP, 2 UDP
+-            CallRaw(tcpPollRuntime);
++            CallRaw(workerNet ? workerPoll : tcpPollRuntime);
+         }
+ 
+         // Private helper accepts RCX=records, RDX=count, R8D=milliseconds, R9D=kind.
+         // It uses full Win64 fd_set objects (DWORD count, 4-byte padding,
+         // 64 SOCKET words) in its own rootless stack frame; no caller
+         // frame growth, allocation or shared scratch memory is required.
+-        public void EmitTcpPollRuntime(ForeignSignature select, ForeignSignature isSet, ForeignSignature error)
++        public void EmitTcpPollRuntime(ForeignSignature select, ForeignSignature isSet, ForeignSignature error, bool worker = false)
+         {
+-            Mark(tcpPollRuntime); BeginFrame(false);
++            workerNet = worker;
++            Mark(workerNet ? workerPoll : tcpPollRuntime); BeginFrame(false, workerNet);
+             int original = NewSlot(), count = NewSlot(), timeout = NewSlot(), kind = NewSlot();
+             Emit(0x48, 0x89, 0x8C, 0x24); Int32(original);
+             Emit(0x48, 0x89, 0x94, 0x24); Int32(count);
+@@ -3364,7 +3449,7 @@ namespace STL.Compiler.Native
+             Mark(build);
+             LoadPointerRcx(cursor);
+             Emit(0x48, 0x8B, 0x09);
+-            CallRaw(tcpFind);
++            CallRaw(workerNet ? workerFind : tcpFind);
+             CheckRaxNonzero("tcpPoll: invalid or closed token");
+             var anyKind = new Label();
+             Emit(0x8B, 0x94, 0x24); Int32(kind);
+@@ -3376,7 +3461,8 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0x89, 0x94, 0x24); Int32(handle);
+             // One bit per registry slot. Reject duplicate tokens instead of
+             // creating duplicate descriptor entries inside a set.
+-            Emit(0x4C, 0x8D, 0x15); DataReference(TcpRegistry() + TcpHeaderSize);
++            if (workerNet) Emit(0x4D, 0x8D, 0x57, TcpHeaderSize);
++            else { Emit(0x4C, 0x8D, 0x15); DataReference(TcpRegistry() + TcpHeaderSize); }
+             Emit(0x4C, 0x29, 0xD0, 0x48, 0xC1, 0xE8, 0x06);
+             Emit(0x48, 0x0F, 0xAB, 0x84, 0x24); Int32(seen);
+             RuntimeCheck(0x83, "tcpPoll: duplicate token");
+@@ -3438,7 +3524,7 @@ namespace STL.Compiler.Native
+             var output = new Label();
+             Mark(output);
+             LoadPointerRcx(cursor);
+-            Emit(0x48, 0x8B, 0x09); CallRaw(tcpFind);
++            Emit(0x48, 0x8B, 0x09); CallRaw(workerNet ? workerFind : tcpFind);
+             CheckRaxNonzero("tcpPoll: invalid or closed token");
+             Emit(0x48, 0x8B, 0x50, 0x08);
+             Emit(0x48, 0x89, 0x94, 0x24); Int32(handle);
+@@ -3469,11 +3555,12 @@ namespace STL.Compiler.Native
+             LoadSlot(ready); Jump(done);
+             Mark(failed); TcpSaveError(error); LoadInteger(ulong.MaxValue);
+             Mark(done); EndFrame(false);
++            workerNet = false;
+         }
+ 
+         public void MachineTcpResolveOne(int host, ForeignSignature owner)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             int address = NewSlot(); ClearNamedRoot(address);
+             LoadPointerRcx(host);
+             Emit(0x48, 0x8D, 0x94, 0x24); Int32(address);
+@@ -3489,7 +3576,7 @@ namespace STL.Compiler.Native
+ 
+         public void MachineTcpResolveAll(int host, int buffer, int capacity, ForeignSignature owner, bool ipv6 = false)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             TcpCheckRecords(buffer, capacity, ipv6 ? 3 : 2, ipv6 ? "netResolve6" : "tcpResolveAll4", ipv6);
+             LoadPointerRcx(host); LoadPointerRdx(buffer); LoadR8(capacity);
+             CallRaw(ipv6 ? ipv6ResolveRuntime : tcpResolveRuntime);
+@@ -3561,7 +3648,8 @@ namespace STL.Compiler.Native
+             Mark(noData);
+             Emit(0xB8); Int32(11004); // WSANO_DATA, no usable address
+             Mark(failed);
+-            Emit(0x89, 0x05); DataReference(TcpRegistry() + 16);
++            if (workerNet) Emit(0x41, 0x89, 0x47, 0x10);
++            else { Emit(0x89, 0x05); DataReference(TcpRegistry() + 16); }
+             LoadInteger(ulong.MaxValue);
+             Mark(done); EndFrame(false);
+         }
+@@ -3607,33 +3695,38 @@ namespace STL.Compiler.Native
+         public void MachineTcpClose(int token, ForeignSignature owner, int kind = 1)
+         {
+             LoadTcpSocket(token, owner, kind);
+-            Emit(0x48, 0x89, 0xC1); CallRaw(tcpCloseSlot);
++            Emit(0x48, 0x89, 0xC1); CallRaw(workerNet ? workerCloseSlot : tcpCloseSlot);
+         }
+ 
+         public void MachineTcpStats(ForeignSignature owner, bool error, int kind = 1)
+         {
+-            CheckThreadOwner(owner);
+-            if (error) { Emit(0x48, 0x63, 0x05); DataReference(TcpRegistry() + 16); }
++            if (!workerNet) CheckThreadOwner(owner);
++            if (workerNet)
++            {
++                if (error) Emit(0x49, 0x63, 0x47, 0x10);
++                else Emit(0x49, 0x8B, 0x47, kind == 2 ? (byte)24 : (byte)8);
++            }
++            else if (error) { Emit(0x48, 0x63, 0x05); DataReference(TcpRegistry() + 16); }
+             else { Emit(0x48, 0x8B, 0x05); DataReference(TcpRegistry() + (kind == 2 ? 24 : 8)); }
+             RaxToValue();
+         }
+ 
+         public void MachineTcpCloseAll(ForeignSignature owner, int kind = 1)
+         {
+-            CheckThreadOwner(owner);
++            if (!workerNet) CheckThreadOwner(owner);
+             Emit(0xB9); Int32(kind); // 0 all, otherwise one protocol
+-            CallRaw(tcpCloseAll);
++            CallRaw(workerNet ? workerCloseAll : tcpCloseAll);
+         }
+ 
+-        public void EmitTcpRuntime(ForeignSignature close, ForeignSignature error)
++        public void EmitTcpRuntime(ForeignSignature close, ForeignSignature error, bool worker = false)
+         {
+-            int registry = TcpRegistry();
++            workerNet = worker;
+             // RCX=token; RAX=record or zero. Top four bits must be 1100.
+-            Mark(tcpFind); BeginFrame(false);
++            Mark(workerNet ? workerFind : tcpFind); BeginFrame(false, workerNet);
+             var scan = new Label(); var found = new Label(); var miss = new Label();
+             Emit(0x48, 0x89, 0xC8, 0x48, 0xC1, 0xE8, 0x3C, 0x83, 0xF8, 0x0C);
+             JumpCondition(0x85, miss);
+-            Emit(0x48, 0x8D, 0x05); DataReference(registry + TcpHeaderSize);
++            SocketTableStart();
+             Emit(0xBA); Int32(TcpCapacity);
+             Mark(scan);
+             Emit(0x48, 0x39, 0x08); JumpCondition(0x84, found);
+@@ -3644,7 +3737,7 @@ namespace STL.Compiler.Native
+ 
+             // RCX=record. Failed closes keep the record live, so caller may
+             // inspect the cached error and retry. Success reclaims the slot.
+-            Mark(tcpCloseSlot); BeginFrame(false);
++            Mark(workerNet ? workerCloseSlot : tcpCloseSlot); BeginFrame(false, workerNet);
+             int context = NewSlot();
+             Emit(0x48, 0x89, 0x8C, 0x24); Int32(context);
+             Emit(0x48, 0x8B, 0x49, 0x08);
+@@ -3654,9 +3747,9 @@ namespace STL.Compiler.Native
+             LoadPointerRcx(context);
+             var isUdp = new Label(); var counted = new Label();
+             Emit(0x83, 0x79, 0x10, 0x02); JumpCondition(0x84, isUdp);
+-            Emit(0x48, 0xFF, 0x0D); DataReference(registry + 8); Jump(counted);
++            SocketCountChange(8, false); Jump(counted);
+             Mark(isUdp);
+-            Emit(0x48, 0xFF, 0x0D); DataReference(registry + 24);
++            SocketCountChange(24, false);
+             Mark(counted);
+             Emit(0x48, 0xC7, 0x01); Int32(0);
+             Emit(0x48, 0xC7, 0x41, 0x08); Int32(0);
+@@ -3667,10 +3760,10 @@ namespace STL.Compiler.Native
+             Mark(failed); TcpSaveError(error); LoadInteger(0);
+             Mark(done); EndFrame(false);
+ 
+-            Mark(tcpCloseAll); BeginFrame(false);
++            Mark(workerNet ? workerCloseAll : tcpCloseAll); BeginFrame(false, workerNet);
+             int kind = NewSlot();
+             Emit(0x48, 0x89, 0x8C, 0x24); Int32(kind);
+-            Emit(0x48, 0x8D, 0x05); DataReference(registry + TcpHeaderSize);
++            SocketTableStart();
+             int cursor = SaveRax();
+             LoadInteger(TcpCapacity);
+             int remaining = NewSlot(); StoreSlot(remaining);
+@@ -3685,7 +3778,7 @@ namespace STL.Compiler.Native
+             Emit(0x85, 0xC0); JumpCondition(0x84, closeThis);
+             Emit(0x39, 0x41, 0x10); JumpCondition(0x85, skip);
+             Mark(closeThis);
+-            CallRaw(tcpCloseSlot);
++            CallRaw(workerNet ? workerCloseSlot : tcpCloseSlot);
+             ValueToRax(); CheckRaxNonzero("tcp: close-all failed");
+             Emit(0x48, 0xFF, 0x84, 0x24); Int32(closed);
+             Mark(skip);
+@@ -3693,6 +3786,7 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0xFF, 0x8C, 0x24); Int32(remaining);
+             JumpCondition(0x85, next);
+             LoadSlot(closed); EndFrame(false);
++            workerNet = false;
+         }
+ 
+         // Native owner-only IOCP runtime. The private C blob owns all
+diff --git a/docs/STL-NATIVE-IPV6.md b/docs/STL-NATIVE-IPV6.md
+index 59ecb9a..9a45a6e 100644
+--- a/docs/STL-NATIVE-IPV6.md
++++ b/docs/STL-NATIVE-IPV6.md
+@@ -2,8 +2,8 @@
+ 
+ Apply after patch 23. This extends Native Windows x64 networking using
+ Winsock 2.2 directly, with no additional STL networking DLL or runtime
+-installation. All existing IPv4 calls keep their signatures. TCP and UDP
+-remain owner-thread-only, and the interpreter does not emulate socket APIs.
++installation. All existing IPv4 calls keep their signatures. Patch 33 adds
++[worker-local TCP and UDP](STL-NATIVE-THREAD-NETWORK.md). Text conversion and DNS require the owner.
+ 
+ ## Functions
+ 
+@@ -171,7 +171,7 @@ Neither test runs the C# compiler or emitted Windows PE.
+ Patch 25 provides separate HTTPS requests via WinHTTP (see STL-NATIVE-HTTPS.md).
+ Patch 26 adds multicast membership, source filters and options (see STL-NATIVE-MULTICAST.md).
+ Patch 27 provides a separate TLS 1.2 client for connected IPv4/IPv6 TCP sockets (STL-NATIVE-TLS.md).
+-Still pending: TLS server, TLS 1.3 raw streams, DTLS, asynchronous DNS and IOCP/thread-safe sockets. IPv6 networking alone is not encrypted or
++See patches 28–33 for IOCP, DNS, TLS 1.3, TLS servers and worker-local sockets. IPv6 networking alone is not encrypted or
+ authenticated.
+ 
+ Microsoft API references:
+diff --git a/docs/STL-NATIVE-MULTICAST.md b/docs/STL-NATIVE-MULTICAST.md
+index 53933f6..e311006 100644
+--- a/docs/STL-NATIVE-MULTICAST.md
++++ b/docs/STL-NATIVE-MULTICAST.md
+@@ -4,8 +4,8 @@ Native Windows x64 UDP sockets now support group membership, per-source
+ filters, interface selection, hop limits, local delivery settings and
+ port sharing. All 28 new intrinsics use the existing Winsock registry
+ and cached udpError(). No external library installation is needed.
+-They are owner-thread-only; the interpreter and restricted native
+-worker/callback expressions do not implement these intrinsics.
++Patch 33 adds [worker-local multicast](STL-NATIVE-THREAD-NETWORK.md).
++The interpreter and restricted callbacks do not implement these intrinsics.
+ 
+ ## Membership (12 functions)
+ 
+diff --git a/docs/STL-NATIVE-TCP-READY.md b/docs/STL-NATIVE-TCP-READY.md
+index fe609b9..f4c0023 100644
+--- a/docs/STL-NATIVE-TCP-READY.md
++++ b/docs/STL-NATIVE-TCP-READY.md
+@@ -1,9 +1,8 @@
+ # STL Native — TCP readiness and IPv4 resolution (patch 22)
+ 
+ Apply after 21 and 21a. These Native Windows x64 intrinsics extend the TCP
+-API of patch 21. Existing TCP sockets start in blocking mode. All networking
+-intrinsics still belong to the owner/main thread, not dedicated workers
+-or the interpreter.
++API of patch 21. Existing TCP sockets start in blocking mode. Patch 33 adds
++[worker-local polling](STL-NATIVE-THREAD-NETWORK.md). DNS still requires the owner thread.
+ 
+ ## New functions
+ 
+diff --git a/docs/STL-NATIVE-TCP.md b/docs/STL-NATIVE-TCP.md
+index ef36a85..bf6842c 100644
+--- a/docs/STL-NATIVE-TCP.md
++++ b/docs/STL-NATIVE-TCP.md
+@@ -4,7 +4,7 @@ Apply after patch 20. The native Windows x64 compiler imports Winsock 2.2
+ directly from the system ws2_32.dll; no additional STL networking DLL is
+ required. The intrinsics are Native-only (including the pure IPv4 helper)
+ and are not emulated by the interpreter. Sockets initially use blocking
+-IPv4/TCP and belong to the main/owner thread. Patch 22 adds
++IPv4/TCP and belong to the creating scope. Patch 22 adds
+ [nonblocking readiness and IPv4 name resolution](STL-NATIVE-TCP-READY.md).
+ Patch 23 adds [UDP and mixed TCP/UDP readiness](STL-NATIVE-UDP.md).
+ Patch 24 adds [IPv6 and dual-stack sockets](STL-NATIVE-IPV6.md); the generic
+@@ -79,7 +79,7 @@ not replace validation of application-level messages received from a peer.
+   or block the GUI event loop on network I/O.
+ - No worker may access or modify a buffer during socket I/O. The compiler
+   cannot establish shared raw-pointer ownership; enforce that in the caller.
+-  Workers cannot call these intrinsics, including via user functions.
++  Patch 33 adds [worker-local sockets and buffers](STL-NATIVE-THREAD-NETWORK.md).
+ 
+ ## Lifetime and implementation
+ 
+diff --git a/docs/STL-NATIVE-THREAD-NETWORK.md b/docs/STL-NATIVE-THREAD-NETWORK.md
+new file mode 100644
+index 0000000..b4cdc07
+--- /dev/null
++++ b/docs/STL-NATIVE-THREAD-NETWORK.md
+@@ -0,0 +1,65 @@
++# Мережа в робочих потоках STL — патч 33
++
++Нативний компілятор Windows x64. Функція, передана в threadStart, може
++створити TCP-клієнт, слухати порт, приймати з’єднання й обмінюватися
++UDP-датаграмами. Блокування одного потоку не вимагає глобального
++блокування решти сокетів. Для очікування з обмеженням часу використовуйте
++tcpPoll або udpPoll. Поки потік не закінчив роботу, threadJoin чекатиме.
++
++## Власність і час життя
++
++Кожен виклик мережевої функції, спеціалізованої для threadStart з параметрами
++uint64, отримує власну таблицю на 64 сокети TCP та UDP разом, один спільний
++для цих двох протоколів код останньої помилки й один нульовий буфер.
++Це правило діє і при прямому виклику тієї самої спеціалізації.
++Функціям без мережевих операцій цей простір не виділяється.
++
++- threadNetBuffer() повертає адресу початку буфера як uint64.
++- threadNetCapacity() повертає 65536 як uint64. Повторний виклик
++  threadNetBuffer() повертає ту саму адресу. Розділяйте дані зсувами.
++- Виклики мережі перевіряють, що весь діапазон належить цьому буферу.
++  Передавання адреси з memAlloc головного потоку в мережевий виклик
++  робочого потоку спричиняє помилку виконання. Самі атомарні операції
++  залишаються низькорівневими. Контролюйте межі й вирівнювання самостійно.
++- Не викликайте memFree для цього буфера. Після повернення функції
++  всі відкриті сокети закриваються, буфер звільняється автоматично.
++  Не передавайте його адресу за межі функції.
++- Ідентифікатори сокетів унікальні в процесі. Спроба використати чужий
++  або закритий сокет зупиняє програму. Передавайте номер порту, адресу
++  IPv4 чи скалярні дані. Для спільних слів діють правила threadStart.
++- tcpCount, udpCount, tcpCloseAll та udpCloseAll діють у поточній таблиці.
++  Головний потік зберігає свою таблицю та звичайні буфери memAlloc.
++
++## Приклад
++
++Функція надсилає один байт локальному UDP-приймачу. Результат 1 означає,
++що стек прийняв байт для надсилання. Доставку UDP це не гарантує.
++
++```stl
++function sendByte(port value) {
++    s = udpOpen()
++    if s == uint64 0 { return uint64 0 }
++    p = threadNetBuffer()
++    atomicStore8(p value)
++    if udpSendTo(s p 1 ipv4(127 0 0 1) port) == int32 1 {
++        return uint64 1
++    }
++    return uint64 0
++}
++
++job = threadStart("sendByte" 9000 42)
++writeln threadJoin(job)
++```
++
++[Повний локальний тест](../tests/NativeThreadNetwork.stl) містить
++TCP-приймач і три робочі потоки. Він входить у NativeThreadsSmoke.ps1.
++
++## Межі підтримки
++
++Доступні числові API TCP, UDP, IPv4, IPv6, multicast, tcpPollMany,
++udpPollMany та netPollMany. Для IPv6 запишіть 24-байтовий запис адреси
++в буфер потоку. Формат описано в [IPv6](STL-NATIVE-IPV6.md).
++
++DNS, ipv6Text, ipv6Endpoint, TLS, HTTPS, netAsync, керована пам’ять
++і створення інших потоків залишаються в головному потоці. Правила
++parallelPair, parallelMap та інтерпретатора не змінено.
+diff --git a/docs/STL-NATIVE-THREADS.md b/docs/STL-NATIVE-THREADS.md
+index 47ef25d..590ae2c 100644
+--- a/docs/STL-NATIVE-THREADS.md
++++ b/docs/STL-NATIVE-THREADS.md
+@@ -49,6 +49,7 @@ local-variable, branch and numeric rules.
+ 
+ Workers may use:
+ 
++- Since patch 33, [private TCP and UDP sockets](STL-NATIVE-THREAD-NETWORK.md), polling and numeric endpoints.
+ - Local numeric assignments, arithmetic, comparisons, integer conversions,
+   branches, loops, break, continue and return.
+ - The fixed-width atomic and bit operations of patch 18.
+diff --git a/docs/STL-NATIVE-UDP.md b/docs/STL-NATIVE-UDP.md
+index ed031f5..b73b680 100644
+--- a/docs/STL-NATIVE-UDP.md
++++ b/docs/STL-NATIVE-UDP.md
+@@ -1,8 +1,8 @@
+ # STL Native — UDP/IPv4 and mixed socket readiness (patch 23)
+ 
+ Apply after patch 22 (which includes the patch 21a reflection test fix).
+-Native Windows x64 uses the system Winsock 2.2 DLL directly. All socket
+-operations remain owner-thread only; the interpreter does not emulate them.
++Native Windows x64 uses the system Winsock 2.2 DLL directly. Patch 33 adds
++[worker-local sockets](STL-NATIVE-THREAD-NETWORK.md). The interpreter does not emulate them.
+ No third-party network library is needed. Patch 24 adds
+ [IPv6 UDP and TCP](STL-NATIVE-IPV6.md), including mixed-family polling.
+ 
+diff --git a/tests/NativeIpv6Smoke.ps1 b/tests/NativeIpv6Smoke.ps1
+index d9a845f..df11f84 100644
+--- a/tests/NativeIpv6Smoke.ps1
++++ b/tests/NativeIpv6Smoke.ps1
+@@ -52,6 +52,7 @@ function Test-Rejected([string]$bad) {
+ }
+ 
+ try {
++    Test-Run 'function v6() { s=udpOpen6() p=threadNetBuffer() atomicStore8(p+uint64 15 1) if udpBind6(s p) { return uint64 netFamily(s) } return uint64 0 } writeln threadJoin(threadStart("v6"))' "6"
+     foreach ($name in @('NativeIpv6Tcp','NativeIpv6Udp','NativeIpv6DualStack')) {
+         $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot ($name + '.stl'))
+         $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot ($name + '.expected.txt'))).Trim() -replace "`r`n","`n"
+@@ -81,8 +82,6 @@ try {
+     foreach ($bad in @(
+         'ipv6Endpoint("::1" 0 0)', 'ipv6Endpoint(1 0 0 1)', 'ipv6Text()', 'netResolve6(1 2 3)',
+         'tcpOpen6(1)', 'tcpBind6(1)', 'udpSendTo6(1 2 3)', 'netFamily()',
+-        'function bad() { tcpOpen6() return uint64 1 } threadStart("bad")',
+-        'function bad(x) { netFamily(x) return x } threadStart("bad" 1)',
+         'function ipv6Text(x) { return x }',
+         'extern("netFamily" "kernel32.dll" "GetTickCount64" "uint64")'
+     )) { Test-Rejected $bad }
+diff --git a/tests/NativeMulticastSmoke.ps1 b/tests/NativeMulticastSmoke.ps1
+index 2796b19..294e532 100644
+--- a/tests/NativeMulticastSmoke.ps1
++++ b/tests/NativeMulticastSmoke.ps1
+@@ -52,6 +52,7 @@ function Test-Rejected([string]$bad) {
+ }
+ 
+ try {
++    Test-Run 'function ttl() { s=udpOpen() udpSetMulticastTtl4(s 7) return uint64 udpMulticastTtl4(s) } writeln threadJoin(threadStart("ttl"))' "7"
+     $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeMulticastOptions.stl')
+     $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeMulticastOptions.expected.txt')).Trim() -replace "`r`n","`n"
+     Test-Run $source $expected
+@@ -82,7 +83,6 @@ try {
+     foreach ($bad in @(
+         'udpJoin4(1 2)', 'udpJoin6(1)', 'udpJoinSource4(1 2 3)', 'udpJoinSource6(1 2)',
+         'udpSetMulticastTtl4(1 "bad")', 'udpMulticastLoop6(1 2)', 'udpSetReuseAddress(1)',
+-        'function bad() { udpJoin4(1 2 3) return uint64 1 } threadStart("bad")',
+         'function udpMulticastLoop6(x) { return x }',
+         'extern("udpReuseAddress" "kernel32.dll" "GetTickCount64" "uint64")'
+     )) { Test-Rejected $bad }
+diff --git a/tests/NativeTcpReadySmoke.ps1 b/tests/NativeTcpReadySmoke.ps1
+index d5fc533..0540736 100644
+--- a/tests/NativeTcpReadySmoke.ps1
++++ b/tests/NativeTcpReadySmoke.ps1
+@@ -52,6 +52,7 @@ function Test-Rejected([string]$bad) {
+ }
+ 
+ try {
++    Test-Run 'function pollWorker() { s=tcpOpen() tcpBind(s ipv4(127 0 0 1) 0) tcpListen(s 1) p=threadNetBuffer() atomicStore64(p s) atomicStore32(p+uint64 8 1) return uint64 tcpPollMany(p 1 0) } writeln threadJoin(threadStart("pollWorker"))' "0"
+     $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeTcpReady.stl')
+     $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeTcpReady.expected.txt')).Trim() -replace "`r`n","`n"
+     Test-Run $source $expected
+@@ -80,7 +81,6 @@ try {
+         'tcpPoll(1 2)', 'tcpPollMany(1 2)', 'tcpSetBlocking(1)', 'tcpPendingBytes()',
+         'tcpSocketError(1 2)', 'tcpResolve4(1)', 'tcpResolveAll4("localhost" 1)',
+         'function bad() { tcpResolve4("localhost") return uint64 1 } threadStart("bad")',
+-        'function bad(x) { tcpPoll(x 1 0) return x } threadStart("bad" 1)',
+         'function tcpPoll(x y z) { return x }',
+         'extern("tcpResolve4" "kernel32.dll" "GetTickCount64" "uint64")'
+     )) { Test-Rejected $bad }
+diff --git a/tests/NativeTcpSmoke.ps1 b/tests/NativeTcpSmoke.ps1
+index 38b93f6..c06a9d5 100644
+--- a/tests/NativeTcpSmoke.ps1
++++ b/tests/NativeTcpSmoke.ps1
+@@ -52,6 +52,7 @@ function Test-Rejected([string]$bad) {
+ }
+ 
+ try {
++    Test-Run 'function closeLocal() { tcpOpen() return tcpCloseAll() } a=tcpOpen() writeln threadJoin(threadStart("closeLocal")) writeln tcpCount() tcpClose(a)' "1`n1"
+     $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeTcpLoopback.stl')
+     $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeTcpLoopback.expected.txt')).Trim() -replace "`r`n","`n"
+     Test-Run $source $expected
+@@ -84,8 +85,6 @@ try {
+         'tcpListen(1)', 'tcpAccept()', 'tcpSend(1 2)', 'tcpReceive(1 2 3 4)',
+         'tcpShutdown(1)', 'tcpLocalAddress()', 'tcpSetReceiveTimeout(1)', 'tcpSetSendTimeout(1 "x")',
+         'tcpConnect(1 "localhost" 80)', 'tcpCloseAll(1)',
+-        'function bad() { tcpOpen() return uint64 1 } threadStart("bad")',
+-        'function bad(x) { tcpClose(x) return x } threadStart("bad" 1)',
+         'function tcpOpen() { return uint64 1 }',
+         'extern("tcpSend" "kernel32.dll" "GetTickCount64" "uint64")'
+     )) { Test-Rejected $bad }
+diff --git a/tests/NativeThreadNetwork.expected.txt b/tests/NativeThreadNetwork.expected.txt
+new file mode 100644
+index 0000000..5341f06
+--- /dev/null
++++ b/tests/NativeThreadNetwork.expected.txt
+@@ -0,0 +1,12 @@
++1
++1
++123
++231
++1
++0
++1
++42
++0
++2
++0
++0
+diff --git a/tests/NativeThreadNetwork.stl b/tests/NativeThreadNetwork.stl
+new file mode 100644
+index 0000000..f99078e
+--- /dev/null
++++ b/tests/NativeThreadNetwork.stl
+@@ -0,0 +1,64 @@
++// Each worker has a private socket table and a private 64 KiB I/O buffer.
++// Only the numeric port and the byte value cross the thread boundary.
++function sendByte(port value) {
++    if tcpCount() != uint64 0 { return uint64 0 }
++    if threadNetCapacity() != uint64 65536 { return uint64 0 }
++    p = threadNetBuffer() + uint64 65535
++    atomicStore8(p value)
++    s = tcpOpen()
++    if s == uint64 0 { return uint64 0 }
++    if tcpConnect(s ipv4(127 0 0 1) port) {
++        tcpSetSendTimeout(s 2000)
++        if tcpSend(s p 1) == int32 1 {
++            // The return path must close s, including on this early return.
++            return uint64 1
++        }
++    }
++    return uint64 0
++}
++
++function udpRoundTrip(value) {
++    ip = ipv4(127 0 0 1)
++    a = udpOpen()
++    b = udpOpen()
++    if udpCount() != uint64 2 { return uint64 0 }
++    if tcpCount() != uint64 0 { return uint64 0 }
++    udpBind(a ip 0)
++    udpBind(b ip 0)
++    udpSetReceiveTimeout(b 2000)
++    p = threadNetBuffer()
++    atomicStore8(p value)
++    if udpSendTo(a p 1 ip udpLocalPort(b)) != int32 1 { return uint64 0 }
++    if udpPoll(b 1 3000) != int32 1 { return uint64 0 }
++    q = p + uint64 8
++    if udpReceiveFrom(b q 1) != int32 1 { return uint64 0 }
++    if udpSenderPort(b) != udpLocalPort(a) { return uint64 0 }
++    if udpCloseAll() != uint64 2 { return uint64 0 }
++    return uint64 atomicLoad8(q)
++}
++
++listener = tcpOpen()
++tcpBind(listener ipv4(127 0 0 1) 0)
++tcpListen(listener 2)
++port = tcpLocalPort(listener)
++buf = memAlloc(1)
++u = threadStart("udpRoundTrip" 123)
++v = threadStart("udpRoundTrip" 231)
++t = threadStart("sendByte" port 42)
++writeln tcpPoll(listener 1 5000)
++writeln threadJoin(t)
++writeln threadJoin(u)
++writeln threadJoin(v)
++writeln tcpCount()
++writeln udpCount()
++if tcpPoll(listener 1 0) == int32 1 {
++    peer = tcpAccept(listener)
++    tcpSetReceiveTimeout(peer 2000)
++    writeln tcpReceive(peer buf 1)
++    writeln memLoad8(buf)
++    writeln tcpReceive(peer buf 1)
++}
++writeln tcpCloseAll()
++memFree(buf)
++writeln memLiveCount()
++writeln threadCount()
+diff --git a/tests/NativeThreadsSmoke.ps1 b/tests/NativeThreadsSmoke.ps1
+index f2667b1..c5b2fe9 100644
+--- a/tests/NativeThreadsSmoke.ps1
++++ b/tests/NativeThreadsSmoke.ps1
+@@ -57,6 +57,20 @@ try {
+     Test-Run $source $expected
+     Write-Host 'PASS dedicated threads, wait, exact results, owner GC, atomic sharing and token reuse'
+ 
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeThreadNetwork.stl')
++    $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeThreadNetwork.expected.txt')).Trim() -replace "`r`n","`n"
++    Test-Run $source $expected
++    Test-Run 'function take(x) { s=tcpOpen() tcpClose(x) return s } a=tcpOpen() threadJoin(threadStart("take" a))' 'invalid or closed token' 2
++    Test-Run 'function stale() { return tcpOpen() } a=threadJoin(threadStart("stale")) b=tcpOpen() tcpClose(a)' 'invalid or closed token' 2
++    Test-Run 'function big() { s=tcpOpen() tcpSend(s threadNetBuffer()+uint64 65535 2) return uint64 0 } threadStart("big")' 'range exceeds threadNetBuffer' 2
++    Test-Run 'function outside(x) { s=udpOpen() udpReceive(s x 1) return x } p=memAlloc(1) threadStart("outside" p)' 'expected an address inside threadNetBuffer' 2
++    Test-Run 'function full() { i=uint64 0 while i<uint64 64 { udpOpen() i=i+uint64 1 } return udpCount() } a=threadStart("full") b=threadStart("full") writeln threadJoin(a) writeln threadJoin(b) writeln udpCount()' "64`n64`n0"
++    Test-Run 'function cached() { s=udpOpen() udpBind(s ipv4(127 0 0 1) 0) udpSetBlocking(s 0) udpReceiveFrom(s threadNetBuffer() 1) return uint64 udpError() } writeln threadJoin(threadStart("cached")) writeln udpError()' "10035`n0"
++    Test-Rejected 'threadNetBuffer()'
++    Test-Rejected 'threadNetCapacity()'
++    Test-Rejected 'function bad() { return threadNetBuffer(1) } threadStart("bad")'
++    Write-Host 'PASS worker TCP/UDP, private ranges, tokens, error cache, capacity and automatic close'
++
+     $worker = 'function worker() { return uint64 7 } '
+     Test-Run ($worker + 'i=0 while i<64 { threadStart("worker") i=i+1 } writeln threadCount() writeln threadJoinAll() writeln threadCount()') "64`n64`n0"
+     Test-Run ($worker + 'i=0 while i<65 { threadStart("worker") i=i+1 }') 'limit of 64 unjoined workers' 2
+diff --git a/tests/NativeUdpSmoke.ps1 b/tests/NativeUdpSmoke.ps1
+index e4b1624..dee2e61 100644
+--- a/tests/NativeUdpSmoke.ps1
++++ b/tests/NativeUdpSmoke.ps1
+@@ -52,6 +52,7 @@ function Test-Rejected([string]$bad) {
+ }
+ 
+ try {
++    Test-Run 'function one() { return udpOpen() } a=threadStart("one") b=threadStart("one") writeln threadJoin(a)!=threadJoin(b) writeln udpCount()' "1`n0"
+     $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeUdp.stl')
+     $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeUdp.expected.txt')).Trim() -replace "`r`n","`n"
+     Test-Run $source $expected
+@@ -81,8 +82,6 @@ try {
+     foreach ($bad in @(
+         'udpOpen(1)', 'udpSendTo(1 2 3 4)', 'udpReceiveFrom(1 2)', 'udpSenderPort()', 'udpError(1)',
+         'udpBind(1 "localhost" 80)', 'udpSetBroadcast(1 "yes")', 'netPollMany(1 2)',
+-        'function bad() { udpOpen() return uint64 1 } threadStart("bad")',
+-        'function bad(x) { udpPoll(x 1 0) return x } threadStart("bad" 1)',
+         'function udpOpen() { return uint64 1 }',
+         'extern("udpSendTo" "kernel32.dll" "GetTickCount64" "uint64")'
+     )) { Test-Rejected $bad }
+diff --git a/tests/verify_thread_network.py b/tests/verify_thread_network.py
+new file mode 100644
+index 0000000..4630244
+--- /dev/null
++++ b/tests/verify_thread_network.py
+@@ -0,0 +1,99 @@
++"""Exercise worker network instruction sequences on Linux x86-64.
++Small SysV adapters replace Win64 stack loads and runtime failure handlers.
++No sockets or Windows imports are required for this test.
++"""
++import ctypes as c
++import mmap
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++import re
++import struct
++
++root = Path(__file__).resolve().parents[1] / 'STL/Compiler/Native'
++src = (root / 'X64Emitter.cs').read_text()
++compiler = (root / 'NativeCompiler.cs').read_text()
++assert 'WorkerBytes = 65536' in src and 'TcpCapacity = 64, TcpSlotSize = 64, TcpHeaderSize = 32' in src
++assert 'EndWorkerNetwork(workerFree)' in compiler
++assert 'if (privateNetwork) emitter.BeginWorkerNetwork(workerAlloc)' in compiler
++assert 'Mark(workerNet ? workerFind : tcpFind)' in src
++assert 'Mark(workerNet ? workerPoll : tcpPollRuntime)' in src
++assert 'CallRaw(workerCloseAll)' in src
++assert 'Emit(0x4C, 0x89, 0xBC, 0x24); Int32(savedNetworkRegister)' in src
++assert 'Emit(0x4C, 0x8B, 0xBC, 0x24); Int32(savedNetworkRegister)' in src
++
++def between(start, end):
++    return src.split(start, 1)[1].split(end, 1)[0]
++
++def literal(text):
++    return b''.join(bytes(int(x.strip(), 0) for x in arg.split(','))
++                    for arg in re.findall(r'\bEmit\(([^)]*)\);', text))
++
++def u32(n):
++    return struct.pack('<I', n)
++
++pages = []
++def machine(code, argc):
++    page = mmap.mmap(-1, 8192, prot=mmap.PROT_READ | mmap.PROT_WRITE)
++    page.write(code)
++    base = c.addressof(c.c_char.from_buffer(page))
++    assert len(code) < 4096
++    assert c.CDLL(None).mprotect(c.c_void_p(base), 4096, 5) == 0
++    pages.append(page)
++    return c.CFUNCTYPE(c.c_uint64, *([c.c_uint64] * argc))(base)
++
++# R15 is nonvolatile. Adapt RDI, RSI, RDX to private base, pointer, count.
++prefix = bytes.fromhex('41574c8bff4889f14889d0')
++suffix = bytes.fromhex('415fc3')
++check = between('private void CheckNetworkRange(', 'private void SocketTableStart(')
++body = check.split('LoadPointerRcx(address);',1)[1].split('LoadSlot(address);',1)[0]
++code = bytearray(prefix)
++jumps = []
++for name, arg in re.findall(r'(Emit|Int32|RuntimeCheck)\(([^)]*)\);',body):
++    if name == 'Emit':
++        code.extend(literal('Emit('+arg+');'))
++    elif name == 'Int32':
++        code.extend(u32({'WorkerData':4128, 'WorkerBytes':65536}[arg]))
++    else:
++        code.extend([0x0f,int(arg.split(',')[0],0)^1])
++        jumps.append(len(code))
++        code.extend(u32(0))
++code.extend(bytes.fromhex('b801000000') + suffix)
++assert len(jumps)==2
++for offset in jumps:
++    code[offset:offset+4] = u32(len(code)-offset-4)
++code.extend(bytes.fromhex('31c0') + suffix)
++fits = machine(code,3)
++for base in (0x10000,0x123456780000):
++    for off in (-4128,-1,0,1,65534,65535,65536,65537):
++        for count in (0,1,2,65535,65536,65537,2**64-1):
++            assert fits(base,base+4128+off,count)==(0<=off<65536 and count<=65536-off)
++    assert not fits(base,2**64-1,1) and not fits(base,0,0)
++
++# Execute the actual publication sequence against a shared aligned counter
++# in the second page. RCX points into a different registry for each worker.
++publish = between('// One process-wide sequence', 'SocketCountChange(kind == 2')
++before,after = publish.split('DataReference(TcpRegistry());')
++code = bytearray(prefix + literal(before.split('Int32(1)')[0])+u32(1)+literal(before.split('Int32(1)')[1]))
++code.extend(u32(4096-len(code)-4))
++code.extend(literal(after))
++code.extend(suffix)
++issue = machine(code,2)
++reset = machine(prefix + literal(between('private void ClearWorkerSocketError()', 'private void TcpClearError()')) + suffix,1)
++tables = [c.create_string_buffer(4128) for _ in range(8)]
++def exercise(i):
++    base = c.addressof(tables[i])
++    c.c_uint64.from_address(base+16).value = 0xFEEDFACE00000001
++    ids = []
++    for n in range(3000):
++        slot = base+32+64*(n%64)
++        token = issue(base,slot)
++        assert c.c_uint64.from_address(slot).value == token
++        ids.append(token)
++    reset(base)
++    assert c.c_uint64.from_address(base+16).value == 0xFEEDFACE00000000
++    return ids
++
++with ThreadPoolExecutor(max_workers=8) as pool:
++    tokens = sorted(t for group in pool.map(exercise,range(8)) for t in group)
++assert tokens == [(3<<62)+n for n in range(1,24001)]
++print('PASS worker buffer bounds, isolated errors, 24000 concurrent x64 socket token allocations')
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 28e08a0..2d13a91 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -561,2 +561,3 @@ namespace STL.Compiler.Native
+             {
++                case "threadNetBuffer": case "threadNetCapacity":
+                 case "ipv4": case "tcpOpen": case "tcpBind": case "tcpConnect": case "tcpListen":
+@@ -705,3 +706,3 @@ namespace STL.Compiler.Native
+             int arity = name == "ipv4" ? 4 :
+-                name == "tcpOpen" || name == "tcpCount" || name == "tcpCloseAll" || name == "tcpError" ? 0 :
++                name == "threadNetBuffer" || name == "threadNetCapacity" || name == "tcpOpen" || name == "tcpCount" || name == "tcpCloseAll" || name == "tcpError" ? 0 :
+                 name == "tcpBind" || name == "tcpConnect" || name == "tcpSend" || name == "tcpReceive" ||
+@@ -714,2 +715,3 @@ namespace STL.Compiler.Native
+                 case "ipv4": return ValueKind.uint32;
++                case "threadNetBuffer": case "threadNetCapacity":
+                 case "tcpOpen": case "tcpAccept": case "tcpCount": case "tcpCloseAll": return ValueKind.uint64;
+@@ -722,2 +724,6 @@ namespace STL.Compiler.Native
+ 
++        private FunctionInfo inferringFunction;
++        private bool workerNetworkUsed;
++        private ForeignSignature workerAlloc, workerFree;
++
+         private void PrepareTcpImports()
+@@ -725,2 +731,9 @@ namespace STL.Compiler.Native
+             if (!tcpApiUsed) return;
++            foreach (FunctionInfo info in functionOrder)
++                if (info.Network && IsThreadSpecialization(info)) workerNetworkUsed = true;
++            if (workerNetworkUsed)
++            {
++                workerAlloc = ThreadImport("kernel32.dll", "VirtualAlloc");
++                workerFree = ThreadImport("kernel32.dll", "VirtualFree");
++            }
+             foreach (string export in new[] { "WSAStartup", "WSACleanup", "WSASocketW", "WSAGetLastError",
+@@ -923,2 +936,3 @@ namespace STL.Compiler.Native
+             internal ValueKind[] ParameterKinds;
++            internal bool Network;
+             internal ValueKind? ReturnKind;
+@@ -1218,2 +1232,7 @@ namespace STL.Compiler.Native
+             if (tcpPollUsed) emitter.EmitTcpPollRuntime(tcpImports["select"], tcpImports["__WSAFDIsSet"], tcpImports["WSAGetLastError"]);
++            if (workerNetworkUsed)
++            {
++                emitter.EmitTcpRuntime(tcpImports["closesocket"], tcpImports["WSAGetLastError"], true);
++                if (tcpPollUsed) emitter.EmitTcpPollRuntime(tcpImports["select"], tcpImports["__WSAFDIsSet"], tcpImports["WSAGetLastError"], true);
++            }
+             if (tcpResolveUsed) emitter.EmitTcpResolveRuntime(tcpImports["GetAddrInfoW"], tcpImports["FreeAddrInfoW"]);
+@@ -1224,2 +1243,8 @@ namespace STL.Compiler.Native
+ 
++        private bool IsThreadSpecialization(FunctionInfo info)
++        {
++            return threadEntries.ContainsKey(info.Definition.NativeName) &&
++                Array.TrueForAll(info.ParameterKinds, kind => kind == ValueKind.uint64);
++        }
++
+         private void EmitFunction(FunctionInfo info)
+@@ -1234,4 +1259,4 @@ namespace STL.Compiler.Native
+             // registry. Dedicated workers also use a Win32-only failure path.
+-            bool nativeThread = threadEntries.ContainsKey(info.Definition.NativeName) &&
+-                Array.TrueForAll(info.ParameterKinds, kind => kind == ValueKind.uint64);
++            bool nativeThread = IsThreadSpecialization(info);
++            bool privateNetwork = nativeThread && info.Network;
+             bool worker = nativeThread || (info.ParameterKinds.Length == 1 &&
+@@ -1252,2 +1277,4 @@ namespace STL.Compiler.Native
+             InitializeNumber("zero", 0);
++            // Copy all incoming arguments before the allocation can clobber RCX.
++            if (privateNetwork) emitter.BeginWorkerNetwork(workerAlloc);
+             EmitStatement(info.Definition.NativeBody);
+@@ -1255,2 +1282,3 @@ namespace STL.Compiler.Native
+             emitter.Mark(returnTarget);
++            if (privateNetwork) emitter.EndWorkerNetwork(workerFree);
+             emitter.EndFrame(false);
+@@ -1317,3 +1345,5 @@ namespace STL.Compiler.Native
+                         locals.Add(info.Definition.NativeParameters[j], info.ParameterKinds[j]);
++                    inferringFunction = info;
+                     InferStatement(info.Definition.NativeBody, locals, info);
++                    inferringFunction = null;
+                     if (CanFallThrough(info.Definition.NativeBody))
+@@ -1378,4 +1408,13 @@ namespace STL.Compiler.Native
+ 
++        // Numeric, synchronous calls only. No managed strings, DNS or IOCP state.
++        private static bool IsWorkerNetworkCall(string name)
++        {
++            if (name == "ipv4" || name == "tcpResolve4" || name == "tcpResolveAll4" ||
++                name == "ipv6Endpoint" || name == "ipv6Text" || name == "netResolve6") return false;
++            return IsTcpIntrinsic(name) || IsUdpIntrinsic(name) || IsIpv6Intrinsic(name) || IsMulticastIntrinsic(name);
++        }
++
+         private static bool IsNativeThreadWorkerIntrinsic(string name)
+         {
++            if (name == "ipv4" || IsWorkerNetworkCall(name)) return true;
+             if (name == "threadId" || name == "threadSleep" || name == "atomicFence" ||
+@@ -1418,3 +1457,3 @@ namespace STL.Compiler.Native
+             throw new CompilerException(nativeThread ?
+-                "Native threadStart: worker expressions require local numbers and approved atomic/bit/thread intrinsics." :
++                "Native threadStart: worker expressions require local numbers and approved atomic/bit/thread/network intrinsics." :
+                 "Native parallelPair: worker expressions must be numeric and contain no calls or references.", 0);
+@@ -1788,2 +1827,4 @@ namespace STL.Compiler.Native
+                 }
++                if (inferringFunction != null && IsWorkerNetworkCall(call.NativeName))
++                    inferringFunction.Network = true;
+                 if (IsMulticastIntrinsic(call.NativeName))
+@@ -3122,2 +3163,7 @@ namespace STL.Compiler.Native
+             ValueKind result = TcpResultKind(name, args.Count);
++            if (name == "threadNetBuffer" || name == "threadNetCapacity")
++            {
++                emitter.WorkerNetworkBuffer(name == "threadNetCapacity");
++                return result;
++            }
+             if (name == "ipv4")
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index fd99298..d9da067 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -71,3 +71,3 @@ namespace STL.Editor
+         private const string TlsBuiltins = "tlsUpgrade tlsRead tlsWrite tlsSetTimeouts tlsClose tlsCount tlsError tlsErrorDomain tlsCloseAll tlsProtocol tlsPending";
+-        private const string AsyncBuiltins = "netAsyncAttach netAsyncSend netAsyncRecv netAsyncWait netAsyncStatus netAsyncBytes netAsyncOpError netAsyncCopy netAsyncCancel netAsyncRelease netAsyncClose netAsyncCount netAsyncOpCount netAsyncError netAsyncErrorDomain netAsyncCloseAll netAsyncSocket netAsyncKind netAsyncPending netAsyncResolve4 netAsyncConnect4 netAsyncListen4 netAsyncAccept netAsyncPort netAsyncTake netAsyncAddress4 netAsyncResolve6 netAsyncAddress6 netAsyncConnect6 netAsyncListen6 netAsyncUdp4 netAsyncUdp6 netAsyncSendTo4 netAsyncSendTo6 netAsyncRecvFrom netAsyncSender4 netAsyncSenderPort netAsyncSender6 netAsyncTlsUpgrade netAsyncTlsUpgrade13 netAsyncTlsShutdown netAsyncTlsProtocol netAsyncTlsPending netAsyncTlsErrorDomain netAsyncTlsSetTimeouts netAsyncTlsWrite netAsyncTlsRead tlsUpgrade13 netAsyncWaitMany tlsAccept tlsAccept13 tlsServerReady tlsServerReady13 tlsIsServer netAsyncTlsAccept netAsyncTlsAccept13";
++        private const string AsyncBuiltins = "netAsyncAttach netAsyncSend netAsyncRecv netAsyncWait netAsyncStatus netAsyncBytes netAsyncOpError netAsyncCopy netAsyncCancel netAsyncRelease netAsyncClose netAsyncCount netAsyncOpCount netAsyncError netAsyncErrorDomain netAsyncCloseAll netAsyncSocket netAsyncKind netAsyncPending netAsyncResolve4 netAsyncConnect4 netAsyncListen4 netAsyncAccept netAsyncPort netAsyncTake netAsyncAddress4 netAsyncResolve6 netAsyncAddress6 netAsyncConnect6 netAsyncListen6 netAsyncUdp4 netAsyncUdp6 netAsyncSendTo4 netAsyncSendTo6 netAsyncRecvFrom netAsyncSender4 netAsyncSenderPort netAsyncSender6 netAsyncTlsUpgrade netAsyncTlsUpgrade13 netAsyncTlsShutdown netAsyncTlsProtocol netAsyncTlsPending netAsyncTlsErrorDomain netAsyncTlsSetTimeouts netAsyncTlsWrite netAsyncTlsRead tlsUpgrade13 netAsyncWaitMany tlsAccept tlsAccept13 tlsServerReady tlsServerReady13 tlsIsServer netAsyncTlsAccept netAsyncTlsAccept13 threadNetBuffer threadNetCapacity";
+         private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins + " " + MulticastBuiltins + " " + TlsBuiltins + " " + AsyncBuiltins);

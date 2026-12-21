@@ -1,0 +1,112 @@
+// Numeric statistics use float64. Very large integers can round.
+// Empty data returns zero. Sample variance requires at least two elements
+// and returns zero otherwise. Both Sorted functions require ascending data.
+import stl stlmath
+import stl stlcollections
+
+public function statsMean(data) {
+    stlMeanValue = float64 0
+    stlMeanIndex = 0
+    stlMeanEnd = len(data)
+    while stlMeanIndex < stlMeanEnd {
+        stlMeanValue += (float64 data[stlMeanIndex] - stlMeanValue) / float64 (stlMeanIndex + 1)
+        stlMeanIndex++
+    }
+    return stlMeanValue
+}
+
+// Welford's sum of squared deviations from the mean.
+public function statsM2(data) {
+    stlM2Mean = float64 0
+    stlM2Total = float64 0
+    stlM2Index = 0
+    stlM2End = len(data)
+    while stlM2Index < stlM2End {
+        stlM2Value = float64 data[stlM2Index]
+        stlM2Delta = stlM2Value - stlM2Mean
+        stlM2Index++
+        stlM2Mean += stlM2Delta / float64 stlM2Index
+        stlM2Total += stlM2Delta * (stlM2Value - stlM2Mean)
+    }
+    return stlM2Total
+}
+
+public function statsVariance(data) {
+    if len(data) < 2 { return float64 0 }
+    return statsM2(data) / float64 len(data)
+}
+
+public function statsSampleVariance(data) {
+    if len(data) < 2 { return float64 0 }
+    return statsM2(data) / float64 (len(data) - 1)
+}
+
+public function statsStdDev(data) {
+    return mathSqrt(statsVariance(data))
+}
+
+public function statsSampleStdDev(data) {
+    return mathSqrt(statsSampleVariance(data))
+}
+
+public function statsMin(data) {
+    stlMinEnd = len(data)
+    if stlMinEnd == 0 { return float64 0 }
+    stlMinResult = float64 data[0]
+    stlMinIndex = 1
+    while stlMinIndex < stlMinEnd {
+        if float64 data[stlMinIndex] < stlMinResult { stlMinResult = float64 data[stlMinIndex] }
+        stlMinIndex++
+    }
+    return stlMinResult
+}
+
+public function statsMax(data) {
+    stlMaxEnd = len(data)
+    if stlMaxEnd == 0 { return float64 0 }
+    stlMaxResult = float64 data[0]
+    stlMaxIndex = 1
+    while stlMaxIndex < stlMaxEnd {
+        if float64 data[stlMaxIndex] > stlMaxResult { stlMaxResult = float64 data[stlMaxIndex] }
+        stlMaxIndex++
+    }
+    return stlMaxResult
+}
+
+public function statsRange(data) {
+    return statsMax(data) - statsMin(data)
+}
+
+// Ascending sorted input. Linear interpolation at p*(n-1), p clamped to [0,1].
+public function statsQuantileSorted(data probability) {
+    stlQuantSize = len(data)
+    if stlQuantSize == 0 { return float64 0 }
+    stlQuantP = mathClamp(probability 0 1)
+    stlQuantPosition = stlQuantP * float64 (stlQuantSize - 1)
+    stlQuantLower = int64 stlQuantPosition
+    stlQuantFraction = stlQuantPosition - float64 stlQuantLower
+    if stlQuantFraction == float64 0 { return float64 data[stlQuantLower] }
+    return mathLerp(data[stlQuantLower] data[stlQuantLower + int64 1] stlQuantFraction)
+}
+
+public function statsMedianSorted(data) {
+    return statsQuantileSorted(data 0.5)
+}
+
+// Unsorted input. Sort a private float64 copy to preserve the original.
+public function statsQuantile(data probability) {
+    stlQuantCopySize = len(data)
+    if stlQuantCopySize == 0 { return float64 0 }
+    stlQuantCopy = newNDArray(stlQuantCopySize float64 0)
+    stlQuantCopyIndex = 0
+    while stlQuantCopyIndex < stlQuantCopySize {
+        stlQuantCopy[stlQuantCopyIndex] = float64 data[stlQuantCopyIndex]
+        stlQuantCopyIndex++
+    }
+    collectionsSort(stlQuantCopy)
+    return statsQuantileSorted(stlQuantCopy probability)
+}
+
+public function statsMedian(data) {
+    return statsQuantile(data 0.5)
+}

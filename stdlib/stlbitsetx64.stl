@@ -1,0 +1,13 @@
+// Native x64 only. The register implementation comes from package 02.
+import stl stlbitsx64
+
+public function bitSetCountX64(items) {
+    stlSetTotal = uint64 0
+    stlSetCursor = 1
+    stlSetLimit = len(items)
+    while stlSetCursor < stlSetLimit {
+        stlSetTotal += bitsX64PopCount(items[stlSetCursor])
+        stlSetCursor++
+    }
+    return stlSetTotal
+}

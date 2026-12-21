@@ -1,0 +1,15 @@
+// Native x64. Requires package 02.
+import stl stlbitset
+import stl stlbitsetx64
+
+stlTestBits = bitSetCreate(130)
+stlTestPos = 0
+while stlTestPos < 130 {
+    bitSetAdd(stlTestBits stlTestPos)
+    stlTestPos += 3
+}
+if bitSetCountX64(stlTestBits) == uint64 44 {
+    writeln "PASS STL bitset x64"
+} else {
+    writeln "FAIL STL bitset x64"
+}

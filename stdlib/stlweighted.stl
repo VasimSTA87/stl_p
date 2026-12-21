@@ -1,0 +1,58 @@
+// Directed weighted graph. The first blocks match graphCreate from 06.
+// Append one int64 cost per reserved arc. Use weightedAddArc/Link to write.
+// graphHasArc, graphBfs and graphTopological can read this representation.
+import stl stlgraph
+import stl stlcostroute
+
+public function weightedCreate(vertices capacity) {
+    stlWN = int64 vertices
+    stlWCap = int64 capacity
+    if stlWN < int64 0 { stlWN = int64 0 }
+    if stlWCap < int64 0 { stlWCap = int64 0 }
+    stlWNew = newNDArray(int64 3 + stlWN + int64 3 * stlWCap int64 0)
+    stlWNew[0] = stlWN
+    stlWNew[2] = stlWCap
+    return stlWNew
+}
+
+// Return 0 on invalid endpoints, negative cost or insufficient capacity.
+public function weightedAddArc(graph origin target weight) {
+    stlWCost = int64 weight
+    if stlWCost < int64 0 { return uint1 0 }
+    stlWBase = int64 3 + graph[0] + int64 2 * graph[2]
+    if int64 len(graph) != stlWBase + graph[2] { return uint1 0 }
+    stlWIndex = stlWBase + graph[1]
+    if !graphAddArc(graph origin target) { return uint1 0 }
+    graph[stlWIndex] = stlWCost
+    return uint1 1
+}
+
+// Both directions have the same cost. Reserve two slots before writing.
+public function weightedAddLink(graph a b weight) {
+    if graph[2] - graph[1] < int64 2 { return uint1 0 }
+    if !weightedAddArc(graph a b weight) { return uint1 0 }
+    return weightedAddArc(graph b a weight)
+}
+
+// All destinations, O((V + E) log(V + 1)) time, O(V) extra space.
+// An invalid source or a mismatched layout returns an all-unreachable tree.
+public function weightedDijkstra(graph source) {
+    stlWDN = graph[0]
+    stlWDStart = int64 3 + stlWDN
+    stlWDWeights = stlWDStart + int64 2 * graph[2]
+    if int64 len(graph) != stlWDWeights + graph[2] { return costTree(stlWDN int64 -1) }
+    stlWDTree = costTree(stlWDN source)
+    stlWDHeap = indexHeapCreate(stlWDN)
+    indexHeapOffer(stlWDHeap source 0)
+    while indexHeapSize(stlWDHeap) > int64 0 {
+        stlWDV = indexHeapPop(stlWDHeap)
+        stlWDSlot = graph[int64 3 + stlWDV]
+        while stlWDSlot != int64 0 {
+            stlWDIndex = (stlWDSlot - stlWDStart) / int64 2
+            stlWDWeight = graph[stlWDWeights + stlWDIndex]
+            costRelax(stlWDTree stlWDHeap stlWDV graph[stlWDSlot] stlWDWeight)
+            stlWDSlot = graph[stlWDSlot + int64 1]
+        }
+    }
+    return stlWDTree
+}

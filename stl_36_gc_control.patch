@@ -1,0 +1,656 @@
+diff --git a/ROADMAP.md b/ROADMAP.md
+index f2828ad..7a1fa1d 100644
+--- a/ROADMAP.md
++++ b/ROADMAP.md
+@@ -218,3 +218,10 @@
+ - Звільнення після останнього посилання та очищення після threadJoinAll
+   під час штатного виходу. Керовані об’єкти GC залишаються в головному потоці.
+ - Додано тест із gcCollect під час роботи потоків для перевірки на Windows x64.
++
++### 0.3 — патч 36. Координація збирання сміття
++- Робочі потоки можуть надсилати нумеровані запити до GC. Головний
++  потік обробляє їх при виділенні, після приєднання потоків або явно.
++- [Статистика та керування порогом](docs/STL-GC-CONTROL.md).
++  Сканування коренів і звільнення керованих об’єктів виконує головний потік.
++- Додано тест одночасних запитів і перевірку збереження живих об’єктів.
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index b9f90fd..72112da 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -2369,12 +2369,14 @@ namespace STL.Compiler.Native
+             CheckThreadOwner(id);
+             LoadPointerRcx(token); CallRaw(threadFind);
+             Emit(0x48, 0x89, 0xC1); CallRaw(threadJoinSlot);
++            PollAfterJoin();
+         }
+ 
+         public void MachineThreadJoinAll(ForeignSignature id)
+         {
+             CheckThreadOwner(id);
+             CallRaw(threadJoinAll);
++            PollAfterJoin();
+         }
+ 
+         public void MachineThreadCount(ForeignSignature id)
+@@ -5592,6 +5594,111 @@ namespace STL.Compiler.Native
+             Emit(0xF2, 0x48, 0x0F, 0x2A, 0xC0); // cvtsi2sd xmm0, rax
+         }
+ 
++        // Aligned Win64 words. Only Requested has multiple writers. The owner
++        // publishes Completed after the sweep, never from a fresh request load.
++        private const int Requested = 0, Completed = 8, Collections = 16, LastFreed = 24,
++            Freed = 32, Peak = 40, Objects = 48, Threshold = 56;
++        private int gcState = -1;
++
++        public void EnableGcControl()
++        {
++            var data = new byte[64];
++            BitConverter.GetBytes(8388608L).CopyTo(data, Threshold);
++            gcState = ReserveData(data, 16);
++        }
++
++        private void GcPendingFlags()
++        {
++            Emit(0x48, 0x8B, 0x05); DataReference(gcState + Requested);
++            Emit(0x48, 0x3B, 0x05); DataReference(gcState + Completed);
++        }
++
++        private void GcRequest()
++        {
++            Emit(0xB8); Int32(1);
++            Emit(0xF0, 0x48, 0x0F, 0xC1, 0x05); DataReference(gcState + Requested);
++            Emit(0x48, 0xFF, 0xC0);
++            RuntimeCheck(0x85, "gc: request counter exhausted");
++            RaxToValue();
++        }
++
++        private void GcPoll()
++        {
++            var idle = new Label(); var done = new Label();
++            GcPendingFlags(); JumpCondition(0x84, idle);
++            CallRaw(heapCollect);
++            LoadInteger(1); Jump(done);
++            Mark(idle); LoadInteger(0);
++            Mark(done);
++        }
++
++        private void PollAfterJoin()
++        {
++            if (gcState < 0) return;
++            var done = new Label();
++            GcPendingFlags(); JumpCondition(0x84, done);
++            int result = NewSlot(); StoreSlot(result);
++            CallRaw(heapCollect);
++            LoadSlot(result);
++            Mark(done);
++        }
++
++        public void GcControl(string name, ForeignSignature owner)
++        {
++            if (gcState < 0) throw new InvalidOperationException("Missing GC control state.");
++            int offset;
++            switch (name)
++            {
++                case "gcRequest": GcRequest(); return;
++                case "gcPending":
++                    GcPendingFlags();
++                    Emit(0x0F, 0x97, 0xC0, 0x0F, 0xB6, 0xC0); // requested > completed
++                    RaxToValue(); return;
++                case "gcRequested": offset = Requested; break;
++                case "gcCompleted": offset = Completed; break;
++                case "gcPoll": CheckThreadOwner(owner); GcPoll(); return;
++                case "gcCollections": offset = Collections; break;
++                case "gcLastFreedBytes": offset = LastFreed; break;
++                case "gcFreedBytes": offset = Freed; break;
++                case "gcPeakBytes": offset = Peak; break;
++                case "gcLiveObjects": offset = Objects; break;
++                case "gcThreshold": offset = Threshold; break;
++                case "gcBudgetBytes":
++                    Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcBudget);
++                    RaxToValue(); return;
++                case "gcSetThreshold":
++                    int size = NewSlot(); StoreSlot(size);
++                    CheckThreadOwner(owner);
++                    LoadSlot(size); ValueToRax();
++                    CompareRaxConstant(131072); RuntimeCheck(0x83, "gc: threshold below 128 KiB");
++                    CompareRaxConstant(67108864); RuntimeCheck(0x86, "gc: threshold above 64 MiB");
++                    Emit(0x48, 0x87, 0x05); DataReference(gcState + Threshold);
++                    RaxToValue(); return;
++                default: throw new InvalidOperationException("Unknown GC operation.");
++            }
++            Emit(0x48, 0x8B, 0x05); DataReference(gcState + offset);
++            RaxToValue();
++        }
++
++        private void GcBeginSweep(int ticket, int before)
++        {
++            Emit(0x48, 0x8B, 0x05); DataReference(gcState + Requested);
++            Emit(0x48, 0x89, 0x84, 0x24); Int32(ticket);
++            Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcLive);
++            Emit(0x48, 0x89, 0x84, 0x24); Int32(before);
++        }
++
++        private void GcFinishSweep(int ticket, int before)
++        {
++            Emit(0x48, 0x8B, 0x84, 0x24); Int32(before);
++            Emit(0x48, 0x2B, 0x05); DataReference(PeWriter.GcLive);
++            Emit(0x48, 0x89, 0x05); DataReference(gcState + LastFreed);
++            Emit(0x48, 0x01, 0x05); DataReference(gcState + Freed);
++            Emit(0x48, 0xFF, 0x05); DataReference(gcState + Collections);
++            Emit(0x48, 0x8B, 0x84, 0x24); Int32(ticket);
++            Emit(0x48, 0x89, 0x05); DataReference(gcState + Completed);
++        }
++
+         public void GcLiveBytes()
+         {
+             Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcLive);
+@@ -5719,8 +5826,17 @@ namespace STL.Compiler.Native
+             Emit(0xB8); Int32(131072); // at least one collection per 64 small allocations
+             Mark(useSize);
+             Emit(0x48, 0x89, 0x84, 0x24); Int32(charge);
++            var collect = new Label();
++            if (gcState >= 0)
++            {
++                GcPendingFlags(); JumpCondition(0x85, collect);
++                Emit(0x48, 0x8B, 0x84, 0x24); Int32(charge);
++            }
+             Emit(0x48, 0x03, 0x05); DataReference(PeWriter.GcBudget);
+-            Emit(0x48, 0x3D); Int32(8388608); JumpCondition(0x82, allocate);
++            if (gcState >= 0) { Emit(0x48, 0x3B, 0x05); DataReference(gcState + Threshold); }
++            else { Emit(0x48, 0x3D); Int32(8388608); }
++            JumpCondition(0x82, allocate);
++            Mark(collect);
+             CallRaw(heapCollect);
+             Mark(allocate);
+             LoadPointerRcx(size);
+@@ -5735,6 +5851,16 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0x89, 0x48, 0x08); // [rax+8] = size + header
+             Emit(0x48, 0x01, 0x0D); DataReference(PeWriter.GcLive);
+             Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcObjects);
++            if (gcState >= 0)
++            {
++                var skipPeak = new Label();
++                Emit(0x48, 0xFF, 0x05); DataReference(gcState + Objects);
++                Emit(0x48, 0x8B, 0x0D); DataReference(PeWriter.GcLive);
++                Emit(0x48, 0x3B, 0x0D); DataReference(gcState + Peak);
++                JumpCondition(0x86, skipPeak);
++                Emit(0x48, 0x89, 0x0D); DataReference(gcState + Peak);
++                Mark(skipPeak);
++            }
+             LoadPointerRcx(charge);
+             Emit(0x48, 0x01, 0x0D); DataReference(PeWriter.GcBudget);
+             Emit(0x48, 0x83, 0xC0, 0x10); // return payload, not allocation header
+@@ -5747,6 +5873,12 @@ namespace STL.Compiler.Native
+             Mark(heapCollect);
+             BeginFrame(false);
+             int link = NewSlot(); int changed = NewSlot();
++            int ticket = -1, before = -1;
++            if (gcState >= 0)
++            {
++                ticket = NewSlot(); before = NewSlot();
++                GcBeginSweep(ticket, before);
++            }
+             var pass = new Label(); var candidate = new Label(); var frame = new Label(); var scan = new Label();
+             var nextFrame = new Label(); var mark = new Label(); var advance = new Label(); var passEnd = new Label();
+             var heapScan = new Label(); var owner = new Label(); var cell = new Label(); var nextCell = new Label(); var nextOwner = new Label();
+@@ -5807,6 +5939,7 @@ namespace STL.Compiler.Native
+             Emit(0x48, 0x89, 0x10);
+             Emit(0x8B, 0x51, 0x08); // size only, not flags
+             Emit(0x48, 0x29, 0x15); DataReference(PeWriter.GcLive);
++            if (gcState >= 0) { Emit(0x48, 0xFF, 0x0D); DataReference(gcState + Objects); }
+             CallImport(PeWriter.FreeIat); Jump(sweep);
+             Mark(keep);
+             Emit(0x83, 0x61, 0x0C, 0xFE); // clear mark, preserve array flag
+@@ -5814,6 +5947,7 @@ namespace STL.Compiler.Native
+             Mark(done);
+             Emit(0x31, 0xC0);
+             Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcBudget);
++            if (gcState >= 0) GcFinishSweep(ticket, before);
+             Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcLive);
+             EndFrame(false);
+         }
+diff --git a/docs/STL-GC-CONTROL.md b/docs/STL-GC-CONTROL.md
+new file mode 100644
+index 0000000..f60eb92
+--- /dev/null
++++ b/docs/STL-GC-CONTROL.md
+@@ -0,0 +1,81 @@
++# Запити до GC у нативному STL x64
++
++Патч 36 дозволяє кільком потокам попросити головний потік зібрати
++сміття. Вони передають лише номер запиту. Головний потік сканує власні
++зареєстровані кадри й досяжні об’єкти. Робочі потоки не отримують
++доступу до керованих масивів, рядків чи самої процедури gcCollect.
++
++## Приклад
++
++```stl
++function ask() {
++    return gcRequest()
++}
++
++job = threadStart("ask")
++ticket = threadJoin(job)
++writeln ticket
++writeln gcCompleted() >= ticket
++```
++
++У новому процесі обидва рядки мають вивести 1. Після завершення
++робочого потоку threadJoin обробляє запити до повернення результату.
++
++## Протокол
++
++| Виклик | Тип | Значення |
++|---|---|---|
++| gcRequest() | uint64 | Атомарно видає наступний номер від 1. Не чекає на GC |
++| gcRequested() | uint64 | Останній виданий номер, спочатку 0 |
++| gcCompleted() | uint64 | Найбільший номер, охоплений завершеним проходом, спочатку 0 |
++| gcPending() | uint1 | Ознака необроблених запитів на момент перевірки |
++| gcPoll() | uint1 | Головний потік виконує один прохід за наявності запитів і повертає 1. Інакше повертає 0 |
++
++Перші чотири функції доступні й усередині threadStart. Для перевірки
++власного запиту порівнюйте gcCompleted() з його номером. Кілька
++запитів до початку проходу об’єднуються. Запит, отриманий після
++зчитування номера на початку проходу, залишається до наступного.
++
++Головний потік перевіряє запити перед керованим виділенням пам’яті,
++після threadJoin і threadJoinAll, включно зі штатним завершенням.
++Явний gcCollect() також підтверджує запити. Його результат і результат
++gcLiveBytes() зберігають попередній тип Number.
++
++У тривалому циклі без керованих виділень викликайте gcPoll() між
++порціями роботи. threadWait і threadReady не обробляють запити.
++Не чекайте всередині робочого потоку на підтвердження, якщо головний
++потік уже чекає його завершення. Це створює взаємне блокування.
++Фіксованого часу обробки запиту немає.
++
++## Діагностика головного потоку
++
++Наступні виклики повертають uint64.
++
++| Виклик | Що вимірюється |
++|---|---|
++| gcCollections() | Кількість завершених проходів з усіх причин |
++| gcLiveObjects() | Кількість керованих блоків, які ще не звільнено |
++| gcPeakBytes() | Максимальний одночасний обсяг керованих блоків із заголовками |
++| gcLastFreedBytes() | Звільнено останнім проходом, включно із заголовками |
++| gcFreedBytes() | Усього звільнено від початку програми |
++| gcBudgetBytes() | Накопичена вага виділень після останнього проходу |
++| gcThreshold() | Поріг автоматичного запуску, початково 8 МіБ |
++| gcSetThreshold(n) | Змінює поріг у байтах і повертає попередній |
++
++Вага одного виділення дорівнює більшому зі значень — розміру запиту
++або 131072 байтів. Коли поточна вага разом із черговим запитом
++досягає порога, GC працює перед виділенням. Поріг від 131072 до
++67108864 включно. Зміна діє при наступному виділенні. Це не ліміт
++використання оперативної пам’яті. GC може зберігати недосяжні об’єкти
++до наступного проходу або через збіг числового значення з адресою.
++
++Приватні й спільні ручні блоки мають окрему статистику. Їхній час
++життя не змінюється. Компілятор додає стан координації та перевірки
++лише для програм, які використовують нові функції.
++
++## Перевірка
++
++- У Windows після збирання запустіть NativeThreadsSmoke.ps1. Приклад
++  із двома потоками міститься у [NativeGcControl.stl](../tests/NativeGcControl.stl).
++- У Linux x64 запустіть `python tests/verify_gc_control.py`. Перевірка
++  виконує виділені з X64Emitter інструкції з адаптерами для викликів CRT.
+diff --git a/docs/STL-NATIVE-THREADS.md b/docs/STL-NATIVE-THREADS.md
+index e263505..1ba079c 100644
+--- a/docs/STL-NATIVE-THREADS.md
++++ b/docs/STL-NATIVE-THREADS.md
+@@ -49,6 +49,7 @@ local-variable, branch and numeric rules.
+ 
+ Workers may use:
+ 
++- Since patch 36, [GC requests and progress queries](STL-GC-CONTROL.md).
+ - Since patch 35, [shared byte blocks](STL-SHARED-MEMORY.md) with independent handles, slices and synchronized operations.
+ - Since patch 34, [checked worker memory](STL-WORKER-MEMORY.md) with automatic cleanup.
+ - Since patch 33, [private TCP and UDP sockets](STL-NATIVE-THREAD-NETWORK.md), polling and numeric endpoints.
+@@ -63,7 +64,7 @@ Workers may use:
+ They may not call other user functions (including recursive calls), raw
+ non-atomic memory intrinsics, register/machine blocks, arbitrary DLLs,
+ console/file/GUI I/O, constructors, structure helpers, array/string
+-operations, GC, the owner allocator or thread lifecycle operations.
++operations, direct garbage collection, the owner allocator or thread lifecycle operations.
+ 
+ This conservative whitelist keeps worker frames off the global GC root
+ registry. It does not make GC or the manual allocation registry thread-safe.
+diff --git a/tests/NativeGcControl.expected.txt b/tests/NativeGcControl.expected.txt
+new file mode 100644
+index 0000000..5a73ec1
+--- /dev/null
++++ b/tests/NativeGcControl.expected.txt
+@@ -0,0 +1,22 @@
++1
++1
++2000
++0
++1
++1
++0
++0
++2000
++1
++18446744073709551615
++18446744073709551615
++keep me
++42
++1
++1
++18446744073709551615
++2001
++0
++1
++2003
++0
+diff --git a/tests/NativeGcControl.stl b/tests/NativeGcControl.stl
+new file mode 100644
+index 0000000..0b587e6
+--- /dev/null
++++ b/tests/NativeGcControl.stl
+@@ -0,0 +1,41 @@
++// threadWait observes termination without consuming the token or servicing GC.
++function requestBatch(n) {
++    i = uint64 0
++    while i < n {
++        gcRequest()
++        i = i + uint64 1
++    }
++    return uint64 18446744073709551615
++}
++
++a = newArray("keep" + " me" "other")
++b = newArray(uint16 21 42)
++baseline = gcCollections()
++first = threadStart("requestBatch" 1000)
++second = threadStart("requestBatch" 1000)
++writeln threadWait(first 10000)
++writeln threadWait(second 10000)
++writeln gcRequested()
++writeln gcCompleted()
++writeln gcPending()
++writeln gcPoll()
++writeln gcPending()
++writeln gcPoll()
++writeln gcCompleted()
++writeln gcCollections() - baseline
++writeln threadJoin(first)
++writeln threadJoin(second)
++writeln arrGetString(a 0)
++writeln b[1]
++writeln gcLiveObjects() > uint64 0
++writeln gcPeakBytes() > uint64 0
++
++third = threadStart("requestBatch" 1)
++writeln threadJoin(third)
++writeln gcCompleted()
++writeln gcPending()
++
++threadStart("requestBatch" 2)
++writeln threadJoinAll()
++writeln gcCompleted()
++writeln gcPending()
+diff --git a/tests/NativeThreadsSmoke.ps1 b/tests/NativeThreadsSmoke.ps1
+index bb22821..d3cf57d 100644
+--- a/tests/NativeThreadsSmoke.ps1
++++ b/tests/NativeThreadsSmoke.ps1
+@@ -57,6 +57,23 @@ try {
+     Test-Run $source $expected
+     Write-Host 'PASS dedicated threads, wait, exact results, owner GC, atomic sharing and token reuse'
+ 
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeGcControl.stl')
++    $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeGcControl.expected.txt')).Trim() -replace "`r`n","`n"
++    Test-Run $source $expected
++    Test-Run 'writeln gcThreshold() writeln gcSetThreshold(262144) writeln gcThreshold() writeln gcSetThreshold(8388608)' "8388608`n8388608`n262144`n262144"
++    Test-Run 'writeln gcRequest() a=newArray(uint8 1 2) writeln gcCompleted() writeln gcBudgetBytes() writeln a[1]' "1`n1`n131072`n2"
++    Test-Run 'gcRequest() gcCollect() writeln gcCompleted() writeln gcPoll() writeln gcBudgetBytes()' "1`n0`n0"
++    Test-Run 'function issue() { t=gcRequest() if gcPending() { return gcRequested() } return gcCompleted() } a=threadStart("issue") writeln threadJoin(a) writeln gcCompleted()' "1`n1"
++    Test-Run 'function dropArray() { a=newArray(uint8 1 2) return 0 } dropArray() gcCollect() writeln gcLastFreedBytes()>uint64 0 writeln gcFreedBytes()>=gcLastFreedBytes()' "1`n1"
++    Test-Run 'gcSetThreshold(131071)' 'threshold below 128 KiB' 2
++    Test-Run 'gcSetThreshold(67108865)' 'threshold above 64 MiB' 2
++    foreach ($bad in @('gcRequest(1)', 'gcPoll(1)', 'gcSetThreshold()', 'gcCompleted(1)',
++        'function gcRequest() { return uint64 1 }',
++        'function bad() { gcPoll() return uint64 1 } threadStart("bad")',
++        'function bad() { gcSetThreshold(262144) return uint64 1 } threadStart("bad")',
++        'function bad() { return gcLiveObjects() } threadStart("bad")')) { Test-Rejected $bad }
++    Write-Host 'PASS GC tickets, polling, thresholds, telemetry, live roots and worker restrictions'
++
+     $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeSharedMemory.stl')
+     $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeSharedMemory.expected.txt')).Trim() -replace "`r`n","`n"
+     Test-Run $source $expected
+diff --git a/tests/verify_gc_control.py b/tests/verify_gc_control.py
+new file mode 100644
+index 0000000..1035922
+--- /dev/null
++++ b/tests/verify_gc_control.py
+@@ -0,0 +1,150 @@
++"""Linux x64: run allocator, mark/sweep and request opcodes extracted from X64Emitter.
++Use local stand-ins for frame setup and Win64 calloc/free. No C# build required.
++"""
++import ctypes as c
++import mmap
++import re
++import struct
++from concurrent.futures import ThreadPoolExecutor
++from pathlib import Path
++
++native = Path(__file__).resolve().parents[1]/'STL/Compiler/Native'
++src = (native/'X64Emitter.cs').read_text()
++compiler = (native/'NativeCompiler.cs').read_text()
++assert src.count('PollAfterJoin();') == 2
++assert 'if (gcControlUsed) emitter.EnableGcControl();' in compiler
++assert 'WorkerGcQuery(name)' in compiler
++def method(name):
++    s = re.split(r'(?:private|public) void '+name+r'\([^)]*\)\s*\{',src)[1]
++    return s.split('\n        }',1)[0]
++
++# Relocate the selected emitter paths onto one code page and one data page.
++names = ['Requested','Completed','Collections','LastFreed','Freed','Peak','Objects','Threshold']
++data = {'gcState + '+n:4096+i*8 for i,n in enumerate(names)}
++data.update({'PeWriter.'+n:4160+i*8 for i,n in enumerate(['GcFrames','GcObjects','GcLive','GcBudget','CallocIat','FreeIat'])})
++code = bytearray()
++labels = {}
++patches = []
++def emit(b):
++    code.extend(bytes.fromhex(b))
++def ref(name):
++    patches.append((len(code),name))
++    code.extend(bytes(4))
++def mark(name):
++    assert name not in labels
++    labels[name] = len(code)
++def number(n):
++    return struct.pack('<I',n)
++
++def assemble(name,scope,slots):
++    body = re.sub('//[^\n]*','',method(name))
++    body = body.replace('else { Emit(0x48, 0x3D); Int32(8388608); }','')
++    def target(x):
++        return x if x in ('heapCollect','heapAllocate') else scope+'.'+x
++    for fn,arg in re.findall(r'\b(\w+)\(([^();]*)\);',body):
++        args=[v.strip() for v in arg.split(',')]
++        if fn=='Emit': code.extend(int(x,0) for x in args)
++        elif fn=='Int32': code.extend(number(slots[arg] if arg in slots else int(arg)))
++        elif fn=='DataReference': ref(arg)
++        elif fn=='Mark': mark(target(arg))
++        elif fn=='Jump': emit('e9'); ref(target(arg))
++        elif fn=='JumpCondition': code.extend([15,int(args[0],0)]); ref(target(args[1]))
++        elif fn=='CallRaw': emit('e8'); ref(arg)
++        elif fn=='CallImport': emit('ff15'); ref(arg)
++        elif fn=='BeginFrame': emit('4881ec98000000')
++        elif fn=='EndFrame': emit('4881c498000000c3')
++        elif fn=='LoadPointerRcx': emit('488b8c24'); code.extend(number(slots[arg]))
++        elif fn in ('GcPendingFlags','GcBeginSweep','GcFinishSweep'):
++            assemble(fn,scope,slots)
++        elif fn=='LoadInteger': emit('48b8'); code.extend(struct.pack('<Q',int(arg)))
++        elif fn=='RuntimeCheck':
++            assert name=='GcRequest' and args[0]=='0x85'
++            emit('75020f0b')
++        elif fn=='StoreSlot': emit('f20f118424'); code.extend(number(slots[arg]))
++        elif fn=='LoadSlot': emit('f20f108424'); code.extend(number(slots[arg]))
++        elif fn not in ('NewSlot','Label','RaxToValue'): raise AssertionError((fn,arg))
++
++assemble('EmitCollector','gc',dict(link=112,changed=120,ticket=128,before=136))
++assemble('EmitAllocator','alloc',dict(size=112,charge=120))
++mark('request'); assemble('GcRequest','request',{}); emit('c3')
++mark('poll'); emit('4883ec28'); assemble('GcPoll','poll',{}); emit('4883c428c3')
++mark('allocate'); emit('4889f9e9'); ref('heapAllocate')
++mark('join'); emit('4881ec9800000066480f6ec7')
++assemble('PollAfterJoin','join',dict(result=112))
++emit('66480f7ec04881c498000000c3')
++
++u64 = c.c_uint64
++blocks = {}
++interrupt = False
++@c.CFUNCTYPE(u64,u64,u64)
++def allocate(n,one):
++    assert one==1
++    buf=c.create_string_buffer(n)
++    blocks[c.addressof(buf)]=buf
++    return c.addressof(buf)
++@c.CFUNCTYPE(None,u64)
++def release(p):
++    global interrupt
++    del blocks[p]
++    if interrupt:
++        interrupt=False
++        request()  # deterministic request inside the sweep, after the snapshot
++
++for name,callback in [('CallocIat',allocate),('FreeIat',release)]:
++    mark(name)
++    emit('4889cf4889d648b8')
++    code.extend(struct.pack('<Q',c.cast(callback,c.c_void_p).value))
++    emit('ffe0')
++for pos,name in patches:
++    addr=data[name] if name in data else labels[name]
++    struct.pack_into('<i',code,pos,addr-pos-4)
++assert len(code)<4096
++page=mmap.mmap(-1,8192,prot=mmap.PROT_READ|mmap.PROT_WRITE)
++base=c.addressof(c.c_char.from_buffer(page))
++page.write(code)
++assert c.CDLL(None).mprotect(c.c_void_p(base),4096,5)==0
++def word(addr): return u64.from_address(addr)
++def value(name): return word(base+data['gcState + '+name]).value
++def func(name,n=0): return c.CFUNCTYPE(u64,*([u64]*n))(base+labels[name])
++for name in ('CallocIat','FreeIat'):
++    word(base+data['PeWriter.'+name]).value=base+labels[name]
++request,poll,collect=func('request'),func('poll'),func('heapCollect')
++alloc,join=func('allocate',1),func('join',1)
++threshold=word(base+data['gcState + Threshold'])
++threshold.value=8388608
++assert poll()==0
++# A live root references another allocation through a tagged legacy cell.
++frame=(u64*3)()
++frame[1]=c.addressof(frame)+24
++word(base+data['PeWriter.GcFrames']).value=c.addressof(frame)
++parent=alloc(24)
++child=alloc(8)
++word(parent-8).value |= 2<<32
++word(parent).value=1
++word(parent+8).value=child
++word(parent+16).value=2
++frame[2]=parent
++garbage=alloc(16)
++assert value('Objects')==3 and value('Peak')==96
++assert request()==1 and request()==2
++interrupt=True
++assert poll()==1 and value('Completed')==2 and value('Requested')==3
++assert value('Objects')==2 and value('LastFreed')==32 and garbage-16 not in blocks
++assert child-16 in blocks and parent-16 in blocks
++assert poll()==1 and poll()==0 and value('Collections')==2
++frame[2]=0
++assert collect()==0 and value('Freed')==96 and value('LastFreed')==64 and not blocks
++assert request()==4
++alloc(8)
++assert value('Completed')==4 and value('Objects')==1
++threshold.value=262144
++alloc(8)
++assert value('Collections')==5 and value('Objects')==1
++def burst(_): return [request() for i in range(5000)]
++with ThreadPoolExecutor(max_workers=8) as pool:
++    ids=sorted(x for group in pool.map(burst,range(8)) for x in group)
++assert ids==list(range(5,40005))
++for result in (2**64-1,42):
++    assert join(result)==result
++assert value('Completed')==40004 and value('Collections')==6 and not blocks
++print('PASS 40000 concurrent requests, in-sweep request, live graph, allocator, budget, full-width joins and reclamation')
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index bb3a99d..5c45717 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -728,2 +728,20 @@ namespace STL.Compiler.Native
+ 
++        private bool gcControlUsed;
++        internal const string GcBuiltinNames = "gcRequest gcPending gcRequested gcCompleted gcPoll gcCollections " +
++            "gcLastFreedBytes gcFreedBytes gcPeakBytes gcLiveObjects gcThreshold gcBudgetBytes gcSetThreshold";
++        private static readonly HashSet<string> gcOps =
++            new HashSet<string>(GcBuiltinNames.Split(' '), StringComparer.Ordinal);
++
++        private static bool WorkerGcQuery(string name)
++        {
++            return name == "gcRequest" || name == "gcRequested" || name == "gcCompleted" || name == "gcPending";
++        }
++
++        private static ValueKind GcControlKind(string name, int count)
++        {
++            int arity = name == "gcSetThreshold" ? 1 : 0;
++            if (count != arity) throw BuiltinArity(name, arity);
++            return name == "gcPending" || name == "gcPoll" ? ValueKind.uint1 : ValueKind.uint64;
++        }
++
+         private bool sharedUsed;
+@@ -928,3 +946,3 @@ namespace STL.Compiler.Native
+         {
+-            if (threadApiUsed || syncApiUsed || tcpApiUsed || httpsUsed)
++            if (gcControlUsed || threadApiUsed || syncApiUsed || tcpApiUsed || httpsUsed)
+                 threadGetId = ThreadImport("kernel32.dll", "GetCurrentThreadId");
+@@ -1249,3 +1267,4 @@ namespace STL.Compiler.Native
+             var foreignImports = emitter.PrepareForeignImports(foreignOrder);
+-            if (threadLifecycleUsed || syncApiUsed || tcpApiUsed || httpsUsed) emitter.InitializeNativeThreads(threadGetId);
++            if (gcControlUsed) emitter.EnableGcControl();
++            if (gcControlUsed || threadLifecycleUsed || syncApiUsed || tcpApiUsed || httpsUsed) emitter.InitializeNativeThreads(threadGetId);
+             if (sharedUsed) emitter.InitializeShared(sharedImports);
+@@ -1564,3 +1583,3 @@ namespace STL.Compiler.Native
+         {
+-            if (sharedOps.ContainsKey(name) || WorkerMemoryOperation(name) >= 0) return true;
++            if (WorkerGcQuery(name) || sharedOps.ContainsKey(name) || WorkerMemoryOperation(name) >= 0) return true;
+             if (name == "ipv4" || IsWorkerNetworkCall(name)) return true;
+@@ -2010,2 +2029,7 @@ namespace STL.Compiler.Native
+                 }
++                if (gcOps.Contains(call.NativeName))
++                {
++                    gcControlUsed = true;
++                    return GcControlKind(call.NativeName, args.Count);
++                }
+                 if (sharedOps.ContainsKey(call.NativeName))
+@@ -2857,3 +2881,3 @@ namespace STL.Compiler.Native
+         {
+-            if (sharedOps.ContainsKey(name)) return true;
++            if (gcOps.Contains(name) || sharedOps.ContainsKey(name)) return true;
+             if (NetAsyncOperation(name) >= 0) return true;
+@@ -3516,2 +3540,9 @@ namespace STL.Compiler.Native
+             if (IsArrayMemoryIntrinsic(name)) return EmitArrayMemoryIntrinsic(call);
++            if (gcOps.Contains(name))
++            {
++                ValueKind gcKind = GcControlKind(name, args.Count);
++                if (name == "gcSetThreshold") MachineArgument(args[0], ValueKind.uint64, name);
++                emitter.GcControl(name, threadGetId);
++                return gcKind;
++            }
+             if (sharedOps.ContainsKey(name)) return EmitShared(call);
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index c8d0913..a926a32 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -72,3 +72,3 @@ namespace STL.Editor
+         private const string AsyncBuiltins = "netAsyncAttach netAsyncSend netAsyncRecv netAsyncWait netAsyncStatus netAsyncBytes netAsyncOpError netAsyncCopy netAsyncCancel netAsyncRelease netAsyncClose netAsyncCount netAsyncOpCount netAsyncError netAsyncErrorDomain netAsyncCloseAll netAsyncSocket netAsyncKind netAsyncPending netAsyncResolve4 netAsyncConnect4 netAsyncListen4 netAsyncAccept netAsyncPort netAsyncTake netAsyncAddress4 netAsyncResolve6 netAsyncAddress6 netAsyncConnect6 netAsyncListen6 netAsyncUdp4 netAsyncUdp6 netAsyncSendTo4 netAsyncSendTo6 netAsyncRecvFrom netAsyncSender4 netAsyncSenderPort netAsyncSender6 netAsyncTlsUpgrade netAsyncTlsUpgrade13 netAsyncTlsShutdown netAsyncTlsProtocol netAsyncTlsPending netAsyncTlsErrorDomain netAsyncTlsSetTimeouts netAsyncTlsWrite netAsyncTlsRead tlsUpgrade13 netAsyncWaitMany tlsAccept tlsAccept13 tlsServerReady tlsServerReady13 tlsIsServer netAsyncTlsAccept netAsyncTlsAccept13 threadNetBuffer threadNetCapacity";
+-        private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins + " " + MulticastBuiltins + " " + TlsBuiltins + " " + AsyncBuiltins + " " + STL.Compiler.Native.NativeCompiler.SharedBuiltinNames);
++        private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins + " " + MulticastBuiltins + " " + TlsBuiltins + " " + AsyncBuiltins + " " + STL.Compiler.Native.NativeCompiler.SharedBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.GcBuiltinNames);
+         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
+@@ -835,3 +835,3 @@ namespace STL.Editor
+             string prefix = c.GetTextRange(start, end - start);
+-            var candidates = Words(Keywords + " " + Types + " " + Builtins + " " + MulticastBuiltins + " " + TlsBuiltins + " " + AsyncBuiltins + " " + STL.Compiler.Native.NativeCompiler.SharedBuiltinNames + " pi e zero");
++            var candidates = Words(Keywords + " " + Types + " " + Builtins + " " + MulticastBuiltins + " " + TlsBuiltins + " " + AsyncBuiltins + " " + STL.Compiler.Native.NativeCompiler.SharedBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.GcBuiltinNames + " pi e zero");
+             foreach (Match m in Tokens.Matches(source)) if (m.Groups["word"].Success) candidates.Add(m.Value);

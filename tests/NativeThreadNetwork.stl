@@ -1,0 +1,65 @@
+// Each worker has a private socket table and a private 64 KiB I/O buffer.
+// Only the numeric port and the byte value cross the thread boundary.
+function sendByte(port value) {
+    if tcpCount() != uint64 0 { return uint64 0 }
+    if threadNetCapacity() != uint64 65536 { return uint64 0 }
+    p = threadNetBuffer() + uint64 65535
+    atomicStore8(p value)
+    s = tcpOpen()
+    if s == uint64 0 { return uint64 0 }
+    if tcpConnect(s ipv4(127 0 0 1) port) {
+        tcpSetSendTimeout(s 2000)
+        if tcpSend(s p 1) == int32 1 {
+            // The return path must close s, including on this early return.
+            return uint64 1
+        }
+    }
+    return uint64 0
+}
+
+function udpRoundTrip(value) {
+    ip = ipv4(127 0 0 1)
+    a = udpOpen()
+    b = udpOpen()
+    if udpCount() != uint64 2 { return uint64 0 }
+    if tcpCount() != uint64 0 { return uint64 0 }
+    udpBind(a ip 0)
+    udpBind(b ip 0)
+    udpSetReceiveTimeout(b 2000)
+    p = memAlloc(8)
+    memStore8(p value)
+    if udpSendTo(a p 1 ip udpLocalPort(b)) != int32 1 { return uint64 0 }
+    if udpPoll(b 1 3000) != int32 1 { return uint64 0 }
+    q = threadNetBuffer() + uint64 8
+    if udpReceiveFrom(b q 1) != int32 1 { return uint64 0 }
+    if udpSenderPort(b) != udpLocalPort(a) { return uint64 0 }
+    if udpCloseAll() != uint64 2 { return uint64 0 }
+    memFree(p)
+    return uint64 memLoad8(q)
+}
+
+listener = tcpOpen()
+tcpBind(listener ipv4(127 0 0 1) 0)
+tcpListen(listener 2)
+port = tcpLocalPort(listener)
+buf = memAlloc(1)
+u = threadStart("udpRoundTrip" 123)
+v = threadStart("udpRoundTrip" 231)
+t = threadStart("sendByte" port 42)
+writeln tcpPoll(listener 1 5000)
+writeln threadJoin(t)
+writeln threadJoin(u)
+writeln threadJoin(v)
+writeln tcpCount()
+writeln udpCount()
+if tcpPoll(listener 1 0) == int32 1 {
+    peer = tcpAccept(listener)
+    tcpSetReceiveTimeout(peer 2000)
+    writeln tcpReceive(peer buf 1)
+    writeln memLoad8(buf)
+    writeln tcpReceive(peer buf 1)
+}
+writeln tcpCloseAll()
+memFree(buf)
+writeln memLiveCount()
+writeln threadCount()

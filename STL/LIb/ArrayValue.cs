@@ -45,6 +45,26 @@ namespace STL.LIb
             elements = new Value[size];
         }
 
+        internal static ArrayValue FromLiteral(Value[] values, string kind, int rank)
+        {
+            if (rank == 1) return new ArrayValue(values, kind);
+            var result = new ArrayValue(values.Length, kind, rank);
+            for (int i = 0; i < values.Length; i++)
+            {
+                var child = values[i] as ArrayValue;
+                if (child == null || child.TypedRank != rank - 1 || child.ElementKind != kind)
+                    throw SizedTypes.Error("Incorrect typed array child.");
+                if (child.nestedRank == 0)
+                {
+                    var fixedChild = new ArrayValue(child.elements.Length, kind, rank - 1);
+                    child.elements.CopyTo(fixedChild.elements, 0);
+                    child = fixedChild;
+                }
+                result.elements[i] = child;
+            }
+            return result;
+        }
+
         internal static ArrayValue FromTypedInitializers(Value[] values)
         {
             var first = values.Length == 0 ? null : values[0] as SizedNumber;

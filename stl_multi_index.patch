@@ -1,0 +1,156 @@
+diff --git a/STL/Parser/Parser.cs b/STL/Parser/Parser.cs
+index 26c81d9..2c1c0fe 100644
+--- a/STL/Parser/Parser.cs
++++ b/STL/Parser/Parser.cs
+@@ -190,33 +190,32 @@ namespace STL.Parser
+ 
+                 if (Match(TokenType.LBracket))
+                 {
+-                    Expression index = Expression();
+-                    Consume(TokenType.RBracket);
++                    var indices = ParseIndices();
+ 
+                     if (Match(TokenType.EQ))
+-                        return new ArrayAssigmentStatement(variable, index, Expression());
++                        return BuildElementWrite(variable, indices, Expression());
+                     if (Match(TokenType.PlusEQ))
+-                        return BuildArrayCompoundAssigment(variable, index, '+', Expression());
++                        return BuildArrayCompoundAssigment(variable, indices, '+', Expression());
+                     if (Match(TokenType.MinusEQ))
+-                        return BuildArrayCompoundAssigment(variable, index, '-', Expression());
++                        return BuildArrayCompoundAssigment(variable, indices, '-', Expression());
+                     if (Match(TokenType.StarEQ))
+-                        return BuildArrayCompoundAssigment(variable, index, '*', Expression());
++                        return BuildArrayCompoundAssigment(variable, indices, '*', Expression());
+                     if (Match(TokenType.SlashEQ))
+-                        return BuildArrayCompoundAssigment(variable, index, '/', Expression());
++                        return BuildArrayCompoundAssigment(variable, indices, '/', Expression());
+                     if (Match(TokenType.AMPEQ))
+-                        return BuildArrayCompoundAssigment(variable, index, "&", Expression());
++                        return BuildArrayCompoundAssigment(variable, indices, "&", Expression());
+                     if (Match(TokenType.BAREQ))
+-                        return BuildArrayCompoundAssigment(variable, index, "|", Expression());
++                        return BuildArrayCompoundAssigment(variable, indices, "|", Expression());
+                     if (Match(TokenType.CARETEQ))
+-                        return BuildArrayCompoundAssigment(variable, index, "^", Expression());
++                        return BuildArrayCompoundAssigment(variable, indices, "^", Expression());
+                     if (Match(TokenType.LTLTEQ))
+-                        return BuildArrayCompoundAssigment(variable, index, "<<", Expression());
++                        return BuildArrayCompoundAssigment(variable, indices, "<<", Expression());
+                     if (Match(TokenType.GTGTEQ))
+-                        return BuildArrayCompoundAssigment(variable, index, ">>", Expression());
++                        return BuildArrayCompoundAssigment(variable, indices, ">>", Expression());
+                     if (Match(TokenType.PlusPlus))
+-                        return BuildArrayCompoundAssigment(variable, index, '+', One());
++                        return BuildArrayCompoundAssigment(variable, indices, '+', One());
+                     if (Match(TokenType.MinusMinus))
+-                        return BuildArrayCompoundAssigment(variable, index, '-', One());
++                        return BuildArrayCompoundAssigment(variable, indices, '-', One());
+ 
+                     throw new StlException(StlErrorKind.Syntax,
+                         "Expected assignment operator after array element.",
+@@ -238,15 +237,52 @@ namespace STL.Parser
+                 new BinaryExpression(operation, new VariableExpression(variable), value));
+         }
+ 
+-        private Statement BuildArrayCompoundAssigment(string variable, Expression index, char operation, Expression value)
++        private List<Expression> ParseIndices()
+         {
+-            return BuildArrayCompoundAssigment(variable, index, operation.ToString(), value);
++            var indices = new List<Expression>();
++            do
++            {
++                if (Check(TokenType.EOF) || Check(TokenType.RBracket) || Check(TokenType.Comma))
++                    throw new StlException(StlErrorKind.Syntax,
++                        "Expected an array index. Separate indices with spaces.", sourceFile, pos);
++                indices.Add(Expression());
++            } while (!Match(TokenType.RBracket));
++            return indices;
++        }
++
++        // Keep single-index access (including strings) on the original path.
++        // Both backends already implement multi-index calls and their bounds checks.
++        private static FunctionalExpression IndexedCall(string name, string variable, List<Expression> indices)
++        {
++            var call = new FunctionalExpression(name);
++            call.AddArguments(new VariableExpression(variable));
++            foreach (var index in indices) call.AddArguments(index);
++            return call;
++        }
++
++        private static Expression BuildElementRead(string variable, List<Expression> indices)
++        {
++            if (indices.Count == 1) return new ArrayAccesExpression(variable, indices[0]);
++            return IndexedCall("arrGet", variable, indices);
++        }
++
++        private static Statement BuildElementWrite(string variable, List<Expression> indices, Expression value)
++        {
++            if (indices.Count == 1) return new ArrayAssigmentStatement(variable, indices[0], value);
++            var call = IndexedCall("arrSet", variable, indices);
++            call.AddArguments(value);
++            return new FunctionalStatement(call);
++        }
++
++        private Statement BuildArrayCompoundAssigment(string variable, List<Expression> indices, char operation, Expression value)
++        {
++            return BuildArrayCompoundAssigment(variable, indices, operation.ToString(), value);
+         }
+ 
+-        private Statement BuildArrayCompoundAssigment(string variable, Expression index, string operation, Expression value)
++        private Statement BuildArrayCompoundAssigment(string variable, List<Expression> indices, string operation, Expression value)
+         {
+-            return new ArrayAssigmentStatement(variable, index,
+-                new BinaryExpression(operation, new ArrayAccesExpression(variable, index), value));
++            return BuildElementWrite(variable, indices,
++                new BinaryExpression(operation, BuildElementRead(variable, indices), value));
+         }
+ 
+         private Expression One()
+@@ -576,9 +612,7 @@ namespace STL.Parser
+         {
+             string variable = Consume(TokenType.Word).GetText();
+             Consume(TokenType.LBracket);
+-            Expression index = Expression();
+-            Consume(TokenType.RBracket);
+-            return new ArrayAccesExpression(variable, index);
++            return BuildElementRead(variable, ParseIndices());
+         }
+ 
+         private Expression Expression()
+diff --git a/tests/multi_index_brackets.expected b/tests/multi_index_brackets.expected
+new file mode 100644
+index 0000000..6500a61
+--- /dev/null
++++ b/tests/multi_index_brackets.expected
+@@ -0,0 +1,6 @@
++42
++7
++50
++99
++99
++42
+diff --git a/tests/multi_index_brackets.stl b/tests/multi_index_brackets.stl
+new file mode 100644
+index 0000000..5ab0e8b
+--- /dev/null
++++ b/tests/multi_index_brackets.stl
+@@ -0,0 +1,18 @@
++grid = newMatrix(3 4)
++grid[1 2] = 40
++grid[1 2] += 2
++writeln matrixGet(grid 1 2)
++matrixSet(grid 0 3 7)
++writeln grid[0 3]
++cube = newNDArray(2 3 4)
++i = 1
++j = 2
++cube[i j 3] = grid[1 2] + grid[0 3]
++cube[i j 3]++
++writeln arrGet(cube 1 2 3)
++arrSet(cube 0 1 2 99)
++writeln cube[i - 1 j - 1 2]
++line = newArray(0 1 2)
++line[0] = cube[0 1 2]
++writeln line[0]
++writeln grid[line[1] line[2]]

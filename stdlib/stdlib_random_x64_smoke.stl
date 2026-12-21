@@ -1,0 +1,19 @@
+// Native x64. Expected output is PASS STL random x64.
+import stl stlrandomx64
+
+function testRandomRegisters(seed) {
+    stlRegA = randomCreate(seed)
+    stlRegB = randomClone(stlRegA)
+    stlRegIndex = 0
+    while stlRegIndex < 1024 {
+        if randomNext(stlRegA) != randomNextX64(stlRegB) { return 1 }
+        stlRegIndex++
+    }
+    return 0
+}
+
+if testRandomRegisters(1) + testRandomRegisters(uint32 #FFFFFFFF) == 0 {
+    writeln "PASS STL random x64"
+} else {
+    writeln "FAIL STL random x64"
+}

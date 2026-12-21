@@ -52,6 +52,7 @@ function Test-Rejected([string]$bad) {
 }
 
 try {
+    Test-Run 'function v6() { s=udpOpen6() p=threadNetBuffer() atomicStore8(p+uint64 15 1) if udpBind6(s p) { return uint64 netFamily(s) } return uint64 0 } writeln threadJoin(threadStart("v6"))' "6"
     foreach ($name in @('NativeIpv6Tcp','NativeIpv6Udp','NativeIpv6DualStack')) {
         $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot ($name + '.stl'))
         $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot ($name + '.expected.txt'))).Trim() -replace "`r`n","`n"
@@ -81,8 +82,6 @@ try {
     foreach ($bad in @(
         'ipv6Endpoint("::1" 0 0)', 'ipv6Endpoint(1 0 0 1)', 'ipv6Text()', 'netResolve6(1 2 3)',
         'tcpOpen6(1)', 'tcpBind6(1)', 'udpSendTo6(1 2 3)', 'netFamily()',
-        'function bad() { tcpOpen6() return uint64 1 } threadStart("bad")',
-        'function bad(x) { netFamily(x) return x } threadStart("bad" 1)',
         'function ipv6Text(x) { return x }',
         'extern("netFamily" "kernel32.dll" "GetTickCount64" "uint64")'
     )) { Test-Rejected $bad }

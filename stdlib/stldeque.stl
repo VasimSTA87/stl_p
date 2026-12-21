@@ -1,0 +1,81 @@
+// Bounded int64 ring. Slots 0 and 1 hold size and head, then payload.
+// FIFO: push back, pop front. Stack: push back, pop back.
+// Push returns 0 if full. Empty reads and pops return 0, so check size
+// first when zero is a valid value. Capacity zero is always full and empty.
+public function dequeCreate(capacity) {
+    stlDQCapacity = int64 capacity
+    if stlDQCapacity < int64 0 { stlDQCapacity = int64 0 }
+    return newNDArray(stlDQCapacity + int64 2 int64 0)
+}
+
+public function dequeSize(items) {
+    return items[0]
+}
+
+public function dequeCapacity(items) {
+    return int64 len(items) - int64 2
+}
+
+public function dequeClear(items) {
+    items[0] = int64 0
+    items[1] = int64 0
+    return items
+}
+
+public function dequePushBack(items value) {
+    stlDQMax = dequeCapacity(items)
+    if items[0] >= stlDQMax { return uint1 0 }
+    stlDQTail = items[1] + items[0]
+    if stlDQTail >= stlDQMax { stlDQTail -= stlDQMax }
+    items[stlDQTail + int64 2] = int64 value
+    items[0] = items[0] + int64 1
+    return uint1 1
+}
+
+public function dequePushFront(items value) {
+    stlDQBound = dequeCapacity(items)
+    if items[0] >= stlDQBound { return uint1 0 }
+    stlDQNewHead = items[1]
+    if stlDQNewHead == int64 0 { stlDQNewHead = stlDQBound }
+    stlDQNewHead -= int64 1
+    items[stlDQNewHead + int64 2] = int64 value
+    items[1] = stlDQNewHead
+    items[0] = items[0] + int64 1
+    return uint1 1
+}
+
+// Logical zero-based index from the front. Invalid indexes return zero.
+public function dequeAt(items index) {
+    stlDQOffset = int64 index
+    if stlDQOffset < int64 0 { return int64 0 }
+    if stlDQOffset >= items[0] { return int64 0 }
+    stlDQSlot = items[1] + stlDQOffset
+    stlDQLimit = dequeCapacity(items)
+    if stlDQSlot >= stlDQLimit { stlDQSlot -= stlDQLimit }
+    return items[stlDQSlot + int64 2]
+}
+
+public function dequeFront(items) {
+    return dequeAt(items int64 0)
+}
+
+public function dequeBack(items) {
+    return dequeAt(items items[0] - int64 1)
+}
+
+public function dequePopFront(items) {
+    if items[0] == int64 0 { return int64 0 }
+    stlDQFirst = dequeFront(items)
+    stlDQNext = items[1] + int64 1
+    if stlDQNext == dequeCapacity(items) { stlDQNext = int64 0 }
+    items[1] = stlDQNext
+    items[0] = items[0] - int64 1
+    return stlDQFirst
+}
+
+public function dequePopBack(items) {
+    if items[0] == int64 0 { return int64 0 }
+    stlDQLast = dequeBack(items)
+    items[0] = items[0] - int64 1
+    return stlDQLast
+}

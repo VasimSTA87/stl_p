@@ -1,0 +1,99 @@
+// 2D Cartesian geometry. Scalar results use float64.
+// Rectangles use opposite corners in either order. Boundaries are included.
+// A negative radius describes an empty circle.
+import stl stlmath
+
+public function geoDot(ax ay bx by) {
+    return float64 ax * float64 bx + float64 ay * float64 by
+}
+
+public function geoCross(ax ay bx by) {
+    return float64 ax * float64 by - float64 ay * float64 bx
+}
+
+// Scale before squaring to avoid overflow for large finite components.
+public function geoLength(x y) {
+    stlGeoX = mathAbs(x)
+    stlGeoY = mathAbs(y)
+    stlGeoScale = mathMax(stlGeoX stlGeoY)
+    if stlGeoScale == float64 0 { return float64 0 }
+    stlGeoRatio = mathMin(stlGeoX stlGeoY) / stlGeoScale
+    return stlGeoScale * mathSqrt(float64 1 + stlGeoRatio * stlGeoRatio)
+}
+
+public function geoDistance(ax ay bx by) {
+    return geoLength(float64 bx - float64 ax float64 by - float64 ay)
+}
+
+public function geoDistanceSquared(ax ay bx by) {
+    stlGeoDX = float64 bx - float64 ax
+    stlGeoDY = float64 by - float64 ay
+    return geoDot(stlGeoDX stlGeoDY stlGeoDX stlGeoDY)
+}
+
+// Positive for counterclockwise order, negative for clockwise.
+public function geoSignedArea(ax ay bx by cx cy) {
+    stlAreaABX = float64 bx - float64 ax
+    stlAreaABY = float64 by - float64 ay
+    stlAreaACX = float64 cx - float64 ax
+    stlAreaACY = float64 cy - float64 ay
+    return geoCross(stlAreaABX stlAreaABY stlAreaACX stlAreaACY) / float64 2
+}
+
+public function geoTriangleArea(ax ay bx by cx cy) {
+    return mathAbs(geoSignedArea(ax ay bx by cx cy))
+}
+
+public function geoPointInRect(x y ax ay bx by) {
+    if float64 x < mathMin(ax bx) { return uint1 0 }
+    if float64 x > mathMax(ax bx) { return uint1 0 }
+    if float64 y < mathMin(ay by) { return uint1 0 }
+    if float64 y > mathMax(ay by) { return uint1 0 }
+    return uint1 1
+}
+
+public function geoRectsOverlap(ax ay bx by cx cy dx dy) {
+    if mathMax(ax bx) < mathMin(cx dx) { return uint1 0 }
+    if mathMax(cx dx) < mathMin(ax bx) { return uint1 0 }
+    if mathMax(ay by) < mathMin(cy dy) { return uint1 0 }
+    if mathMax(cy dy) < mathMin(ay by) { return uint1 0 }
+    return uint1 1
+}
+
+public function geoPointInCircle(x y cx cy radius) {
+    if float64 radius < float64 0 { return uint1 0 }
+    if geoDistance(x y cx cy) <= float64 radius { return uint1 1 }
+    return uint1 0
+}
+
+public function geoCirclesOverlap(ax ay ar bx by br) {
+    if float64 ar < float64 0 { return uint1 0 }
+    if float64 br < float64 0 { return uint1 0 }
+    if geoDistance(ax ay bx by) <= float64 ar + float64 br { return uint1 1 }
+    return uint1 0
+}
+
+public function geoCircleRect(cx cy radius ax ay bx by) {
+    stlCircleClosestX = mathClamp(cx ax bx)
+    stlCircleClosestY = mathClamp(cy ay by)
+    return geoPointInCircle(stlCircleClosestX stlCircleClosestY cx cy radius)
+}
+
+// Closest point is A + t*(B-A). A zero-length segment uses t=0.
+public function geoSegmentParameter(x y ax ay bx by) {
+    stlSegDX = float64 bx - float64 ax
+    stlSegDY = float64 by - float64 ay
+    stlSegLength = geoLength(stlSegDX stlSegDY)
+    if stlSegLength == float64 0 { return float64 0 }
+    stlSegPX = float64 x - float64 ax
+    stlSegPY = float64 y - float64 ay
+    stlSegProjection = geoDot(stlSegPX stlSegPY stlSegDX / stlSegLength stlSegDY / stlSegLength)
+    if stlSegProjection <= float64 0 { return float64 0 }
+    if stlSegProjection >= stlSegLength { return float64 1 }
+    return stlSegProjection / stlSegLength
+}
+
+public function geoDistanceToSegment(x y ax ay bx by) {
+    stlGeoT = geoSegmentParameter(x y ax ay bx by)
+    return geoDistance(x y mathLerp(ax bx stlGeoT) mathLerp(ay by stlGeoT))
+}

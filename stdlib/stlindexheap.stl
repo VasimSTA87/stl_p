@@ -1,0 +1,99 @@
+// Indexed minimum heap with nonnegative int64 priorities. IDs are 0..n-1.
+// Layout: capacity, size, n heap IDs, n positions (one-based), n priorities.
+// Each ID occurs at most once. Ties may pop in either order.
+public function indexHeapCreate(capacity) {
+    stlIHCap = int64 capacity
+    if stlIHCap < int64 0 { stlIHCap = int64 0 }
+    stlIHNew = newNDArray(int64 2 + stlIHCap * int64 3 int64 0)
+    stlIHNew[0] = stlIHCap
+    return stlIHNew
+}
+
+public function indexHeapSize(heap) {
+    return heap[1]
+}
+
+// Returns -1 for an invalid or absent ID.
+public function indexHeapPriority(heap vertex) {
+    stlIHPId = int64 vertex
+    if stlIHPId < int64 0 || stlIHPId >= heap[0] { return int64 -1 }
+    stlIHPSlot = int64 2 + heap[0] + stlIHPId
+    if heap[stlIHPSlot] == int64 0 { return int64 -1 }
+    return heap[stlIHPSlot + heap[0]]
+}
+
+public function indexHeapPeek(heap) {
+    if heap[1] == int64 0 { return int64 -1 }
+    return heap[2]
+}
+
+// Insert a new ID or strictly lower an existing priority in O(log n).
+// Returns 1 for a change, 0 for invalid input or no improvement.
+public function indexHeapOffer(heap vertex priority) {
+    stlIHId = int64 vertex
+    stlIHKey = int64 priority
+    if stlIHId < int64 0 || stlIHId >= heap[0] { return uint1 0 }
+    if stlIHKey < int64 0 { return uint1 0 }
+    stlIHPosBase = int64 2 + heap[0]
+    stlIHKeyBase = stlIHPosBase + heap[0]
+    stlIHHole = heap[stlIHPosBase + stlIHId]
+    if stlIHHole == int64 0 {
+        stlIHHole = heap[1] + int64 1
+        heap[1] = stlIHHole
+    } else {
+        if heap[stlIHKeyBase + stlIHId] <= stlIHKey { return uint1 0 }
+    }
+    heap[stlIHKeyBase + stlIHId] = stlIHKey
+    while stlIHHole > int64 1 {
+        stlIHParent = stlIHHole / int64 2
+        stlIHAbove = heap[int64 1 + stlIHParent]
+        if heap[stlIHKeyBase + stlIHAbove] <= stlIHKey {
+            heap[int64 1 + stlIHHole] = stlIHId
+            heap[stlIHPosBase + stlIHId] = stlIHHole
+            return uint1 1
+        }
+        heap[int64 1 + stlIHHole] = stlIHAbove
+        heap[stlIHPosBase + stlIHAbove] = stlIHHole
+        stlIHHole = stlIHParent
+    }
+    heap[2] = stlIHId
+    heap[stlIHPosBase + stlIHId] = int64 1
+    return uint1 1
+}
+
+// Remove and return the minimum ID by priority, or -1 for an empty heap.
+public function indexHeapPop(heap) {
+    stlIHSize = heap[1]
+    if stlIHSize == int64 0 { return int64 -1 }
+    stlIHMin = heap[2]
+    stlIHLast = heap[int64 1 + stlIHSize]
+    stlIHPositions = int64 2 + heap[0]
+    stlIHKeys = stlIHPositions + heap[0]
+    heap[stlIHPositions + stlIHMin] = int64 0
+    stlIHSize -= int64 1
+    heap[1] = stlIHSize
+    if stlIHSize == int64 0 { return stlIHMin }
+    stlIHPos = int64 1
+    while stlIHPos * int64 2 <= stlIHSize {
+        stlIHChild = stlIHPos * int64 2
+        stlIHBelow = heap[int64 1 + stlIHChild]
+        if stlIHChild < stlIHSize {
+            stlIHRight = heap[int64 2 + stlIHChild]
+            if heap[stlIHKeys + stlIHRight] < heap[stlIHKeys + stlIHBelow] {
+                stlIHChild += int64 1
+                stlIHBelow = stlIHRight
+            }
+        }
+        if heap[stlIHKeys + stlIHBelow] >= heap[stlIHKeys + stlIHLast] {
+            heap[int64 1 + stlIHPos] = stlIHLast
+            heap[stlIHPositions + stlIHLast] = stlIHPos
+            return stlIHMin
+        }
+        heap[int64 1 + stlIHPos] = stlIHBelow
+        heap[stlIHPositions + stlIHBelow] = stlIHPos
+        stlIHPos = stlIHChild
+    }
+    heap[int64 1 + stlIHPos] = stlIHLast
+    heap[stlIHPositions + stlIHLast] = stlIHPos
+    return stlIHMin
+}

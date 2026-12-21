@@ -1,0 +1,15 @@
+// Native x64. EAX multiplication wraps modulo 2^32.
+public function hashX64Fnv1a32(data) {
+    :eax = uint32 #811C9DC5
+    :ecx = uint32 16777619
+    :ebx = 0
+    stlHashNativeIndex = 0
+    stlHashNativeSize = len(data)
+    while stlHashNativeIndex < stlHashNativeSize {
+        :bl = data[stlHashNativeIndex]
+        :eax ^ :ebx
+        :eax * :ecx
+        stlHashNativeIndex++
+    }
+    return :eax
+}
