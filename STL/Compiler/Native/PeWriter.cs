@@ -10,8 +10,7 @@ namespace STL.Compiler.Native
     internal static class PeWriter
     {
         internal const int TextRva = 0x1000;
-        private const int ImportLookup = 64;
-        private const int KernelLookup = 200;
+        // Logical keys used while emitting code. Physical offsets are assigned at link time.
         internal const int PrintfIat = 368;
         internal const int ExitIat = 376;
         internal const int CallocIat = 384;
@@ -46,36 +45,6 @@ namespace STL.Compiler.Native
         internal const int ReadFileIat = 624;
         internal const int WriteFileIat = 632;
         internal const int FlushFileBuffersIat = 640;
-        internal const int IatSize = 288;
-        private const int PrintfName = 672;
-        private const int ExitName = 704;
-        private const int CallocName = 736;
-        private const int StrlenName = 768;
-        private const int MemcpyName = 800;
-        private const int StrcmpName = 832;
-        private const int SprintfName = 864;
-        private const int FreeName = 896;
-        private const int SinName = 928;
-        private const int CosName = 960;
-        private const int TanName = 992;
-        private const int StrtodName = 1024;
-        private const int GetcharName = 1056;
-        private const int FflushName = 1088;
-        private const int MemmoveName = 1312;
-        private const int MultiByteToWideCharName = 1344;
-        private const int GetFileAttributesWName = 1376;
-        private const int CopyFileWName = 1408;
-        private const int MoveFileWName = 1440;
-        private const int DeleteFileWName = 1472;
-        private const int GetLastErrorName = 1504;
-        private const int GetTickCount64Name = 1536;
-        private const int GetCurrentProcessIdName = 1568;
-        private const int GetCurrentThreadIdName = 1600;
-        private const int SleepName = 1632;
-        private const int WideCharToMultiByteName = 1664;
-        private const int ReallocName = 1696;
-        private const int DllName = 1824;
-        private const int KernelName = 1840;
         internal const int Format = 1856;
         internal const int NewLineFormat = 1864;
         internal const int StringFormat = 1872;
@@ -84,13 +53,6 @@ namespace STL.Compiler.Native
         internal const int GcObjects = 1896;
         internal const int GcLive = 1904;
         internal const int GcBudget = 1912;
-        private const int CreateFileWName = 1920;
-        private const int CloseHandleName = 1952;
-        private const int SetFilePointerExName = 1984;
-        private const int GetFileSizeExName = 2016;
-        private const int ReadFileName = 2048;
-        private const int WriteFileName = 2080;
-        private const int FlushFileBuffersName = 2112;
         internal const int DataSize = 2144;
         private const int FileAlignment = 0x200;
         private const int SectionAlignment = 0x1000;
@@ -107,14 +69,11 @@ namespace STL.Compiler.Native
 
         internal sealed class ForeignLibrary
         {
-            internal int Name, Lookup, Iat;
-            internal readonly List<int> Names = new List<int>();
             internal readonly List<ForeignSignature> Signatures = new List<ForeignSignature>();
         }
 
         internal static byte[] Build(byte[] code, IList<X64Emitter.Frame> frames, byte[] strings,
-            IList<ForeignLibrary> foreign = null, int foreignIatStart = 0, int foreignIatSize = 0,
-            bool windowsSubsystem = false)
+            IList<ForeignLibrary> foreign, IList<X64Emitter.Fixup> fixups, bool windowsSubsystem)
         {
             if (code == null || code.Length == 0 || frames == null || frames.Count == 0)
                 throw new ArgumentException("Invalid native code or stack frames.");
@@ -124,16 +83,14 @@ namespace STL.Compiler.Native
                 if (frame.Start != previousEnd || frame.End <= frame.Start || frame.End > code.Length ||
                     frame.Size < 40 || frame.Size > 4088 || frame.Size % 16 != 8)
                     throw new ArgumentException("Invalid native frame metadata.");
-                previousEnd = frame.End;
+                previousEnd = checked(frame.End + frame.BlobBytes);
             }
             if (previousEnd != code.Length) throw new ArgumentException("Incomplete frame metadata.");
-            int pdata = Align(checked(DataSize + strings.Length), 4);
             int textRawSize = Align(code.Length, FileAlignment);
             int dataRva = DataRva(code.Length);
-            int foreignCount = foreign == null ? 0 : foreign.Count;
-            int descriptorOffset = foreignCount == 0 ? 0 : Align(checked(pdata + frames.Count * 20), 4);
-            int descriptorSize = checked((3 + foreignCount) * 20);
-            byte[] data = BuildData(dataRva, frames, strings, pdata, foreign, descriptorOffset, descriptorSize, foreignIatStart);
+            int pdata, descriptorSize, iat, iatSize;
+            byte[] data = LinkData(code, dataRva, frames, strings, foreign, fixups,
+                out pdata, out descriptorSize, out iat, out iatSize);
             int dataRawSize = Align(data.Length, FileAlignment);
             byte[] file = new byte[checked(HeadersSize + textRawSize + dataRawSize)];
             using (var stream = new MemoryStream(file))
@@ -169,12 +126,12 @@ namespace STL.Compiler.Native
                 w.Write(0u); w.Write(16u);
                 for (int i = 0; i < 16; i++)
                 {
-                    if (i == 1) { w.Write(dataRva + descriptorOffset); w.Write(descriptorSize); } // import directory
+                    if (i == 1) { w.Write(dataRva); w.Write(descriptorSize); } // import directory
                     else if (i == 3) { w.Write(dataRva + pdata); w.Write(checked(frames.Count * 12)); } // exception table
                     else if (i == 12)
                     {
-                        w.Write(dataRva + (foreignCount == 0 ? PrintfIat : foreignIatStart));
-                        w.Write(foreignCount == 0 ? IatSize : foreignIatSize);
+                        w.Write(dataRva + iat);
+                        w.Write(iatSize);
                     } // IAT
                     else { w.Write(0u); w.Write(0u); }
                 }
@@ -188,79 +145,129 @@ namespace STL.Compiler.Native
             return file;
         }
 
-        private static byte[] BuildData(int rva, IList<X64Emitter.Frame> frames, byte[] strings, int pdata,
-            IList<ForeignLibrary> foreign, int descriptorOffset, int descriptorSize, int foreignIatStart)
+        private sealed class ImportGroup
         {
-            int unwind = checked(pdata + frames.Count * 12);
-            int dataLength = descriptorOffset == 0 ? checked(unwind + frames.Count * 8) : checked(descriptorOffset + descriptorSize);
-            byte[] data = new byte[dataLength];
-            using (var stream = new MemoryStream(data))
+            internal string Library;
+            internal readonly List<string> Names = new List<string>();
+            internal int First;
+        }
+
+        private static byte[] LinkData(byte[] code, int rva, IList<X64Emitter.Frame> frames,
+            byte[] strings, IList<ForeignLibrary> foreign, IList<X64Emitter.Fixup> fixups,
+            out int pdata, out int descriptorSize, out int iat, out int iatSize)
+        {
+            var used = new HashSet<int>();
+            foreach (var f in fixups) used.Add(f.DataOffset);
+            var offsets = new Dictionary<int, int>();
+            var groups = new List<ImportGroup>();
+            var libraries = new Dictionary<string, ImportGroup>(StringComparer.OrdinalIgnoreCase);
+            // A slot is identified by DLL and case-sensitive export, even if several
+            // STL aliases or a runtime helper and an extern share it.
+            var slots = new Dictionary<int, KeyValuePair<ImportGroup, int>>();
+            Action<int, string, string> import = (key, library, name) =>
+            {
+                if (!used.Contains(key)) return;
+                ImportGroup group;
+                if (!libraries.TryGetValue(library, out group))
+                {
+                    group = new ImportGroup { Library = library };
+                    groups.Add(group); libraries.Add(library, group);
+                }
+                int index = group.Names.IndexOf(name);
+                if (index < 0) { index = group.Names.Count; group.Names.Add(name); }
+                slots.Add(key, new KeyValuePair<ImportGroup, int>(group, index));
+            };
+            import(PrintfIat, "msvcrt.dll", "printf");
+            import(ExitIat, "msvcrt.dll", "exit");
+            import(CallocIat, "msvcrt.dll", "calloc");
+            import(StrlenIat, "msvcrt.dll", "strlen");
+            import(MemcpyIat, "msvcrt.dll", "memcpy");
+            import(StrcmpIat, "msvcrt.dll", "strcmp");
+            import(SprintfIat, "msvcrt.dll", "sprintf");
+            import(FreeIat, "msvcrt.dll", "free");
+            import(SinIat, "msvcrt.dll", "sin");
+            import(CosIat, "msvcrt.dll", "cos");
+            import(TanIat, "msvcrt.dll", "tan");
+            import(StrtodIat, "msvcrt.dll", "strtod");
+            import(GetcharIat, "msvcrt.dll", "getchar");
+            import(FflushIat, "msvcrt.dll", "fflush");
+            import(MemmoveIat, "msvcrt.dll", "memmove");
+            import(ReallocIat, "msvcrt.dll", "realloc");
+            import(MultiByteToWideCharIat, "kernel32.dll", "MultiByteToWideChar");
+            import(GetFileAttributesWIat, "kernel32.dll", "GetFileAttributesW");
+            import(CopyFileWIat, "kernel32.dll", "CopyFileW");
+            import(MoveFileWIat, "kernel32.dll", "MoveFileW");
+            import(DeleteFileWIat, "kernel32.dll", "DeleteFileW");
+            import(GetLastErrorIat, "kernel32.dll", "GetLastError");
+            import(GetTickCount64Iat, "kernel32.dll", "GetTickCount64");
+            import(GetCurrentProcessIdIat, "kernel32.dll", "GetCurrentProcessId");
+            import(GetCurrentThreadIdIat, "kernel32.dll", "GetCurrentThreadId");
+            import(SleepIat, "kernel32.dll", "Sleep");
+            import(WideCharToMultiByteIat, "kernel32.dll", "WideCharToMultiByte");
+            import(CreateFileWIat, "kernel32.dll", "CreateFileW");
+            import(CloseHandleIat, "kernel32.dll", "CloseHandle");
+            import(SetFilePointerExIat, "kernel32.dll", "SetFilePointerEx");
+            import(GetFileSizeExIat, "kernel32.dll", "GetFileSizeEx");
+            import(ReadFileIat, "kernel32.dll", "ReadFile");
+            import(WriteFileIat, "kernel32.dll", "WriteFile");
+            import(FlushFileBuffersIat, "kernel32.dll", "FlushFileBuffers");
+            foreach (var group in foreign)
+                foreach (var signature in group.Signatures)
+                    import(signature.IatOffset, signature.Library, signature.Export);
+            if (groups.Count == 0) throw new InvalidOperationException("Missing process exit import.");
+
+            descriptorSize = checked((groups.Count + 1) * 20);
+            iat = Align(descriptorSize, 8);
+            int next = iat;
+            foreach (var group in groups)
+            {
+                group.First = next;
+                next = checked(next + (group.Names.Count + 1) * 8);
+            }
+            iatSize = next - iat;
+            foreach (var item in slots)
+                offsets.Add(item.Key, item.Value.Key.First + item.Value.Value * 8);
+
+            using (var stream = new MemoryStream())
             using (var w = new BinaryWriter(stream))
             {
-                w.Write(rva + ImportLookup); // OriginalFirstThunk
-                w.Write(0u); w.Write(0u);
-                w.Write(rva + DllName); w.Write(rva + PrintfIat);
-                w.Write(rva + KernelLookup);
-                w.Write(0u); w.Write(0u);
-                w.Write(rva + KernelName); w.Write(rva + MultiByteToWideCharIat);
-                // Third descriptor is zero; lookup and IAT arrays have zero terminators.
-                stream.Position = ImportLookup;
-                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName, SinName, CosName, TanName, StrtodName, GetcharName, FflushName, MemmoveName, ReallocName })
-                    w.Write((ulong)(rva + name));
-                w.Write(0UL);
-                stream.Position = KernelLookup;
-                foreach (int name in new[] { MultiByteToWideCharName, GetFileAttributesWName, CopyFileWName, MoveFileWName, DeleteFileWName, GetLastErrorName, GetTickCount64Name, GetCurrentProcessIdName, GetCurrentThreadIdName, SleepName, WideCharToMultiByteName, CreateFileWName, CloseHandleName, SetFilePointerExName, GetFileSizeExName, ReadFileName, WriteFileName, FlushFileBuffersName })
-                    w.Write((ulong)(rva + name));
-                w.Write(0UL);
-                stream.Position = PrintfIat;
-                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName, SinName, CosName, TanName, StrtodName, GetcharName, FflushName, MemmoveName, ReallocName })
-                    w.Write((ulong)(rva + name));
-                w.Write(0UL);
-                stream.Position = MultiByteToWideCharIat;
-                foreach (int name in new[] { MultiByteToWideCharName, GetFileAttributesWName, CopyFileWName, MoveFileWName, DeleteFileWName, GetLastErrorName, GetTickCount64Name, GetCurrentProcessIdName, GetCurrentThreadIdName, SleepName, WideCharToMultiByteName, CreateFileWName, CloseHandleName, SetFilePointerExName, GetFileSizeExName, ReadFileName, WriteFileName, FlushFileBuffersName })
-                    w.Write((ulong)(rva + name));
-                w.Write(0UL);
-                stream.Position = PrintfName; w.Write((ushort)0); AsciiZ(w, "printf");
-                stream.Position = ExitName; w.Write((ushort)0); AsciiZ(w, "exit");
-                stream.Position = CallocName; w.Write((ushort)0); AsciiZ(w, "calloc");
-                stream.Position = StrlenName; w.Write((ushort)0); AsciiZ(w, "strlen");
-                stream.Position = MemcpyName; w.Write((ushort)0); AsciiZ(w, "memcpy");
-                stream.Position = StrcmpName; w.Write((ushort)0); AsciiZ(w, "strcmp");
-                stream.Position = SprintfName; w.Write((ushort)0); AsciiZ(w, "sprintf");
-                stream.Position = FreeName; w.Write((ushort)0); AsciiZ(w, "free");
-                stream.Position = SinName; w.Write((ushort)0); AsciiZ(w, "sin");
-                stream.Position = CosName; w.Write((ushort)0); AsciiZ(w, "cos");
-                stream.Position = TanName; w.Write((ushort)0); AsciiZ(w, "tan");
-                stream.Position = StrtodName; w.Write((ushort)0); AsciiZ(w, "strtod");
-                stream.Position = GetcharName; w.Write((ushort)0); AsciiZ(w, "getchar");
-                stream.Position = FflushName; w.Write((ushort)0); AsciiZ(w, "fflush");
-                stream.Position = MemmoveName; w.Write((ushort)0); AsciiZ(w, "memmove");
-                stream.Position = ReallocName; w.Write((ushort)0); AsciiZ(w, "realloc");
-                stream.Position = MultiByteToWideCharName; w.Write((ushort)0); AsciiZ(w, "MultiByteToWideChar");
-                stream.Position = GetFileAttributesWName; w.Write((ushort)0); AsciiZ(w, "GetFileAttributesW");
-                stream.Position = CopyFileWName; w.Write((ushort)0); AsciiZ(w, "CopyFileW");
-                stream.Position = MoveFileWName; w.Write((ushort)0); AsciiZ(w, "MoveFileW");
-                stream.Position = DeleteFileWName; w.Write((ushort)0); AsciiZ(w, "DeleteFileW");
-                stream.Position = GetLastErrorName; w.Write((ushort)0); AsciiZ(w, "GetLastError");
-                stream.Position = GetTickCount64Name; w.Write((ushort)0); AsciiZ(w, "GetTickCount64");
-                stream.Position = GetCurrentProcessIdName; w.Write((ushort)0); AsciiZ(w, "GetCurrentProcessId");
-                stream.Position = GetCurrentThreadIdName; w.Write((ushort)0); AsciiZ(w, "GetCurrentThreadId");
-                stream.Position = SleepName; w.Write((ushort)0); AsciiZ(w, "Sleep");
-                stream.Position = WideCharToMultiByteName; w.Write((ushort)0); AsciiZ(w, "WideCharToMultiByte");
-                stream.Position = CreateFileWName; w.Write((ushort)0); AsciiZ(w, "CreateFileW");
-                stream.Position = CloseHandleName; w.Write((ushort)0); AsciiZ(w, "CloseHandle");
-                stream.Position = SetFilePointerExName; w.Write((ushort)0); AsciiZ(w, "SetFilePointerEx");
-                stream.Position = GetFileSizeExName; w.Write((ushort)0); AsciiZ(w, "GetFileSizeEx");
-                stream.Position = ReadFileName; w.Write((ushort)0); AsciiZ(w, "ReadFile");
-                stream.Position = WriteFileName; w.Write((ushort)0); AsciiZ(w, "WriteFile");
-                stream.Position = FlushFileBuffersName; w.Write((ushort)0); AsciiZ(w, "FlushFileBuffers");
-                stream.Position = DllName; AsciiZ(w, "msvcrt.dll");
-                stream.Position = KernelName; AsciiZ(w, "kernel32.dll");
-                stream.Position = Format; AsciiZ(w, "%.15g");
-                stream.Position = NewLineFormat; AsciiZ(w, "%.15g\n");
-                stream.Position = StringFormat; AsciiZ(w, "%s");
-                stream.Position = StringNewLineFormat; AsciiZ(w, "%s\n");
-                // Sorted RUNTIME_FUNCTION table, with one UNWIND_INFO per frame.
+                // Contiguous, terminated IAT and matching import lookup arrays.
+                stream.SetLength(checked(next + iatSize));
+                for (int i = 0; i < groups.Count; i++)
+                {
+                    var group = groups[i];
+                    int dll = checked((int)stream.Length);
+                    stream.Position = dll; AsciiZ(w, group.Library);
+                    stream.Position = i * 20;
+                    w.Write(rva + group.First + iatSize); w.Write(0); w.Write(0);
+                    w.Write(rva + dll); w.Write(rva + group.First);
+                    for (int j = 0; j < group.Names.Count; j++)
+                    {
+                        int hint = Align(checked((int)stream.Length), 2);
+                        stream.Position = hint; w.Write((ushort)0); AsciiZ(w, group.Names[j]);
+                        stream.Position = group.First + j * 8; w.Write((ulong)(rva + hint));
+                        stream.Position = group.First + j * 8 + iatSize; w.Write((ulong)(rva + hint));
+                    }
+                }
+                stream.Position = stream.Length;
+                Action<int, string> format = (key, value) =>
+                {
+                    if (!used.Contains(key)) return;
+                    offsets.Add(key, checked((int)stream.Position)); AsciiZ(w, value);
+                };
+                format(Format, "%.15g"); format(NewLineFormat, "%.15g\n");
+                format(StringFormat, "%s"); format(StringNewLineFormat, "%s\n");
+                foreach (int key in new[] { GcFrames, GcObjects, GcLive, GcBudget })
+                {
+                    if (!used.Contains(key)) continue;
+                    int word = Align(checked((int)stream.Position), 8);
+                    offsets.Add(key, word); stream.Position = word; w.Write(0UL);
+                }
+                // Keep all interior pointers and the alignment of data reservations.
+                int payload = Align(checked((int)stream.Position), 16);
+                stream.Position = payload; w.Write(strings);
+                pdata = Align(checked((int)stream.Position), 4);
+                int unwind = checked(pdata + frames.Count * 12);
                 for (int i = 0; i < frames.Count; i++)
                 {
                     var frame = frames[i];
@@ -271,33 +278,22 @@ namespace STL.Compiler.Native
                     w.Write((byte)1); w.Write((byte)7); w.Write((byte)2); w.Write((byte)0);
                     w.Write((byte)7); w.Write((byte)1); w.Write((ushort)(frame.Size / 8));
                 }
-                stream.Position = DataSize; w.Write(strings);
-                if (descriptorOffset != 0)
+                foreach (var f in fixups)
                 {
-                    // Copy the two original descriptors to the new contiguous table.
-                    // The extra zero descriptor is provided by the zeroed buffer.
-                    Buffer.BlockCopy(data, 0, data, descriptorOffset, 40);
-                    Buffer.BlockCopy(data, PrintfIat, data, foreignIatStart, IatSize);
-                    stream.Position = descriptorOffset + 16;
-                    w.Write(rva + foreignIatStart);
-                    stream.Position = descriptorOffset + 36;
-                    w.Write(rva + foreignIatStart + MultiByteToWideCharIat - PrintfIat);
-                    for (int i = 0; i < foreign.Count; i++)
+                    int offset;
+                    if (f.DataOffset >= DataSize)
                     {
-                        ForeignLibrary group = foreign[i];
-                        stream.Position = descriptorOffset + 40 + i * 20;
-                        w.Write(rva + group.Lookup); w.Write(0u); w.Write(0u);
-                        w.Write(rva + group.Name); w.Write(rva + group.Iat);
-                        for (int j = 0; j < group.Names.Count; j++)
-                        {
-                            ulong hintName = (ulong)(rva + group.Names[j]);
-                            stream.Position = group.Lookup + j * 8; w.Write(hintName);
-                            stream.Position = group.Iat + j * 8; w.Write(hintName);
-                        }
+                        int relative = f.DataOffset - DataSize;
+                        if (relative >= strings.Length) throw new InvalidOperationException("Invalid payload reference.");
+                        offset = checked(payload + relative);
                     }
+                    else if (!offsets.TryGetValue(f.DataOffset, out offset))
+                        throw new InvalidOperationException("Unresolved data key " + f.DataOffset);
+                    int disp = checked(rva + offset - (TextRva + f.Position + 4));
+                    for (int j = 0; j < 4; j++) code[f.Position + j] = (byte)(disp >> (j * 8));
                 }
+                return stream.ToArray();
             }
-            return data;
         }
 
         private static void AsciiZ(BinaryWriter w, string value)

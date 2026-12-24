@@ -55,6 +55,7 @@ function Invoke-Suite([string]$name,[string]$script,[string]$extra,[ValidateSet(
 }
 $results = @()
 try {
+    $results += Invoke-Suite 'native-link' (Join-Path $PSScriptRoot 'NativeLinkSmoke.ps1') ''
     $results += Invoke-Suite 'native' (Join-Path $PSScriptRoot 'NativeCompilerSmoke.ps1') ''
     $results += Invoke-Suite 'lambda' (Join-Path $PSScriptRoot 'LambdaSmoke.ps1') ''
     $results += Invoke-Suite 'machine' (Join-Path $PSScriptRoot 'NativeMachineSmoke.ps1') ''
@@ -62,6 +63,8 @@ try {
     $results += Invoke-Suite 'no-emulated-lowlevel' (Join-Path $PSScriptRoot 'NoEmulatedLowLevelSmoke.ps1') '' 'Exe'
     $results += Invoke-Suite 'typed-bitwise' (Join-Path $PSScriptRoot 'TypedBitwiseSmoke.ps1') ''
     $results += Invoke-Suite 'sizeof' (Join-Path $PSScriptRoot 'SizeOfSmoke.ps1') ''
+    $results += Invoke-Suite 'text-arrays' (Join-Path $PSScriptRoot 'TextArraysSmoke.ps1') ''
+    $results += Invoke-Suite 'empty-typed-arrays' (Join-Path $PSScriptRoot 'EmptyTypedArraysSmoke.ps1') ''
     $results += Invoke-Suite 'ternary' (Join-Path $PSScriptRoot 'TernarySmoke.ps1') ''
     $results += Invoke-Suite 'array-memory' (Join-Path $PSScriptRoot 'NativeArrayMemorySmoke.ps1') ''
     $results += Invoke-Suite 'array-comprehension' (Join-Path $PSScriptRoot 'ArrayComprehensionSmoke.ps1') ''

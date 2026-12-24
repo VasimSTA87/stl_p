@@ -13,7 +13,7 @@ public function encodingHex(data) {
     stlEncHexSize = len(data)
     while stlEncHexIndex < stlEncHexSize {
         stlEncHexByte = encodingByte(data[stlEncHexIndex])
-        stlEncHexOut = stlEncHexOut + stlEncDigits[stlEncHexByte >> 4] + stlEncDigits[stlEncHexByte & 15]
+        stlEncHexOut = stlEncHexOut + textChar(stlEncDigits stlEncHexByte >> 4) + textChar(stlEncDigits stlEncHexByte & 15)
         stlEncHexIndex++
     }
     return stlEncHexOut
@@ -24,8 +24,8 @@ public function encodingHexDigit(character) {
     stlEncLower = "0123456789abcdef"
     stlEncDigitIndex = 0
     while stlEncDigitIndex < 16 {
-        if stlEncUpper[stlEncDigitIndex] == character { return stlEncDigitIndex }
-        if stlEncLower[stlEncDigitIndex] == character { return stlEncDigitIndex }
+        if textChar(stlEncUpper stlEncDigitIndex) == character { return stlEncDigitIndex }
+        if textChar(stlEncLower stlEncDigitIndex) == character { return stlEncDigitIndex }
         stlEncDigitIndex++
     }
     return -1
@@ -33,11 +33,11 @@ public function encodingHexDigit(character) {
 
 // Strict pairs of hex digits. No prefixes or whitespace.
 public function encodingIsHex(text) {
-    stlEncCheckSize = len(text)
+    stlEncCheckSize = textLength(text)
     if (stlEncCheckSize & 1) != 0 { return uint1 0 }
     stlEncCheckIndex = 0
     while stlEncCheckIndex < stlEncCheckSize {
-        if encodingHexDigit(text[stlEncCheckIndex]) < 0 { return uint1 0 }
+        if encodingHexDigit(textChar(text stlEncCheckIndex)) < 0 { return uint1 0 }
         stlEncCheckIndex++
     }
     return uint1 1
@@ -46,12 +46,12 @@ public function encodingIsHex(text) {
 // Empty array for invalid input. Use encodingIsHex to distinguish empty text.
 public function encodingFromHex(text) {
     if !encodingIsHex(text) { return {} }
-    stlEncPairs = len(text) / 2
+    stlEncPairs = textLength(text) / 2
     stlEncBytes = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlEncPairs) stlFillIndex += uint64 1 0
     stlEncPair = 0
     while stlEncPair < stlEncPairs {
-        stlEncHigh = encodingHexDigit(text[stlEncPair * 2])
-        stlEncLow = encodingHexDigit(text[stlEncPair * 2 + 1])
+        stlEncHigh = encodingHexDigit(textChar(text stlEncPair * 2))
+        stlEncLow = encodingHexDigit(textChar(text stlEncPair * 2 + 1))
         stlEncBytes[stlEncPair] = stlEncHigh * 16 + stlEncLow
         stlEncPair++
     }
@@ -74,13 +74,13 @@ public function encodingBase64(data) {
         if stlEncBaseIndex + 2 < stlEncBaseSize {
             stlEncBaseC = encodingByte(data[stlEncBaseIndex + 2])
         }
-        stlEncBaseOut = stlEncBaseOut + stlEncAlphabet[stlEncBaseA >> 2]
-        stlEncBaseOut = stlEncBaseOut + stlEncAlphabet[((stlEncBaseA & 3) << 4) | (stlEncBaseB >> 4)]
+        stlEncBaseOut = stlEncBaseOut + textChar(stlEncAlphabet stlEncBaseA >> 2)
+        stlEncBaseOut = stlEncBaseOut + textChar(stlEncAlphabet uint8 (((stlEncBaseA & 3) << 4) | (stlEncBaseB >> 4)))
         if stlEncBaseIndex + 1 < stlEncBaseSize {
-            stlEncBaseOut = stlEncBaseOut + stlEncAlphabet[((stlEncBaseB & 15) << 2) | (stlEncBaseC >> 6)]
+            stlEncBaseOut = stlEncBaseOut + textChar(stlEncAlphabet uint8 (((stlEncBaseB & 15) << 2) | (stlEncBaseC >> 6)))
         } else { stlEncBaseOut = stlEncBaseOut + "=" }
         if stlEncBaseIndex + 2 < stlEncBaseSize {
-            stlEncBaseOut = stlEncBaseOut + stlEncAlphabet[stlEncBaseC & 63]
+            stlEncBaseOut = stlEncBaseOut + textChar(stlEncAlphabet stlEncBaseC & 63)
         } else { stlEncBaseOut = stlEncBaseOut + "=" }
         stlEncBaseIndex += 3
     }

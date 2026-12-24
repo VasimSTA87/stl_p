@@ -38,7 +38,7 @@ namespace STL.LIb
             return array;
         }
 
-        private ArrayValue(int size, string kind, int rank)
+        protected ArrayValue(int size, string kind, int rank)
         {
             elementKind = kind;
             nestedRank = rank;
@@ -104,8 +104,7 @@ namespace STL.LIb
                 throw new System.ArgumentNullException(nameof(array));
             elementKind = array.elementKind;
             nestedRank = array.nestedRank;
-            elements = new Value[array.elements.Length];
-            array.elements.CopyTo(elements, 0);
+            elements = array.ToValues();
         }
 
         public ArrayValue(string text)
@@ -114,25 +113,25 @@ namespace STL.LIb
             for(int i = 0; i < text.Length; i++)
                 elements[i] = new StringValue(text[i].ToString());
         }
-        public int Length()
+        public virtual int Length()
         {
             return elements.Length;
         }
 
-        public Value[] ToValues()
+        public virtual Value[] ToValues()
         {
             Value[] copy = new Value[elements.Length];
             elements.CopyTo(copy, 0);
             return copy;
         }
 
-        public Value GetValue(int index)
+        public virtual Value GetValue(int index)
         {
             EnsureIndex(index);
             return elements[index];
         }
 
-        public void Set(int index, Value value)
+        public virtual void Set(int index, Value value)
         {
             EnsureIndex(index);
             elements[index] = CheckElement(value);
@@ -172,12 +171,23 @@ namespace STL.LIb
             current.Set(indices[indices.Length - 1], value);
         }
 
-        public ArrayValue Append(Value value)
+        public virtual ArrayValue Append(Value value)
         {
-            if (nestedRank != 0) throw SizedTypes.Error("A dimensioned typed array has fixed lengths.");
+            if (TypedRank > 1) throw SizedTypes.Error("A multidimensional typed array cannot be appended.");
+            if (elementKind != null && elements.Length >= 10000000)
+                throw SizedTypes.Error("Array size out of range (0..10000000).");
+            // Validate before allocating. Typed append returns a replacement
+            // array, matching Native's packed allocation and alias semantics.
+            Value item = CheckElement(value);
             Value[] next = new Value[elements.Length + 1];
             elements.CopyTo(next, 0);
-            next[next.Length - 1] = CheckElement(value);
+            next[next.Length - 1] = item;
+            if (elementKind != null)
+            {
+                var grown = new ArrayValue(0, elementKind, 0);
+                grown.elements = next;
+                return grown;
+            }
             elements = next;
             return this;
         }
@@ -226,42 +236,42 @@ namespace STL.LIb
             }
             return stringBuilder.ToString();
         }
-        public bool ToBool()
+        public virtual bool ToBool()
         {
             throw new System.NotImplementedException();
         }
 
-        public byte ToByte()
+        public virtual byte ToByte()
         {
             throw new System.NotImplementedException();
         }
 
-        public double ToDouble()
+        public virtual double ToDouble()
         {
             throw new System.NotImplementedException();
         }
 
-        public int ToInt()
+        public virtual int ToInt()
         {
             throw new System.NotImplementedException();
         }
 
-        public long ToLong()
+        public virtual long ToLong()
         {
             throw new System.NotImplementedException();
         }
 
-        public short ToShort()
+        public virtual short ToShort()
         {
             throw new System.NotImplementedException();
         }
 
-        public ArrayValue ToArray()
+        public virtual ArrayValue ToArray()
         {
             return this;
         }
 
-        public StructValue ToStruct()
+        public virtual StructValue ToStruct()
         {
             throw new System.NotImplementedException();
         }

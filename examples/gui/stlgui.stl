@@ -122,7 +122,7 @@ public function guiEllipse(dc left top right bottom) { return guiRawEllipse(dc, 
 public function guiPixel(dc x y color) { return guiRawPixel(dc, x, y, color) }
 public function guiTextColor(dc color) { return guiRawColor(dc, color) }
 public function guiTransparentText(dc) { return guiRawBkMode(dc, 1) }
-public function guiDrawText(dc x y title) { return guiRawTextOut(dc, x, y, title, len(title)) }
+public function guiDrawText(dc x y title) { return guiRawTextOut(dc, x, y, title, textLength(title)) }
 
 // Same-process control text; up to 32767 UTF-16 code units.
 // Zero-length text and a failed GetWindowTextW both yield an empty string.

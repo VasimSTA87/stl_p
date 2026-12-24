@@ -1,0 +1,6 @@
+:rax = 0
+:rcx = 10
+$again
+:rax + :rcx
+:rcx--
+jnz $again

@@ -6,7 +6,7 @@ using System.Collections.Generic;
 
 namespace STL.Parser
 {
-    internal class Parser
+    internal partial class Parser
     {
         private readonly List<Token> tokens;
         private int pos;
@@ -76,6 +76,8 @@ namespace STL.Parser
         
         private Statement Statement()
         {
+            Statement machineStatement = CpuStatement();
+            if (machineStatement != null) return machineStatement;
             if (Match(TokenType.Public))
                 return AccessStatement(AccessModifier.Public);
             if (Match(TokenType.Private))
@@ -146,8 +148,41 @@ namespace STL.Parser
             throw new Exception("Модификатор доступа должен применяться к переменной, функции или структуре");
         }
 
+        // Contextual keyword: existing variables/functions named "to" remain valid.
+        private bool IsToConversionStatement()
+        {
+            return LookMatch(0, TokenType.Word) && Get(0).GetText() == "to" &&
+                LookMatch(1, TokenType.Word);
+        }
+
+        private Statement ToConversionStatement()
+        {
+            Consume(TokenType.Word); // to
+            string target = Consume(TokenType.Word).GetText();
+            byte encoding = TextEncoding.Id(target);
+            if (!SizedTypes.IsTypeName(target) && encoding == 0)
+                throw new StlException(StlErrorKind.Syntax,
+                    "Expected a numeric type or text encoding after 'to', got '" + target + "'.", sourceFile, pos);
+            string variable = Consume(TokenType.Word).GetText();
+            if (Check(TokenType.LBracket) || Check(TokenType.Point) || Check(TokenType.LParen))
+                throw new StlException(StlErrorKind.Syntax,
+                    "'to' expects an existing named variable, not an element, field or call.", sourceFile, pos);
+            var source = new VariableExpression(variable);
+            // Use the same explicit assignment path as 'a = int16 a'.
+            // The RHS is evaluated before replacing the existing variable.
+            if (encoding == 0)
+                return new AssigmentStatement(variable, new ExplicitTypeExpression(target, source));
+
+            // Internal name: a user function named encode cannot override the operator.
+            var conversion = new FunctionalExpression("$textEncode");
+            conversion.AddArguments(source);
+            conversion.AddArguments(new ValueExpression(new DoubleValue(encoding)));
+            return new AssigmentStatement(variable, conversion);
+        }
+
         private Statement AssigmentStatement()
         {
+            if (IsToConversionStatement()) return ToConversionStatement();
             if (Check(TokenType.Colon)) return DirectRegisterStatement();
             Token current = Get(0); // var name
 
@@ -381,6 +416,7 @@ namespace STL.Parser
 
         private bool IsForEachBodyStart()
         {
+            if (IsToConversionStatement()) return true;
             TokenType next = Get(0).GetTokenType();
             switch (next)
             {
@@ -548,6 +584,7 @@ namespace STL.Parser
         private Statement DirectRegisterStatement()
         {
             string name = DirectRegisterName();
+            if (VectorName(name)) return VectorStatement(name);
             string op;
             if (Match(TokenType.EQ)) op = "=";
             else if (Match(TokenType.Plus) || Match(TokenType.PlusEQ)) op = "+";
@@ -556,6 +593,14 @@ namespace STL.Parser
             else if (Match(TokenType.AMP) || Match(TokenType.AMPEQ)) op = "&";
             else if (Match(TokenType.BAR) || Match(TokenType.BAREQ)) op = "|";
             else if (Match(TokenType.CARET) || Match(TokenType.CARETEQ)) op = "^";
+            else if (Match(TokenType.Slash)) op = "div";
+            else if (Match(TokenType.Percent)) op = "mod";
+            else if (Match(TokenType.LTLT)) op = "shl";
+            else if (Match(TokenType.GTGT)) op = "shr";
+            else if (Match(TokenType.RotateLeft)) op = "rol";
+            else if (Match(TokenType.RotateRight)) op = "ror";
+            else if (Check(TokenType.Word) && CpuOperator(Get(0).GetText()))
+                op = Consume(TokenType.Word).GetText();
             else if (Match(TokenType.PlusPlus)) op = "inc";
             else if (Match(TokenType.MinusMinus)) op = "dec";
             else if (Check(TokenType.Word) && (Get(0).GetText() == "inc" || Get(0).GetText() == "dec" ||
@@ -563,7 +608,16 @@ namespace STL.Parser
                 op = Consume(TokenType.Word).GetText();
             else throw new StlException(StlErrorKind.Syntax, "Expected a register assignment or operation after " + name, sourceFile, pos);
             var call = new FunctionalExpression(name + "/" + op);
-            if (op.Length == 1) call.AddArguments(Expression());
+            if (CpuBinary(op))
+            {
+                int reg;
+                int width = STL.Compiler.Native.X64Emitter.CpuWidth(name, out reg);
+                byte[] bytes;
+                if (op == "=" && TryReadByteTextLiteral(out bytes))
+                    call.AddArguments(PackRegisterText(name, width, bytes));
+                else if (Check(TokenType.LBracket) && width > 0) call.AddArguments(ReadAddress("uint" + width));
+                else call.AddArguments(Expression());
+            }
             return new FunctionalStatement(call);
         }
 
@@ -632,10 +686,65 @@ namespace STL.Parser
             return call;
         }
 
+        // Only evaluate operators on already reduced numeric literals. Never run
+        // an arbitrary subtree, a register read or a user function while parsing.
+        private static Value ConstantNumber(Expression node, int depth)
+        {
+            if (depth >= 256) throw new InvalidOperationException("Expression is too deep.");
+            Value result;
+            if (node is ValueExpression literal && literal.NativeValue is DoubleValue)
+                result = literal.Eval();
+            else if (node is ExplicitTypeExpression cast)
+                result = cast.NativeHasLiteral ? cast.Eval() :
+                    SizedTypes.ConvertValue(cast.TypeName, ConstantNumber(cast.NativeOperand, depth + 1), true);
+            else if (node is UnaryExpression unary)
+                result = new UnaryExpression(unary.NativeOperator,
+                    new ValueExpression(ConstantNumber(unary.NativeOperand, depth + 1))).Eval();
+            else if (node is BinaryExpression binary)
+                result = new BinaryExpression(binary.NativeOperator,
+                    new ValueExpression(ConstantNumber(binary.NativeLeft, depth + 1)),
+                    new ValueExpression(ConstantNumber(binary.NativeRight, depth + 1))).Eval();
+            else if (node is ConditionalExpression comparison)
+                result = new ConditionalExpression(comparison.NativeOperator,
+                    new ValueExpression(ConstantNumber(comparison.NativeLeft, depth + 1)),
+                    new ValueExpression(ConstantNumber(comparison.NativeRight, depth + 1))).Eval();
+            else
+                throw new InvalidOperationException("Expected a constant numeric expression.");
+
+            if (result is DoubleValue number)
+            {
+                double value = number.ToDouble();
+                if (double.IsNaN(value) || double.IsInfinity(value))
+                    throw new ArithmeticException("Non-finite result (division by zero or overflow).");
+            }
+            return result;
+        }
+
         private Expression FunctionalExpression()
         {
             string name = Consume(TokenType.Word).GetText();
             Consume(TokenType.LParen);
+            if (name == "comptime")
+            {
+                int start = pos - 2;
+                if (Check(TokenType.RParen))
+                    throw new StlException(StlErrorKind.Syntax, "comptime expects one expression.", sourceFile, start);
+                Expression argument = Expression();
+                if (!Match(TokenType.RParen))
+                    throw new StlException(StlErrorKind.Syntax, "comptime expects one expression followed by ')'.", sourceFile, start);
+                try
+                {
+                    Value result = ConstantNumber(argument, 0);
+                    var sized = result as SizedNumber;
+                    if (sized != null) return new ExplicitTypeExpression(sized);
+                    return new ValueExpression(result);
+                }
+                catch (Exception error) when (error is StlException || error is ArithmeticException ||
+                                              error is FormatException || error is InvalidOperationException)
+                {
+                    throw new StlException(StlErrorKind.Syntax, "comptime: " + error.Message, sourceFile, start, error);
+                }
+            }
             FunctionalExpression function = new FunctionalExpression(name);
             while (!Check(TokenType.RParen))
             {
@@ -845,14 +954,164 @@ namespace STL.Parser
             return result;
         }
 
+        // A quoted byte literal is encoded once while parsing. Bare uint8[]
+        // is still an empty array; uint8[address] is still a memory read.
+        private bool TryReadByteTextLiteral(out byte[] bytes)
+        {
+            bytes = null;
+            if (!LookMatch(0, TokenType.Word) || Get(0).GetText() != "uint8" ||
+                !LookMatch(1, TokenType.LBracket) || !LookMatch(2, TokenType.RBracket))
+                return false;
+            byte encoding = 2; // UTF-8
+            int literal = 3;
+            if (LookMatch(literal, TokenType.Word))
+            {
+                encoding = TextEncoding.Id(Get(literal).GetText());
+                if (encoding == 0) return false;
+                literal++;
+            }
+            if (!LookMatch(literal, TokenType.Text)) return false;
+            pos += literal;
+            string text = Consume(TokenType.Text).GetText();
+            try { bytes = TextEncoding.Encode(text, encoding); }
+            catch (Exception ex) when (ex is System.Text.EncoderFallbackException || ex is StlException)
+            {
+                throw new StlException(StlErrorKind.Syntax, "Invalid encoded byte literal: " + ex.Message, sourceFile, pos, ex);
+            }
+            return true;
+        }
+
+        private static ExplicitTypeExpression UnsignedLiteral(int width, ulong value)
+        {
+            return new ExplicitTypeExpression("uint" + width,
+                value.ToString(System.Globalization.CultureInfo.InvariantCulture), false, false);
+        }
+
+        private int RegisterByteCapacity(string name, int width)
+        {
+            if (width != 8 && width != 16 && width != 32 && width != 64)
+                throw new StlException(StlErrorKind.Syntax, "Byte interpretation requires an 8, 16, 32 or 64-bit general-purpose register: " + name, sourceFile, pos);
+            return width / 8;
+        }
+
+        private Expression PackRegisterText(string name, int width, byte[] bytes)
+        {
+            int capacity = RegisterByteCapacity(name, width);
+            if (bytes.Length > capacity)
+                throw new StlException(StlErrorKind.Syntax, name + " fits " + capacity +
+                    " bytes; the encoded literal contains " + bytes.Length + " bytes.", sourceFile, pos);
+            ulong packed = 0;
+            for (int i = 0; i < bytes.Length; i++)
+                packed |= (ulong)bytes[i] << (8 * i);
+            // No text object, pointer, encoding tag or length is stored in the register.
+            return UnsignedLiteral(width, packed);
+        }
+
+        private static FunctionalExpression NewRawByteLiteral()
+        {
+            return new FunctionalExpression(Expressions.FunctionalExpression.ArrayLiteral)
+            {
+                LiteralElementType = "uint8",
+                LiteralRank = 1
+            };
+        }
+
+        private Expression RegisterByteView(string name)
+        {
+            int reg;
+            int width = STL.Compiler.Native.X64Emitter.CpuWidth(name, out reg);
+            int capacity = RegisterByteCapacity(name, width);
+            var result = NewRawByteLiteral();
+            // Read every byte in the selected register width, including zeros.
+            for (int i = 0; i < capacity; i++)
+            {
+                Expression value = new ExplicitTypeExpression("uint64", new FunctionalExpression(name));
+                if (i != 0)
+                    value = new BinaryExpression(">>", value, UnsignedLiteral(64, (ulong)(8 * i)));
+                value = new BinaryExpression("&", value, UnsignedLiteral(64, 255));
+                result.AddArguments(new ExplicitTypeExpression("uint8", value));
+            }
+            return result;
+        }
+
+        // Newlines are not tokens. Preserve a bare uint8[] followed by a
+        // direct-register statement instead of consuming the next statement.
+        private bool RegisterViewAfterEmptyArray()
+        {
+            if (!LookMatch(0, TokenType.Colon) || !LookMatch(1, TokenType.Word))
+                return false;
+            if (VectorName(":" + Get(1).GetText())) return false;
+            switch (Get(2).GetTokenType())
+            {
+                case TokenType.EQ:
+                case TokenType.Plus: case TokenType.PlusEQ: case TokenType.PlusPlus:
+                case TokenType.Minus: case TokenType.MinusEQ: case TokenType.MinusMinus:
+                case TokenType.Star: case TokenType.StarEQ:
+                case TokenType.AMP: case TokenType.AMPEQ:
+                case TokenType.BAR: case TokenType.BAREQ:
+                case TokenType.CARET: case TokenType.CARETEQ:
+                case TokenType.Slash: case TokenType.Percent:
+                case TokenType.LTLT: case TokenType.GTGT:
+                case TokenType.RotateLeft: case TokenType.RotateRight:
+                    return false;
+                case TokenType.Word:
+                    string op = Get(2).GetText();
+                    return !CpuOperator(op) && op != "inc" && op != "dec" &&
+                        op != "not" && op != "neg";
+                default:
+                    return true;
+            }
+        }
+
         private Expression Unary()
         {
             if (recognizeLambda && IsLambdaStart()) return ParseLambda();
+            if (LookMatch(0, TokenType.Word) && TextEncoding.Id(Get(0).GetText()) != 0)
+            {
+                byte encoding = TextEncoding.Id(Consume(TokenType.Word).GetText());
+                if (Check(TokenType.Text))
+                    return new ValueExpression(new StringValue(Consume(TokenType.Text).GetText(), encoding));
+                // Prefix interprets existing bytes, not transcodes them.
+                var view = new FunctionalExpression("$textView");
+                // Register width selects the byte count, not a trailing argument.
+                Expression operand = Unary();
+                var register = operand as FunctionalExpression;
+                if (register != null && register.NativeName.StartsWith(":", StringComparison.Ordinal) &&
+                    register.NativeArguments.Count == 0)
+                    operand = RegisterByteView(register.NativeName);
+                view.AddArguments(operand);
+                view.AddArguments(new ValueExpression(new DoubleValue(encoding)));
+                return view;
+            }
+            byte[] rawBytes;
+            if (TryReadByteTextLiteral(out rawBytes))
+            {
+                var raw = NewRawByteLiteral();
+                foreach (byte b in rawBytes) raw.AddArguments(UnsignedLiteral(8, b));
+                return raw;
+            }
             if (LookMatch(0, TokenType.Word) && SizedTypes.IsTypeName(Get(0).GetText()))
             {
                 string type = Consume(TokenType.Word).GetText();
+                // Empty brackets create a fresh typed numeric array.
+                // Nonempty brackets keep their existing typed memory-read meaning.
+                if (LookMatch(0, TokenType.LBracket) && LookMatch(1, TokenType.RBracket))
+                {
+                    Consume(TokenType.LBracket);
+                    Consume(TokenType.RBracket);
+                    // Untagged view of all bytes in the selected register.
+                    if (type == "uint8" && RegisterViewAfterEmptyArray())
+                        return RegisterByteView(DirectRegisterName());
+                    return new FunctionalExpression(Expressions.FunctionalExpression.ArrayLiteral)
+                    {
+                        LiteralElementType = type,
+                        LiteralRank = 1
+                    };
+                }
                 // Parse a typed literal directly, before conversion to double.
                 // This preserves all digits of int64/uint64, including MinValue.
+                if (Check(TokenType.LBracket) && !LookMatch(1, TokenType.RBracket) && SizedTypes.IsInteger(type) && type != "uint1")
+                    return ReadAddress(type);
                 bool negative = LookMatch(0, TokenType.Minus) &&
                     (LookMatch(1, TokenType.Number) || LookMatch(1, TokenType.HEX));
                 if (negative) Consume(TokenType.Minus);
@@ -861,6 +1120,18 @@ namespace STL.Parser
                 if (LookMatch(0, TokenType.HEX))
                     return new ExplicitTypeExpression(type, Consume(TokenType.HEX).GetText(), true, negative);
                 return new ExplicitTypeExpression(type, Unary());
+            }
+            if (Check(TokenType.LBracket)) return ReadAddress("");
+            if (Match(TokenType.AMP))
+            {
+                if (Check(TokenType.LBracket)) return MemoryAddress();
+                if (Check(TokenType.Word) && SizedTypes.IsInteger(Get(0).GetText()))
+                {
+                    string type = Consume(TokenType.Word).GetText();
+                    if (type == "uint1") throw CpuError("Bit pointers are not byte addressable.");
+                    return CpuCall("cast/" + type, Unary());
+                }
+                return CpuCall("address", Unary());
             }
             if (Match(TokenType.Minus))
             {

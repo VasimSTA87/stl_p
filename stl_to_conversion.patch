@@ -1,0 +1,399 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 32a36a0..782b526 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -2333,7 +2333,7 @@ namespace STL.Compiler.Native
+                         if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
+                         if (!known) return null;
+                         return ArrayAppendKind(types[0]);
+-                    case "$textView": case "encode": case "encoding": case "textBytes": case "textLength": case "textChar":
++                    case "$textView": case "$textEncode": case "encode": case "encoding": case "textBytes": case "textLength": case "textChar":
+                         return InferTextBuiltin(call.NativeName, args.Count, known && args.Count != 0 ? (ValueKind?)types[0] : null);
+                     case "dims": case "shape": return ValueKind.Array;
+                     case "stringToArray": return ValueKind.StringArray;
+@@ -4101,6 +4101,7 @@ namespace STL.Compiler.Native
+ 
+         private static ValueKind InferTextBuiltin(string name, int count, ValueKind? source)
+         {
++            if (name == "$textEncode") name = "encode";
+             int arity = name == "$textView" || name == "encode" || name == "textChar" ? 2 : 1;
+             if (count != arity) throw BuiltinArity(name, arity);
+             if (source.HasValue)
+@@ -4159,7 +4160,7 @@ namespace STL.Compiler.Native
+ 
+         private ValueKind EmitTextBuiltin(FunctionalExpression call)
+         {
+-            string name = call.NativeName;
++            string name = call.NativeName == "$textEncode" ? "encode" : call.NativeName;
+             var args = call.NativeArguments;
+             InferTextBuiltin(name, args.Count, null);
+             ValueKind sourceKind = EmitExpression(args[0]);
+@@ -4240,7 +4241,7 @@ namespace STL.Compiler.Native
+             switch (call.NativeName)
+             {
+                 case "sizeof": return EmitSizeOf(call);
+-                case "$textView": case "encode": case "encoding": case "textBytes": case "textLength": case "textChar":
++                case "$textView": case "$textEncode": case "encode": case "encoding": case "textBytes": case "textLength": case "textChar":
+                     return EmitTextBuiltin(call);
+                 case "parallelMap":
+                     if (args.Count != 3) throw BuiltinArity(call.NativeName, 3);
+@@ -4849,7 +4850,7 @@ namespace STL.Compiler.Native
+             var binary = expression as BinaryExpression;
+             if (binary != null) return binary.NativeOperator == "+" && (IsKnownText(binary.NativeLeft) || IsKnownText(binary.NativeRight));
+             var call = expression as FunctionalExpression;
+-            return call != null && (call.NativeName == "input" || call.NativeName == "readf" || call.NativeName == "utf16Decode" || call.NativeName == "arrGetString" || call.NativeName == "$textView" || call.NativeName == "encode" || call.NativeName == "textChar");
++            return call != null && (call.NativeName == "input" || call.NativeName == "readf" || call.NativeName == "utf16Decode" || call.NativeName == "arrGetString" || call.NativeName == "$textView" || call.NativeName == "$textEncode" || call.NativeName == "encode" || call.NativeName == "textChar");
+         }
+ 
+         private bool ContainsRuntimeNumeric(Expression expression)
+diff --git a/STL/Expressions/ExplicitTypeExpression.cs b/STL/Expressions/ExplicitTypeExpression.cs
+index 3968f2c..6611068 100644
+--- a/STL/Expressions/ExplicitTypeExpression.cs
++++ b/STL/Expressions/ExplicitTypeExpression.cs
+@@ -236,7 +236,7 @@ namespace STL.LIb
+             var call = expression as STL.Expressions.FunctionalExpression;
+             return expression is STL.Expressions.ExplicitTypeExpression ||
+                 (literal != null && literal.NativeValue is StringValue) ||
+-                (call != null && (call.NativeName == "$textView" || call.NativeName == "encode" || call.NativeName == "textBytes" ||
++                (call != null && (call.NativeName == "$textView" || call.NativeName == "$textEncode" || call.NativeName == "encode" || call.NativeName == "textBytes" ||
+                     (call.NativeName == STL.Expressions.FunctionalExpression.ArrayLiteral &&
+                      call.LiteralRank > 0)));
+         }
+diff --git a/STL/LIb/Functions.cs b/STL/LIb/Functions.cs
+index 0101194..a21900c 100644
+--- a/STL/LIb/Functions.cs
++++ b/STL/LIb/Functions.cs
+@@ -16,6 +16,7 @@ namespace STL.LIb
+             {"tan", new TanFunction()},
+             {"len", new Length()},
+             {"$textView", new TextFunction("$textView")},
++            {"$textEncode", new TextFunction("encode")},
+             {"encode", new TextFunction("encode")},
+             {"encoding", new TextFunction("encoding")},
+             {"textBytes", new TextFunction("textBytes")},
+diff --git a/STL/Parser/Parser.cs b/STL/Parser/Parser.cs
+index 1a848a5..61cb20e 100644
+--- a/STL/Parser/Parser.cs
++++ b/STL/Parser/Parser.cs
+@@ -148,8 +148,41 @@ namespace STL.Parser
+             throw new Exception("Модификатор доступа должен применяться к переменной, функции или структуре");
+         }
+ 
++        // Contextual keyword: existing variables/functions named "to" remain valid.
++        private bool IsToConversionStatement()
++        {
++            return LookMatch(0, TokenType.Word) && Get(0).GetText() == "to" &&
++                LookMatch(1, TokenType.Word);
++        }
++
++        private Statement ToConversionStatement()
++        {
++            Consume(TokenType.Word); // to
++            string target = Consume(TokenType.Word).GetText();
++            byte encoding = TextEncoding.Id(target);
++            if (!SizedTypes.IsTypeName(target) && encoding == 0)
++                throw new StlException(StlErrorKind.Syntax,
++                    "Expected a numeric type or text encoding after 'to', got '" + target + "'.", sourceFile, pos);
++            string variable = Consume(TokenType.Word).GetText();
++            if (Check(TokenType.LBracket) || Check(TokenType.Point) || Check(TokenType.LParen))
++                throw new StlException(StlErrorKind.Syntax,
++                    "'to' expects an existing named variable, not an element, field or call.", sourceFile, pos);
++            var source = new VariableExpression(variable);
++            // Use the same explicit assignment path as 'a = int16 a'.
++            // The RHS is evaluated before replacing the existing variable.
++            if (encoding == 0)
++                return new AssigmentStatement(variable, new ExplicitTypeExpression(target, source));
++
++            // Internal name: a user function named encode cannot override the operator.
++            var conversion = new FunctionalExpression("$textEncode");
++            conversion.AddArguments(source);
++            conversion.AddArguments(new ValueExpression(new DoubleValue(encoding)));
++            return new AssigmentStatement(variable, conversion);
++        }
++
+         private Statement AssigmentStatement()
+         {
++            if (IsToConversionStatement()) return ToConversionStatement();
+             if (Check(TokenType.Colon)) return DirectRegisterStatement();
+             Token current = Get(0); // var name
+ 
+@@ -383,6 +416,7 @@ namespace STL.Parser
+ 
+         private bool IsForEachBodyStart()
+         {
++            if (IsToConversionStatement()) return true;
+             TokenType next = Get(0).GetTokenType();
+             switch (next)
+             {
+diff --git a/docs/to-conversion.md b/docs/to-conversion.md
+new file mode 100644
+index 0000000..4679acd
+--- /dev/null
++++ b/docs/to-conversion.md
+@@ -0,0 +1,50 @@
++# In-place conversion with `to`
++
++```stl
++a = uint8 255
++b = int16 a       // numeric conversion to a new value; a is unchanged
++to int16 a        // convert and replace the existing variable a
++
++s = "Привіт"
++to cp1251 s      // transcode using the existing encoding of s
++to utf8 s
++```
++
++The statement `to <numeric-type> <variable>` is equivalent to
++`variable = <numeric-type> variable`. Both use the existing checked
++explicit numeric conversion, not a bitwise reinterpretation. Standalone
++`to <encoding> <variable>` converts text from its current encoding
++to the requested encoding and rebinds only that variable. It does not
++change the bytes of other variables referring to the previous array.
++A text encoding prefix without `to` still interprets the source bytes
++rather than transcoding them.
++
++All existing numeric types and text encodings are supported. The old
++type prefixes, literals, arithmetic expressions, assignments and
++`encode` function retain their behavior. In particular:
++
++- `a = uint32 #3F800000` followed by `b = float32 a` converts the
++  integer 1065353216 to the floating-point number 1065353216, not 1.
++- `b = int32 (10.5 + 20.3)` converts the computed value to 30 without
++  changing any source operand.
++- A numeric conversion can be rounded/truncated according to the
++  existing type rules. An out-of-range result is an error, not wrapping;
++  `to uint8 a` is an error when `a` holds -1.
++- A text conversion fails if the source is not tagged text or cannot be
++  decoded/represented in the destination encoding.
++- The source is read before the destination variable is replaced.
++  No new variable is declared by a conversion of a missing name.
++- `to` is a contextual statement keyword: existing variables or
++  functions named `to` retain their usual syntax.
++- For this version, `to` targets a named variable only. To convert the
++  result of an expression, use the existing type prefix. It is not a
++  new expression operator, register operation, array-element retyping
++  operation or bitcast. Use a semicolon before a following statement
++  starting with `[` if necessary to separate it from the target name.
++
++The parser lowers the statement to the existing explicit assignment
++path in both backends. The internal text-conversion builtin is separate
++from the public `encode` function name to avoid shadowing.
++
++Build the updated STL assembly, then run `tests/ToConversionSmoke.ps1`
++with its path as `-AssemblyPath` in 64-bit Windows PowerShell 5.1.
+diff --git a/tests/ToConversion.expected.txt b/tests/ToConversion.expected.txt
+new file mode 100644
+index 0000000..e488831
+--- /dev/null
++++ b/tests/ToConversion.expected.txt
+@@ -0,0 +1,35 @@
++255
++1
++255
++2
++255
++2
++1
++4
++1065353216
++1
++1
++4
++30
++30
++1
++5
++12
++2
++12
++5
++6
++Привіт
++2
++12
++Привіт
++3
++12
++Привіт
++2
++12
++Привіт
++2
++12
++7
++2
+diff --git a/tests/ToConversion.stl b/tests/ToConversion.stl
+new file mode 100644
+index 0000000..bdbc9f5
+--- /dev/null
++++ b/tests/ToConversion.stl
+@@ -0,0 +1,65 @@
++// Numeric prefixes create converted values, leaving the source alone.
++a = uint8 255
++b = int16 a
++writeln a
++writeln sizeof(a)
++writeln b
++writeln sizeof(b)
++to int16 a
++writeln a
++writeln sizeof(a)
++to float32 a
++writeln a == float32 255
++writeln sizeof(a)
++
++// Numeric conversion is not a bitcast.
++a = uint32 #3F800000
++b = float32 a
++writeln a
++writeln b == float32 1065353216
++to float32 a
++writeln a == float32 1065353216
++writeln sizeof(a)
++
++x = int32 (10.5 + 20.3)
++writeln x
++to int8 x
++writeln x
++writeln sizeof(x)
++
++// Interpret bytes without changing source; transcode and rebind with to.
++s = "Привіт"
++alias = s
++view = cp1251 s
++writeln encoding(view)
++writeln len(view)
++writeln encoding(s)
++writeln len(s)
++to cp1251 s
++writeln encoding(s)
++writeln len(s)
++writeln s
++writeln encoding(alias)
++writeln len(alias)
++writeln alias
++to utf16 s
++writeln encoding(s)
++writeln len(s)
++writeln s
++to utf8 s
++writeln encoding(s)
++writeln len(s)
++writeln s
++
++function changeLocal(v) {
++    to int16 v
++    writeln sizeof(v)
++    writeln v
++}
++changeLocal(uint8 12)
++
++// The contextual keyword does not reserve existing variable names.
++to = uint8 7
++writeln to
++to int16 to
++writeln sizeof(to)
+diff --git a/tests/ToConversionSmoke.ps1 b/tests/ToConversionSmoke.ps1
+new file mode 100644
+index 0000000..d991a0a
+--- /dev/null
++++ b/tests/ToConversionSmoke.ps1
+@@ -0,0 +1,98 @@
++﻿param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-to-conversion-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++
++function Normalize([string]$text) { return (($text -replace "`r`n","`n").Trim()) }
++
++function Test-Interpreter([string]$source, [string]$expected, [bool]$fail=$false) {
++    $result = Invoke-StlExecute -Service $service -Source $source -BaseDirectory $root -CurrentFile '<main>'
++    if ($fail) {
++        if ($null -eq $result.Error) { throw "Interpreter unexpectedly accepted: $source" }
++    } elseif ($null -ne $result.Error -or (Normalize $result.Output) -cne $expected) {
++        throw "Interpreter mismatch for $source : $($result.Output) $($result.Error)"
++    }
++}
++
++function Test-Native([string]$source, [string]$expected, [string]$mode='ok') {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    try {
++        Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
++    } catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($mode -ne 'compileError' -or
++            ($e.GetType().FullName -ne 'STL.Compiler.CompilerException' -and
++             $e.GetType().FullName -ne 'STL.Parser.StlException')) { throw }
++        if (Test-Path -LiteralPath $exe) { throw 'Compilation failure left an executable.' }
++        return
++    }
++    if ($mode -eq 'compileError') { throw "Native unexpectedly compiled: $source" }
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(30000)) { throw 'Native test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = Normalize $out.Result
++        if ($mode -eq 'runtimeError') {
++            if ($p.ExitCode -ne 2 -or !$actual.Contains($expected)) {
++                throw "Expected Native runtime error: $expected; got exit=$($p.ExitCode), output=$actual"
++            }
++        } elseif ($p.ExitCode -ne 0 -or $actual -cne $expected) {
++            throw "Native mismatch: exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++try {
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'ToConversion.stl')
++    $expected = Normalize (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'ToConversion.expected.txt'))
++    Test-Interpreter $source $expected
++    Test-Native $source $expected
++
++    $bad = 'a = int8 -1 to uint8 a'
++    Test-Interpreter $bad '' $true
++    Test-Native $bad 'overflow' 'runtimeError'
++
++    $bad = 'a = uint16 256 to uint8 a'
++    Test-Interpreter $bad '' $true
++    Test-Native $bad 'overflow' 'runtimeError'
++
++    $bad = 'a = "Привіт" to ascii a'
++    Test-Interpreter $bad '' $true
++    Test-Native $bad 'invalid text' 'runtimeError'
++
++    $bad = 'a = uint8 1 to nonexistent a'
++    Test-Interpreter $bad '' $true
++    Test-Native $bad '' 'compileError'
++
++    $bad = 'to int16 missing'
++    Test-Interpreter $bad '' $true
++    Test-Native $bad '' 'compileError'
++
++    $bad = 'a = uint8 1 to int16 (a + 1)'
++    Test-Interpreter $bad '' $true
++    Test-Native $bad '' 'compileError'
++
++    Write-Host 'PASS to statements, non-mutating prefixes, checked conversions, text transcoding and aliases'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }

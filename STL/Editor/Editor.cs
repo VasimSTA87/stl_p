@@ -22,6 +22,10 @@ namespace STL.Editor
             internal EditorTabPage Page;
             internal Scintilla Code;
             internal Timer HighlightTimer;
+            internal EditorLanguageHelp Help;
+            internal EditorSignature OpenSignature;
+            internal int TipAnchor = -1, TipCaret = -1, TipArgument = -1;
+            internal bool HoverTip, TipDismissed;
             internal bool Dirty { get { return Code.Text != SavedText; } }
         }
 
@@ -74,14 +78,24 @@ namespace STL.Editor
         private const string MulticastBuiltins = "udpJoin4 udpJoin6 udpLeave4 udpLeave6 udpJoinSource4 udpLeaveSource4 udpBlockSource4 udpUnblockSource4 udpBlockSource6 udpUnblockSource6 udpJoinSource6 udpLeaveSource6 udpSetMulticastInterface4 udpMulticastInterface4 udpSetMulticastInterface6 udpMulticastInterface6 udpSetMulticastTtl4 udpMulticastTtl4 udpSetMulticastHops6 udpMulticastHops6 udpSetMulticastLoop4 udpMulticastLoop4 udpSetMulticastLoop6 udpMulticastLoop6 udpSetReuseAddress udpReuseAddress udpSetExclusiveAddressUse udpExclusiveAddressUse";
         private const string TlsBuiltins = "tlsUpgrade tlsRead tlsWrite tlsSetTimeouts tlsClose tlsCount tlsError tlsErrorDomain tlsCloseAll tlsProtocol tlsPending";
         private const string AsyncBuiltins = "netAsyncAttach netAsyncSend netAsyncRecv netAsyncWait netAsyncStatus netAsyncBytes netAsyncOpError netAsyncCopy netAsyncCancel netAsyncRelease netAsyncClose netAsyncCount netAsyncOpCount netAsyncError netAsyncErrorDomain netAsyncCloseAll netAsyncSocket netAsyncKind netAsyncPending netAsyncResolve4 netAsyncConnect4 netAsyncListen4 netAsyncAccept netAsyncPort netAsyncTake netAsyncAddress4 netAsyncResolve6 netAsyncAddress6 netAsyncConnect6 netAsyncListen6 netAsyncUdp4 netAsyncUdp6 netAsyncSendTo4 netAsyncSendTo6 netAsyncRecvFrom netAsyncSender4 netAsyncSenderPort netAsyncSender6 netAsyncTlsUpgrade netAsyncTlsUpgrade13 netAsyncTlsShutdown netAsyncTlsProtocol netAsyncTlsPending netAsyncTlsErrorDomain netAsyncTlsSetTimeouts netAsyncTlsWrite netAsyncTlsRead tlsUpgrade13 netAsyncWaitMany tlsAccept tlsAccept13 tlsServerReady tlsServerReady13 tlsIsServer netAsyncTlsAccept netAsyncTlsAccept13 threadNetBuffer threadNetCapacity";
-        private static readonly HashSet<string> KeywordSet = Words(Keywords), TypeSet = Words(Types), BuiltinSet = Words(Builtins + " " + MulticastBuiltins + " " + TlsBuiltins + " " + AsyncBuiltins + " " + STL.Compiler.Native.NativeCompiler.SharedBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.GcBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.ThreadGroupNames + " " + STL.LIb.PathFunction.Names);
+        private static readonly HashSet<string> KeywordSet = Words(Keywords + " " + EditorLanguageHelp.ExtraKeywords), TypeSet = Words(Types + " " + EditorLanguageHelp.ExtraTypes), BuiltinSet = BuildBuiltinSet(Builtins + " " + MulticastBuiltins + " " + TlsBuiltins + " " + AsyncBuiltins + " " + STL.Compiler.Native.NativeCompiler.SharedBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.GcBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.ThreadGroupNames + " " + STL.LIb.PathFunction.Names);
         // A single left-to-right match prevents operators and keywords from recolouring strings/comments.
         private static readonly Regex Tokens = new Regex(
-            @"(?<comment>//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))|(?<str>""(?:\\[\s\S]|[^""\\])*?(?:""|\z))|(?<reg>:(?:[er]?(?:[abcd]x|si|di)|[abcd]l|[sd]il|r(?:[89]|1[0-5])[bwd]?|xmm[0-5])\b)|(?<num>\#[0-9a-fA-F]+|\b\d+(?:\.\d*)?)|(?<word>\b[\p{L}_][\p{L}\p{Nd}_]*\b)|(?<op>[+\-*/=<>!&|^~\[\]{}(),.`?;])",
+            @"(?<comment>//[^\r\n]*|/\*[\s\S]*?(?:\*/|\z))|(?<str>""(?:\\[\s\S]|[^""\\])*?(?:""|\z))|(?<reg>:(?:[er]?(?:[abcd]x|si|di)|[abcd]l|[sd]il|r(?:[89]|1[0-5])[bwd]?|xmm[0-5])\b)|(?<num>\#[0-9a-fA-F]+|\b\d+(?:\.\d*)?)|(?<word>\b[\p{L}_][\p{L}\p{Nd}_]*\b)|(?<op>=>|<<=|>>=|\+\+|--|[+\-*/&|^=<>!]=|<<|>>|&&|\|\||[+\-*/=<>!&|^~\[\]{}(),.`?:;])",
             RegexOptions.Compiled);
 
         private static HashSet<string> Words(string text)
         { return new HashSet<string>(text.Split(' '), StringComparer.Ordinal); }
+
+        private static HashSet<string> BuildBuiltinSet(string existing)
+        {
+            var names = Words(existing);
+            names.UnionWith(EditorBuiltinCatalog.Entries.Keys);
+            // Arrays are now literals, not newArray/newMatrix helper calls.
+            names.ExceptWith(new[] { "newArray", "newNDArray", "newMatrix", "matrixGet", "matrixSet",
+                "matrixRows", "matrixCols", "matrixAdd", "matrixSub", "matrixMul", "matrixTranspose" });
+            return names;
+        }
 
         public Editor()
         {
@@ -336,17 +350,42 @@ namespace STL.Editor
             d.Code.Margins[0].Type = MarginType.Number;
             d.Code.Margins[0].Width = 48;
             d.Code.AutoCIgnoreCase = false; d.Code.AutoCMaxHeight = 12;
+            d.Code.MouseDwellTime = 550;
             d.Page.Tag = d; d.Page.Controls.Add(d.Code);
             documents.Add(d); tabs.AddPage(d.Page);
             d.Page.BackColor = currentTheme[ThemeColor.Background]; d.Page.ForeColor = currentTheme[ThemeColor.Foreground];
             ConfigureStyles(d.Code, currentTheme); Highlight(d.Code);
             d.HighlightTimer = new Timer { Interval = 120 };
             d.HighlightTimer.Tick += (s, e) => { d.HighlightTimer.Stop(); if (!d.Code.IsDisposed) Highlight(d.Code); };
-            d.Code.TextChanged += (s, e) => { d.HighlightTimer.Stop(); d.HighlightTimer.Start(); UpdateDocument(d); };
+            d.Code.TextChanged += (s, e) =>
+            {
+                d.Help = null; d.TipCaret = -1; d.TipDismissed = false;
+                d.HighlightTimer.Stop(); d.HighlightTimer.Start(); UpdateDocument(d);
+            };
             d.Page.Disposed += (s, e) => { d.HighlightTimer.Stop(); d.HighlightTimer.Dispose(); };
-            d.Code.UpdateUI += (s, e) => { if (Active == d) UpdateCaret(); };
-            d.Code.CharAdded += (s, e) => { if (char.IsLetterOrDigit((char)e.Char) || e.Char == '_') Complete(d.Code, false); };
-            d.Code.KeyDown += (s, e) => { if (e.Control && e.KeyCode == Keys.Space) { Complete(d.Code, true); e.SuppressKeyPress = true; } };
+            d.Code.UpdateUI += (s, e) => { if (Active == d) { UpdateCaret(); UpdateSignature(d); } };
+            d.Code.CharAdded += (s, e) =>
+            {
+                if (char.IsLetterOrDigit((char)e.Char) || e.Char == '_') Complete(d, false);
+                UpdateSignature(d);
+            };
+            d.Code.DwellStart += (s, e) => ShowHoverHelp(d, e.Position);
+            d.Code.DwellEnd += (s, e) => { if (d.HoverTip) CloseTip(d); };
+            d.Code.LostFocus += (s, e) => { CloseTip(d); d.TipCaret = -1; };
+            d.Code.KeyDown += (s, e) =>
+            {
+                if (e.Control && e.KeyCode == Keys.Space)
+                {
+                    if (e.Shift) { d.Code.AutoCCancel(); UpdateSignature(d, true); }
+                    else Complete(d, true);
+                    e.SuppressKeyPress = true;
+                }
+                else if (e.KeyCode == Keys.Escape && !d.Code.AutoCActive && d.Code.CallTipActive)
+                {
+                    CloseTip(d); d.TipDismissed = true; d.TipCaret = d.Code.CurrentPosition;
+                    e.SuppressKeyPress = true;
+                }
+            };
             tabs.SelectedTab = d.Page; UpdateDocument(d); d.Code.Focus(); return d;
         }
         private Document OpenDocument(string path)
@@ -852,27 +891,91 @@ namespace STL.Editor
             input.Enabled = send.Enabled = running;
         }
 
-        private void Complete(Scintilla c, bool force)
+        private EditorLanguageHelp HelpFor(Document d)
         {
+            if (d.Code.TextLength > EditorLanguageHelp.MaxSourceLength) return null;
+            if (d.Help == null) d.Help = new EditorLanguageHelp(d.Code.Text, Tokens);
+            return d.Help;
+        }
+
+        private void Complete(Document d, bool force)
+        {
+            Scintilla c = d.Code;
             int end = c.CurrentPosition, start = c.WordStartPosition(end, true);
             if (!force && end == start) return;
-            string source = c.Text;
-            if (!force && source.Length > 200000) return;
-            Match containing = Tokens.Matches(source).Cast<Match>().FirstOrDefault(m => m.Index < end && m.Index + m.Length >= end && (m.Groups["str"].Success || m.Groups["comment"].Success));
-            if (containing != null) return;
+            EditorLanguageHelp help = HelpFor(d);
+            if (help == null || help.IsLiteralOrComment(end)) { c.AutoCCancel(); return; }
             string prefix = c.GetTextRange(start, end - start);
-            var candidates = Words(Keywords + " " + Types + " " + Builtins + " " + MulticastBuiltins + " " + TlsBuiltins + " " + AsyncBuiltins + " " + STL.Compiler.Native.NativeCompiler.SharedBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.GcBuiltinNames + " " + STL.Compiler.Native.NativeCompiler.ThreadGroupNames + " " + STL.LIb.PathFunction.Names + " pi e zero");
-            foreach (Match m in Tokens.Matches(source)) if (m.Groups["word"].Success) candidates.Add(m.Value);
-            var matches = candidates.Where(x => x.StartsWith(prefix, StringComparison.Ordinal) && x != prefix).OrderBy(x => x, StringComparer.Ordinal).Take(200).ToArray();
-            if (matches.Length > 0) c.AutoCShow(end - start, string.Join(" ", matches)); else c.AutoCCancel();
+            var candidates = new HashSet<string>(KeywordSet, StringComparer.Ordinal);
+            candidates.UnionWith(TypeSet); candidates.UnionWith(BuiltinSet); candidates.UnionWith(Words("pi e zero"));
+            candidates.UnionWith(help.SourceWords); candidates.UnionWith(help.ContextualWords(start));
+            var matches = candidates.Where(x => x.StartsWith(prefix, StringComparison.Ordinal) && x != prefix)
+                .OrderBy(x => x, StringComparer.Ordinal).Take(200).ToArray();
+            if (matches.Length > 0)
+            {
+                CloseTip(d);
+                c.AutoCShow(end - start, string.Join(" ", matches));
+            }
+            else c.AutoCCancel();
         }
+
+        private static void CloseTip(Document d)
+        {
+            if (d.Code.CallTipActive) d.Code.CallTipCancel();
+            d.OpenSignature = null; d.TipAnchor = -1; d.TipArgument = -1; d.HoverTip = false;
+        }
+
+        private void UpdateSignature(Document d, bool force = false)
+        {
+            Scintilla c = d.Code;
+            if (Active != d || !c.Focused || c.AutoCActive) { CloseTip(d); d.TipCaret = -1; return; }
+            int caret = c.CurrentPosition;
+            if (!force && caret == d.TipCaret)
+            {
+                if (d.TipDismissed || d.HoverTip || c.CallTipActive || d.OpenSignature == null) return;
+            }
+            if (force || caret != d.TipCaret) d.TipDismissed = false;
+            if (d.TipDismissed) return;
+            d.TipCaret = caret;
+            int anchor = caret, argument = -1;
+            EditorLanguageHelp help = HelpFor(d);
+            EditorSignature signature = help == null ? null : help.CallAt(caret, out anchor, out argument);
+            if (signature == null) { CloseTip(d); return; }
+            // Call tips and completion lists share Scintilla's popup area.
+            // Keep the popup at the beginning of the active line of a multiline call.
+            anchor = Math.Max(anchor, c.Lines[c.LineFromPosition(caret)].Position);
+            if (!c.CallTipActive || d.OpenSignature != signature || d.HoverTip || d.TipAnchor != anchor || d.TipArgument != argument)
+            {
+                c.CallTipShow(anchor, signature.Text + signature.ParameterNote(argument));
+                d.OpenSignature = signature; d.TipAnchor = anchor; d.TipArgument = argument; d.HoverTip = false;
+            }
+            int start, end;
+            signature.Highlight(argument, out start, out end);
+            c.CallTipSetHlt(start, end);
+        }
+
+        private void ShowHoverHelp(Document d, int position)
+        {
+            Scintilla c = d.Code;
+            if (position < 0 || Active != d || !c.Focused || c.AutoCActive || c.CallTipActive) return;
+            EditorLanguageHelp help = HelpFor(d);
+            if (help == null) return;
+            int anchor;
+            EditorSignature signature = help.Hover(position, out anchor);
+            if (signature == null) return;
+            c.CallTipShow(anchor, signature.Text);
+            d.OpenSignature = signature; d.TipAnchor = anchor; d.HoverTip = true;
+        }
+
         private void Highlight(Scintilla c)
         {
             c.StartStyling(0); c.SetStyling(c.TextLength, 0);
+            var context = new EditorLexicalContext();
             foreach (Match m in Tokens.Matches(c.Text))
             {
+                bool contextualKeyword = context.Read(m);
                 int style = m.Groups["comment"].Success ? 4 : m.Groups["str"].Success ? 3 : m.Groups["num"].Success ? 2 :
-                    m.Groups["op"].Success ? 5 : (m.Groups["reg"].Success || TypeSet.Contains(m.Value)) ? 6 : KeywordSet.Contains(m.Value) ? 1 : BuiltinSet.Contains(m.Value) ? 7 : 0;
+                    m.Groups["op"].Success ? 5 : (m.Groups["reg"].Success || TypeSet.Contains(m.Value)) ? 6 : (contextualKeyword || KeywordSet.Contains(m.Value)) ? 1 : BuiltinSet.Contains(m.Value) ? 7 : 0;
                 if (style != 0) { c.StartStyling(m.Index); c.SetStyling(m.Length, style); }
             }
         }
@@ -1122,6 +1225,11 @@ namespace STL.Editor
             c.SetSelectionBackColor(true, theme[ThemeColor.Selection]);
             c.Styles[Style.LineNumber].BackColor = theme[ThemeColor.LineNumberBackground];
             c.Styles[Style.LineNumber].ForeColor = theme[ThemeColor.LineNumberText];
+            c.Styles[Style.CallTip].BackColor = theme[ThemeColor.Panel];
+            c.Styles[Style.CallTip].ForeColor = fg;
+            c.Styles[Style.CallTip].Font = "Consolas";
+            c.Styles[Style.CallTip].Size = 10;
+            c.CallTipSetForeHlt(theme[ThemeColor.Keyword]);
         }
     }
 }

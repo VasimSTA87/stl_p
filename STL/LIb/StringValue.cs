@@ -1,114 +1,137 @@
-﻿using System.Globalization;
+﻿using System;
+using System.Globalization;
+using System.Text;
+using STL.Compiler.Native;
 
 namespace STL.LIb
 {
-    internal class StringValue : Value
+    // A text value is a mutable, compact uint8 array with an encoding tag.
+    // StringValue is kept as an internal semantic adapter for existing APIs.
+    internal sealed class StringValue : ArrayValue
     {
-        private readonly string _value;
+        private readonly byte[] bytes;
+        internal byte EncodingId { get; private set; }
+        internal byte[] Bytes { get { return (byte[])bytes.Clone(); } }
 
-        public StringValue(string value)
+        public StringValue(string value) : this(value, 2) { }
+        public StringValue(char value) : this(value.ToString()) { }
+        internal StringValue(string value, byte encoding) : this(TextEncoding.Encode(value ?? "", encoding), encoding) { }
+        internal StringValue(byte[] value, byte encoding) : base(0, "uint8", 1)
         {
-            _value = value;
+            TextEncoding.CheckId(encoding);
+            bytes = (byte[])value.Clone();
+            EncodingId = encoding;
         }
-
-        public StringValue(char value)
+        public override int Length() { return bytes.Length; }
+        public override Value GetValue(int index) { return new SizedNumber("uint8", (decimal)bytes[index]); }
+        public override void Set(int index, Value value)
         {
-            _value = value.ToString();
+            bytes[index] = (byte)((SizedNumber)SizedTypes.ConvertValue("uint8", value, false)).Integer;
         }
-
-        public ArrayValue ToArray()
+        public override Value[] ToValues()
         {
-            int size = _value.ToString().Length;
-            ArrayValue array = new ArrayValue(size);
-            string value = _value.ToString();
-
-            for (int i = 0; i < size; i++)
-            {
-                array.Set(i, new StringValue(value[i]));
-            }
-            return array;
+            var values = new Value[bytes.Length];
+            for (int i = 0; i < values.Length; i++) values[i] = GetValue(i);
+            return values;
         }
+        public override ArrayValue Append(Value value)
+        { throw SizedTypes.Error("Text byte arrays have fixed length; construct a replacement array."); }
+        public override string ToString() { return TextEncoding.Decode(bytes, EncodingId); }
+        public override bool ToBool() { return bool.Parse(ToString()); }
+        public override byte ToByte() { return byte.Parse(ToString(), CultureInfo.InvariantCulture); }
+        public override short ToShort() { return short.Parse(ToString(), CultureInfo.InvariantCulture); }
+        public override int ToInt() { return int.Parse(ToString(), CultureInfo.InvariantCulture); }
+        public override long ToLong() { return long.Parse(ToString(), CultureInfo.InvariantCulture); }
+        public override double ToDouble() { return double.Parse(ToString(), NumberStyles.Float, CultureInfo.InvariantCulture); }
+    }
 
-        public bool ToBool()
+    internal static class TextEncoding
+    {
+        internal static byte Id(string name)
         {
-            try
+            switch (name)
             {
-                return bool.Parse(_value);
-            }
-            catch
-            {
-                throw new System.Exception("0c00000");
-            }
-        }
-
-        public byte ToByte()
-        {
-            try
-            {
-                return byte.Parse(_value);
-            }
-            catch
-            {
-                throw new System.Exception("0c00000");
-            }
-        }
-
-        public double ToDouble()
-        {
-            try
-            {
-                return double.Parse(_value, NumberStyles.Float, CultureInfo.InvariantCulture);
-            }
-            catch
-            {
-                throw new System.Exception("0c00000");
+                case "ascii": return 1;
+                case "utf8": return 2;
+                case "utf16": case "utf16le": return 3;
+                case "utf32": case "utf32le": return 4;
+                case "cp1251": return 5;
+                case "cp1252": return 6;
+                case "koi8u": return 7;
+                default: return 0;
             }
         }
-
-        public int ToInt()
+        internal static void CheckId(byte id)
         {
-            try
+            if (id < 1 || id > 7) throw SizedTypes.Error("Unknown text encoding ID.");
+        }
+        private static Encoding Unicode(byte id)
+        {
+            switch (id)
             {
-                return int.Parse(_value);
-            }
-            catch
-            {
-                throw new System.Exception("0c00000");
+                case 1: return Encoding.GetEncoding(20127, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
+                case 2: return new UTF8Encoding(false, true);
+                case 3: return new UnicodeEncoding(false, false, true);
+                case 4: return new UTF32Encoding(false, false, true);
+                default: return null;
             }
         }
-
-        public long ToLong()
+        private static uint Table(byte id, int index)
+        { return BitConverter.ToUInt32(TextCodecBlob.Tables, ((id - 5) * 256 + index) * 4); }
+        internal static byte[] Encode(string text, byte id)
         {
-            try
+            CheckId(id);
+            var unicode = Unicode(id);
+            if (unicode != null) return unicode.GetBytes(text);
+            var result = new byte[text.Length];
+            for (int i = 0; i < text.Length; i++)
             {
-                return long.Parse(_value);
+                int j;
+                for (j = 0; j < 256 && Table(id, j) != text[i]; j++) { }
+                if (j == 256) throw SizedTypes.Error("Character cannot be represented in the requested encoding.");
+                result[i] = (byte)j;
             }
-            catch
-            {
-                throw new System.Exception("0c00000");
-            }
+            return result;
         }
-
-        public short ToShort()
+        internal static string Decode(byte[] bytes, byte id)
         {
-            try
+            CheckId(id);
+            var unicode = Unicode(id);
+            if (unicode != null) return unicode.GetString(bytes);
+            var result = new char[bytes.Length];
+            for (int i = 0; i < bytes.Length; i++)
             {
-                return short.Parse(_value);
+                uint c = Table(id, bytes[i]);
+                if (c == uint.MaxValue) throw SizedTypes.Error("Invalid byte for the requested encoding.");
+                result[i] = (char)c;
             }
-            catch
-            {
-                throw new System.Exception("0c00000");
-            }
+            return new string(result);
         }
-
-        public override string ToString()
+        internal static byte[] ReadBytes(Value value)
         {
-            return _value;
+            var text = value as StringValue;
+            if (text != null) return text.Bytes;
+            var scalar = value as SizedNumber;
+            if (scalar != null && scalar.Kind == "uint8") return new[] { (byte)scalar.Integer };
+            var array = value as ArrayValue;
+            if (array == null || array.TypedRank != 1 || array.ElementKind != "uint8")
+                throw SizedTypes.Error("Text interpretation requires a rank-one uint8 array or a uint8 scalar.");
+            var bytes = new byte[array.Length()];
+            for (int i = 0; i < bytes.Length; i++) bytes[i] = (byte)((SizedNumber)array.GetValue(i)).Integer;
+            return bytes;
         }
-
-        public StructValue ToStruct()
+        internal static byte TargetId(Value value)
         {
-            throw new System.NotImplementedException();
+            var text = value as StringValue;
+            byte id = text == null ? (byte)((SizedNumber)SizedTypes.ConvertValue("uint8", value, false)).Integer : Id(text.ToString());
+            CheckId(id);
+            return id;
+        }
+        internal static ArrayValue Untagged(byte[] bytes)
+        {
+            var values = new Value[bytes.Length];
+            for (int i = 0; i < values.Length; i++) values[i] = new SizedNumber("uint8", (decimal)bytes[i]);
+            return ArrayValue.FromLiteral(values, "uint8", 1);
         }
     }
 }

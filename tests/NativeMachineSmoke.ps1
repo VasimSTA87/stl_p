@@ -50,7 +50,7 @@ try {
     $expected = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'NativeDirectRegisters.expected.txt')).Trim() -replace "`r`n","`n"
     Test-Run $source $expected
     Write-Host 'PASS direct registers, aliases, arithmetic, calls, loops and expressions'
-    foreach ($name in @('NativeMemoryFill','NativeMemorySearch','NativeBinaryMemory')) {
+    foreach ($name in @('NativeDirectCpu','NativeMemoryFill','NativeMemorySearch','NativeBinaryMemory')) {
         $source = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot ($name + '.stl'))
         $expected = (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot ($name + '.expected.txt'))).Trim() -replace "`r`n","`n"
         Test-Run $source $expected
@@ -63,6 +63,13 @@ try {
     Test-Run 'writeln memCount(1 1 67108865)' 'size exceeds' 2
     Test-Run 'writeln memFindLast(0 1 0)' 'null address' 2
     Test-Run 'writeln memReverse(uint64 18446744073709551615 2)' 'address range overflow' 2
+    Test-Run ':rsp = 1' 'enable manualStack' 2
+    Test-Run 'writeln :rbp' 'enable manualStack' 2
+    Test-Run 'pop :rax' 'CPU stack out of bounds' 2
+    Test-Run 'ret' 'ret without call' 2
+    Test-Run ':eax / 0' 'register division by zero' 2
+    Test-Run 'p=memAlloc(2) :eax = [p]' 'range exceeds allocation' 2
+    Test-Run 'p=memAlloc(8) :xmm0 = [p]' 'range exceeds allocation' 2
     Test-Run ':al = uint16 256' 'integer overflow' 2
     Test-Run 'writeln memLoad8(0)' 'null address' 2
     Test-Run 'writeln memAlloc(0)' 'zero size' 2
@@ -75,7 +82,7 @@ try {
     $result = Invoke-StlExecute -Service $service -Source 'writeln memLoadI16BE(1)' -BaseDirectory $root -CurrentFile '<main>'
     if ($null -eq $result.GetType().GetProperty('Error').GetValue($result, $null)) { throw 'Interpreter accepted native-only memory access.' }
     foreach ($bad in @('writeln memLoadI16BE()','writeln memStore64BE(1)','writeln memReverse(1)',
-        'writeln memFindLast(1 2)','writeln memCount(1 2)','writeln memLoad8BE(1)',':rsp = 1','writeln :rbp',':ah = 1',':xmm0 = 1',':bad = 2',
+        'writeln memFindLast(1 2)','writeln memCount(1 2)','writeln memLoad8BE(1)','jmp $missing','$same $same',':ah = 1',':xmm0 = :ymm1','pop :eax','cpuHas("bogus")',':bad = 2',
         'writeln asm64 { :al = 256 }','writeln asm64 { :ax + :bl }',
         'writeln asm64(0 ":rsp = 1")','writeln asm64(0 ":rbp = 1")',
         'writeln asm64 { jmp missing }','writeln asm64 { label again label again }',

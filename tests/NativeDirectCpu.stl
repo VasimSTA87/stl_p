@@ -1,0 +1,60 @@
+function allocatePair() {
+    return &uint32 memAlloc(8)
+}
+:eax = 0
+:ecx = 5
+$again
+:eax + :ecx
+:ecx--
+jnz $again
+writeln :eax
+call $twice
+jmp $done
+$twice
+:eax * 2
+ret
+$done
+writeln :eax
+:al = 255
+:al + 1
+writeln :cf
+:al adc 2
+writeln :al
+:al <<< 1
+writeln :al
+~:al
+writeln :al
+:zf = 1
+writeln :zf
+push :rax
+:rax = 0
+pop :rbx
+writeln :bl
+manualStack(1)
+push 17
+:rbp = :rsp
+writeln uint64 [:rbp]
+pop :rax
+manualStack(0)
+x = uint16 10
+p = &x;
+[p] + 32
+writeln x
+q = allocatePair()
+[q] = 10
+[q + 1] = 99
+:rax = q
+:edx = [:rax + 4]
+writeln :edx
+t = q
+t++
+writeln [t]
+memFree(q)
+a = {uint32 1 2 3 4}
+v = &a[0]
+:xmm0 = [v]
+:xmm1 = :xmm0
+:xmm0 + uint32 :xmm1
+[v] = :xmm0
+writeln a[3]
+writeln cpuHas("sse2")

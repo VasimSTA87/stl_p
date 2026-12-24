@@ -18,12 +18,12 @@ public function stringCheckedIndex(value) {
 public function stringSlice(text start stop) {
     start = uint64 stringCheckedIndex(start)
     stop = uint64 stringCheckedIndex(stop)
-    stlStrSliceLength = uint64 len(text)
+    stlStrSliceLength = uint64 textLength(text)
     if start > stlStrSliceLength { start = stlStrSliceLength }
     if stop > stlStrSliceLength { stop = stlStrSliceLength }
     stlStrSliceResult = ""
     while start < stop {
-        stlStrSliceResult = stlStrSliceResult + text[start]
+        stlStrSliceResult = stlStrSliceResult + textChar(text start)
         start += uint64 1
     }
     return stlStrSliceResult
@@ -36,7 +36,7 @@ public function stringLeft(text count) {
 
 public function stringRight(text count) {
     count = uint64 stringCheckedIndex(count)
-    stlStrRightLength = uint64 len(text)
+    stlStrRightLength = uint64 textLength(text)
     if count >= stlStrRightLength { return text }
     return stringSlice(text stlStrRightLength - count stlStrRightLength)
 }
@@ -44,13 +44,13 @@ public function stringRight(text count) {
 // Check whether needle occurs exactly at offset, including empty needles.
 public function stringMatchAt(text needle offset) {
     offset = uint64 stringCheckedIndex(offset)
-    stlStrMatchLength = uint64 len(text)
-    stlStrMatchNeedleLength = uint64 len(needle)
+    stlStrMatchLength = uint64 textLength(text)
+    stlStrMatchNeedleLength = uint64 textLength(needle)
     if offset > stlStrMatchLength { return uint1 0 }
     if stlStrMatchNeedleLength > stlStrMatchLength - offset { return uint1 0 }
     stlStrMatchIndex = uint64 0
     while stlStrMatchIndex < stlStrMatchNeedleLength {
-        if text[offset + stlStrMatchIndex] != needle[stlStrMatchIndex] { return uint1 0 }
+        if textChar(text offset + stlStrMatchIndex) != textChar(needle stlStrMatchIndex) { return uint1 0 }
         stlStrMatchIndex += uint64 1
     }
     return uint1 1
@@ -60,8 +60,8 @@ public function stringMatchAt(text needle offset) {
 // An empty needle matches at start provided start <= length.
 public function stringFindFrom(text needle start) {
     start = uint64 stringCheckedIndex(start)
-    stlStrFindLength = uint64 len(text)
-    stlStrFindNeedleLength = uint64 len(needle)
+    stlStrFindLength = uint64 textLength(text)
+    stlStrFindNeedleLength = uint64 textLength(needle)
     if start > stlStrFindLength { return int64 -1 }
     if stlStrFindNeedleLength > stlStrFindLength - start { return int64 -1 }
     stlStrFindLast = stlStrFindLength - stlStrFindNeedleLength
@@ -69,7 +69,7 @@ public function stringFindFrom(text needle start) {
     while start <= stlStrFindLast {
         stlStrFindIndex = uint64 0
         while stlStrFindIndex < stlStrFindNeedleLength {
-            if text[start + stlStrFindIndex] != needle[stlStrFindIndex] { break }
+            if textChar(text start + stlStrFindIndex) != textChar(needle stlStrFindIndex) { break }
             stlStrFindIndex += uint64 1
         }
         if stlStrFindIndex == stlStrFindNeedleLength { return int64 start }
@@ -83,8 +83,8 @@ public function stringFind(text needle) {
 }
 
 public function stringLastIndexOf(text needle) {
-    stlStrLastLength = uint64 len(text)
-    stlStrLastNeedleLength = uint64 len(needle)
+    stlStrLastLength = uint64 textLength(text)
+    stlStrLastNeedleLength = uint64 textLength(needle)
     if stlStrLastNeedleLength > stlStrLastLength { return int64 -1 }
     stlStrLastPos = stlStrLastLength - stlStrLastNeedleLength
     while true {
@@ -105,15 +105,15 @@ public function stringStartsWith(text prefix) {
 }
 
 public function stringEndsWith(text suffix) {
-    stlStrEndsLength = uint64 len(text)
-    stlStrEndsSuffixLength = uint64 len(suffix)
+    stlStrEndsLength = uint64 textLength(text)
+    stlStrEndsSuffixLength = uint64 textLength(suffix)
     if stlStrEndsSuffixLength > stlStrEndsLength { return uint1 0 }
     return stringMatchAt(text suffix stlStrEndsLength - stlStrEndsSuffixLength)
 }
 
 // Count nonoverlapping matches. Empty needle counts as zero.
 public function stringCount(text needle) {
-    stlStrCountWidth = uint64 len(needle)
+    stlStrCountWidth = uint64 textLength(needle)
     if stlStrCountWidth == uint64 0 { return uint64 0 }
     stlStrCountResult = uint64 0
     stlStrCountPos = uint64 0
@@ -130,7 +130,7 @@ public function stringCount(text needle) {
 // Replace nonoverlapping matches from left to right, without rescanning
 // replacements. An empty needle leaves text unchanged.
 public function stringReplaceAll(text needle replacement) {
-    stlStrReplaceWidth = uint64 len(needle)
+    stlStrReplaceWidth = uint64 textLength(needle)
     if stlStrReplaceWidth == uint64 0 { return text }
     stlStrReplaceResult = ""
     stlStrReplacePos = uint64 0
@@ -141,15 +141,15 @@ public function stringReplaceAll(text needle replacement) {
         stlStrReplacePos = stlStrReplaceEnd + stlStrReplaceWidth
         stlStrReplaceMatch = stringFindFrom(text needle stlStrReplacePos)
     }
-    return stlStrReplaceResult + stringSlice(text stlStrReplacePos uint64 len(text))
+    return stlStrReplaceResult + stringSlice(text stlStrReplacePos uint64 textLength(text))
 }
 
 // Split by a literal separator, retaining empty parts. Empty separator
 // produces a singleton containing the original text. The result is a
 // legacy array of strings; use arrGetString(result index) in Native x64.
 public function stringSplit(text separator) {
-    stlStrSplitWidth = uint64 len(separator)
-    stlStrSplitLength = uint64 len(text)
+    stlStrSplitWidth = uint64 textLength(separator)
+    stlStrSplitLength = uint64 textLength(text)
     if stlStrSplitWidth == uint64 0 {
         stlStrSplitSingle = { 0 }
         stlStrSplitSingle[0] = text
@@ -186,7 +186,7 @@ public function stringJoin(parts separator) {
 // Repetition by doubling (logarithmic number of concatenation calls).
 public function stringRepeat(text count) {
     count = uint64 stringCheckedIndex(count)
-    if len(text) == 0 { return "" }
+    if textLength(text) == 0 { return "" }
     stlStrRepeatResult = ""
     while count > uint64 0 {
         if (count & uint64 1) != uint64 0 {
@@ -199,11 +199,11 @@ public function stringRepeat(text count) {
 }
 
 public function stringReverse(text) {
-    stlStrReverseIndex = uint64 len(text)
+    stlStrReverseIndex = uint64 textLength(text)
     stlStrReverseResult = ""
     while stlStrReverseIndex > uint64 0 {
         stlStrReverseIndex -= uint64 1
-        stlStrReverseResult = stlStrReverseResult + text[stlStrReverseIndex]
+        stlStrReverseResult = stlStrReverseResult + textChar(text stlStrReverseIndex)
     }
     return stlStrReverseResult
 }
@@ -213,15 +213,15 @@ public function stringReverse(text) {
 public function stringTranslate(text source target) {
     stlStrTransResult = ""
     stlStrTransIndex = uint64 0
-    stlStrTransLength = uint64 len(text)
-    stlStrTransTargetLength = uint64 len(target)
+    stlStrTransLength = uint64 textLength(text)
+    stlStrTransTargetLength = uint64 textLength(target)
     while stlStrTransIndex < stlStrTransLength {
-        stlStrTransChar = text[stlStrTransIndex]
+        stlStrTransChar = textChar(text stlStrTransIndex)
         stlStrTransMatch = stringFind(source stlStrTransChar)
         if stlStrTransMatch >= int64 0 {
             stlStrTransTargetIndex = uint64 stlStrTransMatch
             if stlStrTransTargetIndex < stlStrTransTargetLength {
-                stlStrTransChar = target[stlStrTransTargetIndex]
+                stlStrTransChar = textChar(target stlStrTransTargetIndex)
             }
         }
         stlStrTransResult = stlStrTransResult + stlStrTransChar
@@ -250,13 +250,13 @@ public function stringIsWhitespace(character) {
 
 public function stringTrim(text) {
     stlStrTrimLeft = uint64 0
-    stlStrTrimRight = uint64 len(text)
+    stlStrTrimRight = uint64 textLength(text)
     while stlStrTrimLeft < stlStrTrimRight {
-        if !stringIsWhitespace(text[stlStrTrimLeft]) { break }
+        if !stringIsWhitespace(textChar(text stlStrTrimLeft)) { break }
         stlStrTrimLeft += uint64 1
     }
     while stlStrTrimRight > stlStrTrimLeft {
-        if !stringIsWhitespace(text[stlStrTrimRight - uint64 1]) { break }
+        if !stringIsWhitespace(textChar(text stlStrTrimRight - uint64 1)) { break }
         stlStrTrimRight -= uint64 1
     }
     return stringSlice(text stlStrTrimLeft stlStrTrimRight)
@@ -266,26 +266,26 @@ public function stringTrim(text) {
 // character lengths leave text unchanged. Existing text is never truncated.
 public function stringPadLeft(text width character) {
     width = uint64 stringCheckedIndex(width)
-    stlStrPadLeftLength = uint64 len(text)
+    stlStrPadLeftLength = uint64 textLength(text)
     if width <= stlStrPadLeftLength { return text }
-    if len(character) != 1 { return text }
+    if textLength(character) != 1 { return text }
     return stringRepeat(character width - stlStrPadLeftLength) + text
 }
 
 public function stringPadRight(text width character) {
     width = uint64 stringCheckedIndex(width)
-    stlStrPadRightLength = uint64 len(text)
+    stlStrPadRightLength = uint64 textLength(text)
     if width <= stlStrPadRightLength { return text }
-    if len(character) != 1 { return text }
+    if textLength(character) != 1 { return text }
     return text + stringRepeat(character width - stlStrPadRightLength)
 }
 
 public function stringIsAsciiDigits(text) {
-    stlStrDigitsEnd = uint64 len(text)
+    stlStrDigitsEnd = uint64 textLength(text)
     if stlStrDigitsEnd == uint64 0 { return uint1 0 }
     stlStrDigitsIndex = uint64 0
     while stlStrDigitsIndex < stlStrDigitsEnd {
-        if stringFind("0123456789" text[stlStrDigitsIndex]) < int64 0 { return uint1 0 }
+        if stringFind("0123456789" textChar(text stlStrDigitsIndex)) < int64 0 { return uint1 0 }
         stlStrDigitsIndex += uint64 1
     }
     return uint1 1

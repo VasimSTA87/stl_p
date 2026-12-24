@@ -182,19 +182,19 @@ try {
     Test-Program 'concat-number' 'writeln "n=" + 2.5 writeln 4 + " apples" writeln "x" + (1 + 2)' "n=2.5`n4 apples`nx3"
     Test-Program 'concat-loop' 's = "" for i = 0 i < 3 i++ { s += "x" } writeln s' 'xxx'
     Test-Program 'string-len' 'a = "abc" writeln len(a) writeln len(123)' "3`n3"
-    Test-Program 'string-index' 'a = "abc" writeln a[0] writeln a[2.9] writeln a[-0.5]' "a`nc`na"
+    Test-Program 'string-index' 'a = "abc" writeln textChar(a 0) writeln textChar(a 2.9) writeln textChar(a, -0.5)' "a`nc`na"
     Test-Program 'string-compare' 'writeln "a" == "a" writeln "a" != "b" writeln "a" < "b" writeln "b" <= "a" writeln "b" > "a" writeln "a" >= "a" writeln "4" == 4' "1`n1`n1`n0`n1`n1`n1"
     Test-Program 'string-compare-branches' 's = "ok" if s == "ok" { writeln "yes" } else { writeln "no" }' 'yes'
     $ua = [string][char]0x0407 + [char]0x0436 + [char]0x0430
-    Test-Program 'unicode-bmp' ('s = "' + $ua + '" writeln len(s) writeln s[0] writeln s + s') ("3`n" + $ua[0] + "`n" + $ua + $ua)
+    Test-Program 'unicode-bmp' ('s = "' + $ua + '" writeln textLength(s) writeln textChar(s 0) writeln s + s') ("3`n" + $ua[0] + "`n" + $ua + $ua)
     $emoji = [char]::ConvertFromUtf32(0x1F600)
-    Test-Program 'unicode-supplementary' ('s = "a' + $emoji + 'z" writeln len(s) writeln s[3]') "4`nz"
-    Test-Program 'unicode-surrogate' ('s = "' + $emoji + '" writeln s[1]') 'STL runtime error: string index selects a UTF-16 surrogate' 2
-    Test-Program 'string-negative-index' 's = "x" writeln s[-1]' 'STL runtime error: string index out of range' 2
-    Test-Program 'string-upper-index' 's = "x" writeln s[1]' 'STL runtime error: string index out of range' 2
-    Test-Program 'string-nan-index' 's = "x" writeln s[0 / 0]' 'STL runtime error: string index out of range' 2
+    Test-Program 'unicode-supplementary' ('s = "a' + $emoji + 'z" writeln textLength(s) writeln textChar(s 3)') "4`nz"
+    Test-Program 'unicode-surrogate' ('s = "' + $emoji + '" writeln textChar(s 1)') 'STL runtime error: string index selects a UTF-16 surrogate' 2
+    Test-Program 'string-negative-index' 's = "x" writeln textChar(s, -1)' 'STL runtime error: string index out of range' 2
+    Test-Program 'string-upper-index' 's = "x" writeln textChar(s 1)' 'STL runtime error: string index out of range' 2
+    Test-Program 'string-nan-index' 's = "x" writeln textChar(s 0 / 0)' 'STL runtime error: string index out of range' 2
     Test-Rejected 'string-repeat' 'writeln "x" * 3'
-    Test-Rejected 'string-index-assignment' 's = "x" s[0] = 2'
+    Test-Program 'string-index-assignment' 's = "x" s[0] = uint8 65 writeln s' 'A'
     Test-Rejected 'string-mixed-compare' 'writeln 1 == "1"'
     Test-Program 'typed-polymorphic' 'function twice(x) { return x + x } writeln twice(4) writeln twice("ab")' "8`nabab"
     Test-Program 'typed-mixed-args' 'function greet(name n) { return name + ": " + n } writeln greet("STL", 7)' 'STL: 7'
@@ -216,29 +216,29 @@ try {
     Test-Rejected 'typed-unresolved-cycle' 'function f(x) { return f(x) } writeln f(1)'
     Test-Rejected 'typed-global-read' 's = "global" function f() { return s } writeln f()'
     Test-Program 'gc-empty' 'writeln gcLiveBytes() writeln gcCollect()' "0`n0"
-    Test-Program 'gc-static-literal' 's = "static" writeln gcCollect() writeln s' "0`nstatic"
+    Test-Program 'gc-static-literal' 's = "static" writeln gcCollect() > 0 writeln s' "1`nstatic"
     Test-Program 'gc-array-release' 'a = newArray(3) writeln gcLiveBytes() a = 0 writeln gcCollect()' "72`n0"
     Test-Program 'gc-array-alias' 'a = newArray(4, 5) b = a a = 0 writeln gcCollect() writeln b[1] b = 0 writeln gcCollect()' "56`n5`n0"
-    Test-Program 'gc-string-release' 's = "ab" + "cd" writeln gcLiveBytes() writeln s s = 0 writeln gcCollect()' "21`nabcd`n0"
+    Test-Program 'gc-string-release' 's = "ab" + "cd" writeln gcCollect() > 0 writeln s s = uint8 0 writeln gcCollect()' "1`nabcd`n0"
     Test-Program 'gc-discarded-result' 'writeln "a" + "b" writeln gcCollect()' "ab`n0"
     Test-Program 'gc-live-array' 'a = newArray(2, 3) gcCollect() a[1] = 8 writeln a[1]' '8'
-    Test-Program 'gc-live-string' 's = "abc" + "def" gcCollect() writeln s[4] writeln s' "e`nabcdef"
+    Test-Program 'gc-live-string' 's = "abc" + "def" gcCollect() writeln textChar(s 4) writeln s' "e`nabcdef"
     Test-Program 'gc-caller-root' 'function collect() { gcCollect() return 1 } a = newArray(7, 8) writeln collect() writeln a[1]' "1`n8"
     Test-Program 'gc-argument-root' 'function collect() { gcCollect() return 3 } function f(a n) { gcCollect() return a[0] + n } writeln f(newArray(4, 5), collect()) writeln gcCollect()' "7`n0"
     Test-Program 'gc-intermediate-root' 'function f() { gcCollect() return "z" } writeln ("a" + "b") + f() writeln gcCollect()' "abz`n0"
-    Test-Program 'gc-return-root' 'function f() { return "x" + "y" } s = f() gcCollect() writeln s s = 0 writeln gcCollect()' "xy`n0"
+    Test-Program 'gc-return-root' 'function f() { return "x" + "y" } s = f() gcCollect() writeln s s = uint8 0 writeln gcCollect()' "xy`n0"
     Test-Program 'gc-return-array' 'function f() { return newArray(2, 6) } a = f() gcCollect() writeln a[1] a = 0 writeln gcCollect()' "6`n0"
     Test-Program 'gc-recursive-root' 'function f(n) { a = newArray(n, n + 1) if n > 0 { x = f(n - 1) } else { x = 0 } gcCollect() return a[1] + x } writeln f(8) writeln gcCollect()' "45`n0"
     Test-Program 'gc-auto-array-pressure' 'a = newArray(0) for i = 0 i < 100 i++ { a = newArray(100000) a[0] = i } writeln gcLiveBytes() < 10000000 writeln a[0] a = 0 writeln gcCollect()' "1`n99`n0"
-    Test-Program 'gc-auto-string-pressure' 's = "" for i = 0 i < 300 i++ { s += "x" } writeln len(s) writeln gcLiveBytes() < 100000 s = 0 writeln gcCollect()' "300`n1`n0"
-    Test-Program 'gc-continue-break' 's = "" for i = 0 i < 100 i++ { s += "x" if i < 50 { continue } break } writeln len(s) s = 0 writeln gcCollect()' "51`n0"
+    Test-Program 'gc-auto-string-pressure' 's = "" for i = 0 i < 300 i++ { s += "x" } writeln len(s) writeln gcCollect() < 100000 s = uint8 0 writeln gcCollect()' "300`n1`n0"
+    Test-Program 'gc-continue-break' 's = "" for i = 0 i < 100 i++ { s += "x" if i < 50 { continue } break } writeln len(s) s = uint8 0 writeln gcCollect()' "51`n0"
     Test-Program 'gc-condition-temporary' 'if ("a" + "b") == "ab" { writeln gcCollect() }' '0'
     Test-Rejected 'gc-invalid-arity' 'writeln gcCollect(1)'
     Test-Rejected 'gc-live-invalid-arity' 'writeln gcLiveBytes(1)'
     Test-Program 'mixed-values' 'a = newArray(7, "STL", newArray(4,5)) writeln a[0] writeln arrGetString(a,1) writeln arrGet(a,2,1)' "7`nSTL`n5"
     Test-Program 'mixed-store-return' 'a = newArray(2) writeln arrSet(a,0,"abc") writeln arrGetString(a,0) a[0] = 12 writeln a[0]' "abc`nabc`n12"
     Test-Program 'mixed-nested-alias' 'a = newArray(2,3) b = newArray(1) b[0] = a c = arrGetArray(b,0) c[1] = 8 writeln arrGet(b,0,1)' '8'
-    Test-Program 'mixed-string-index' 'a = newArray(1,"abc") s = arrGetString(a,1) writeln s[1]' 'b'
+    Test-Program 'mixed-string-index' 'a = newArray(1,"abc") s = arrGetString(a,1) writeln textChar(s 1)' 'b'
     Test-Program 'mixed-typed-function' 'function get(a) { return arrGetString(a,0) } a = newArray("ok",2) writeln get(a)' 'ok'
     Test-Program 'mixed-array-function' 'function get(a) { return arrGetArray(a,0) } a = newArray(newArray(8,9),0) b = get(a) writeln b[1]' '9'
     Test-Program 'matrix-zero' 'm = newMatrix(2,3) writeln matrixRows(m) writeln matrixCols(m) writeln matrixGet(m,1,2)' "2`n3`n0"

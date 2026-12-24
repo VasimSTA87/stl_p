@@ -1,0 +1,23 @@
+// Ordinary raw bytes, without an encoding marker; interpreter and native.
+raw = uint8[] "Hi"
+writeln len(raw)
+writeln sizeof(raw)
+writeln encoding(raw)
+writeln raw[0]
+writeln raw[1]
+writeln utf8 raw
+raw[0] = uint8 66
+writeln utf8 raw
+legacy = uint8[] cp1251 "Україна"
+writeln len(legacy)
+writeln cp1251 legacy
+wide = uint8[] utf16 "Hi"
+writeln len(wide)
+writeln wide[1]
+writeln utf16 wide
+empty = uint8[] ""
+writeln len(empty)
+writeln encoding(empty)
+a = uint8 42
+a = uint8[] "OK"
+writeln ascii a

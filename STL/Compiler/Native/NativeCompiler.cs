@@ -233,6 +233,10 @@ namespace STL.Compiler.Native
         { return 4 + (int)element - (int)ValueKind.uint1; }
         private static bool IsArrayKind(ValueKind kind)
         { return kind == ValueKind.Array || kind == ValueKind.StringArray || IsTypedArray(kind); }
+        private static bool IsByteArrayKind(ValueKind kind)
+        { return kind == ValueKind.String || kind == TypedArrayKind(ValueKind.uint8); }
+        private static ValueKind ArrayStorageKind(ValueKind kind)
+        { return kind == ValueKind.String ? TypedArrayKind(ValueKind.uint8) : kind; }
         private static bool IsProtectedKind(ValueKind kind)
         { return IsSizedNumeric(kind) || kind == ValueKind.String || kind == ValueKind.RuntimeNumeric; }
         private static bool IsRuntimeNumericKind(ValueKind kind)
@@ -288,8 +292,8 @@ namespace STL.Compiler.Native
             if (kind == ValueKind.Null) emitter.LoadString("null");
             else if (kind == ValueKind.Number || IsSizedFloat(kind)) emitter.NumberToString();
             else if (IsSizedInteger(kind)) emitter.SizedIntegerToString(UnsignedInteger(kind));
-            else if (kind != ValueKind.String)
-                throw new CompilerException("Native: array-to-text conversion is not supported.", 0);
+            else if (kind == ValueKind.String) emitter.TextToRawUtf8();
+            else throw new CompilerException("Native: array-to-text conversion is not supported.", 0);
         }
         private readonly Dictionary<string, ValueKind> kinds = new Dictionary<string, ValueKind>(StringComparer.Ordinal);
 
@@ -1066,11 +1070,26 @@ namespace STL.Compiler.Native
             internal X64Emitter.Label Entry = new X64Emitter.Label();
         }
 
-        private NativeCompiler()
+        // Include imported sources. Keep the conservative set for generated worker
+        // bodies, which can enter validation without a token stream.
+        private readonly HashSet<string> builtinNames = new HashSet<string>(StringComparer.Ordinal);
+        private void ObserveBuiltins(IEnumerable<Token> tokens)
         {
-            InitializeNumber("pi", Math.PI);
-            InitializeNumber("e", Math.E);
-            InitializeNumber("zero", 0);
+            foreach (Token token in tokens)
+            {
+                if (token.GetTokenType() != TokenType.Word) continue;
+                string name = token.GetText();
+                if (name == "pi" || name == "e" || name == "zero") builtinNames.Add(name);
+            }
+        }
+
+        private NativeCompiler() { }
+
+        private void InitializeBuiltins()
+        {
+            if (builtinNames.Contains("pi")) InitializeNumber("pi", Math.PI);
+            if (builtinNames.Contains("e")) InitializeNumber("e", Math.E);
+            if (builtinNames.Contains("zero")) InitializeNumber("zero", 0);
         }
 
         private void InitializeNumber(string name, double value)
@@ -1103,24 +1122,30 @@ namespace STL.Compiler.Native
             return CompileProject(source, AppDomain.CurrentDomain.BaseDirectory, null);
         }
 
-        private static byte[] CompileProject(string source, string baseDirectory, string sourceFile)
+        internal static byte[] CompileProject(string source, string baseDirectory, string sourceFile,
+            NativeTarget target = NativeTarget.Windows)
         {
             string root = Path.GetFullPath(string.IsNullOrEmpty(baseDirectory)
                 ? AppDomain.CurrentDomain.BaseDirectory : baseDirectory);
             var tokens = new Lexer(source ?? string.Empty, sourceFile).Tokenize();
             Statement program = new STL.Parser.Parser(tokens, sourceFile).Parse();
             var compiler = new NativeCompiler();
+            compiler.emitter.Target = target;
+            compiler.ObserveBuiltins(tokens);
             var expanded = new BlockStatement();
             var active = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var loaded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             if (!string.IsNullOrEmpty(sourceFile) && sourceFile != "<main>")
                 active.Add(Path.GetFullPath(Path.Combine(root, sourceFile)));
             compiler.ExpandImports(program, expanded, root, active, loaded, false);
+            compiler.InitializeBuiltins();
             compiler.PrepareWindowImports();
             var foreignImports = compiler.EmitProgram(expanded);
             byte[] code = compiler.emitter.Finish();
+            if (target != NativeTarget.Windows)
+                return Freestanding.Link(target, code, compiler.emitter.StringData, compiler.emitter.References);
             return PeWriter.Build(code, compiler.emitter.Frames, compiler.emitter.StringData, foreignImports,
-                compiler.emitter.ForeignIatStart, compiler.emitter.ForeignIatSize, UsesWindowsSubsystem(source));
+                compiler.emitter.References, UsesWindowsSubsystem(source));
         }
 
         // Opt in only in the main file, on its first physical line. A comment
@@ -1258,6 +1283,7 @@ namespace STL.Compiler.Native
                     if (!File.Exists(path)) throw new FileNotFoundException("STL module not found.", path);
                     string moduleSource = File.ReadAllText(path);
                     var moduleTokens = new Lexer(moduleSource, path).Tokenize();
+                    ObserveBuiltins(moduleTokens);
                     Statement module = new STL.Parser.Parser(moduleTokens, path).Parse();
                     ExpandImports(module, destination, root, active, loaded, true);
                     loaded.Add(path);
@@ -1406,6 +1432,7 @@ namespace STL.Compiler.Native
 
         private void EmitFunction(FunctionInfo info)
         {
+            activeCpuInfo = info;
             // Each invocation owns its local variables and temporary slots.
             variables.Clear(); kinds.Clear(); assigned.Clear(); uncertain.Clear(); namedSlots.Clear(); runtimeCells.Clear();
             emittingFunction = true; boxes.Clear();
@@ -1441,9 +1468,7 @@ namespace STL.Compiler.Native
                 assigned.Add(parameters[i]);
                 emitter.StoreIncomingArgument(i + (info.Closure == null ? 0 : 1), slot);
             }
-            InitializeNumber("pi", Math.PI);
-            InitializeNumber("e", Math.E);
-            InitializeNumber("zero", 0);
+            InitializeBuiltins();
             InitializeClosureBoxes(info.Boxes, info.Closure, environment);
             // Copy all incoming arguments before the allocation can clobber RCX.
             if (privateNetwork) emitter.BeginWorkerNetwork(workerAlloc);
@@ -1572,6 +1597,7 @@ namespace STL.Compiler.Native
             locals.Add(parameter, ValueKind.Number);
             RequireWorkerBody(worker.NumericWorkerBody);
             var compiler = new NativeCompiler();
+            compiler.builtinNames.UnionWith(new[] { "pi", "e", "zero" });
             var info = new FunctionInfo
             {
                 Definition = new FunctionDefineStatement(name, new List<string> { parameter }, worker.NumericWorkerBody),
@@ -1909,6 +1935,8 @@ namespace STL.Compiler.Native
                 if (staticLambdaNames.Contains(assignment.NativeVariable))
                     throw new CompilerException("Native: static lambda '" + assignment.NativeVariable + "' cannot be reassigned.", 0);
                 ValueKind? next = InferLambdaBinding(assignment, locals);
+                if (next == ValueKind.uint64)
+                    TrackPointer(assignment.NativeVariable, assignment.NativeExpression, locals, false);
                 ValueKind? previous;
                 if (!SizedTypes.AllowsTypeChange(assignment.NativeExpression) &&
                     locals.TryGetValue(assignment.NativeVariable, out previous) && previous.HasValue && IsProtectedKind(previous.Value))
@@ -1930,6 +1958,8 @@ namespace STL.Compiler.Native
                 ValueKind? returnedKind = InferExpression(returned.NativeExpression, locals);
                 if (returnedKind == ValueKind.RuntimeNumeric)
                     throw new CompilerException("Native: explicitly convert runtime numeric function results.", 0);
+                if (returnedKind == ValueKind.uint64)
+                    TrackPointer(function.Definition.NativeName, returned.NativeExpression, locals, true);
                 MergeReturn(function, returnedKind);
                 return;
             }
@@ -2092,13 +2122,15 @@ namespace STL.Compiler.Native
                     throw new CompilerException("Native: variable '" + index.NativeVariable + "' is not definitely assigned.", 0);
                 if (!kind.HasValue) return null;
                 if (IsTypedArray(kind.Value)) return IndexedKind(kind.Value, 1);
-                return kind == ValueKind.String || kind == ValueKind.StringArray ? ValueKind.String : ValueKind.Number;
+                return kind == ValueKind.String ? ValueKind.uint8 :
+                    kind == ValueKind.StringArray ? ValueKind.String : ValueKind.Number;
             }
             var binary = expression as BinaryExpression;
             if (binary != null)
             {
                 ValueKind? left = InferExpression(binary.NativeLeft, locals);
                 ValueKind? right = InferExpression(binary.NativeRight, locals);
+                if (CpuPointerMath(binary, locals, inferringFunction)) return ValueKind.uint64;
                 if (IsClosureKind(left) || IsClosureKind(right))
                     throw ClosureError("a callable is not a numeric or string operand.");
                 if (binary.NativeOperator == "+" && (left == ValueKind.String || right == ValueKind.String)) return ValueKind.String;
@@ -2150,6 +2182,7 @@ namespace STL.Compiler.Native
                     if (arg.HasValue) types[i] = arg.Value;
                     else known = false;
                 }
+                if (CpuIntrinsic(call.NativeName)) return InferCpu(call, locals);
                 if (IsRawStructureIntrinsic(call.NativeName))
                     return ResolveRawStructureCall(call).Result;
                 if (IsArrayMemoryIntrinsic(call.NativeName))
@@ -2328,16 +2361,19 @@ namespace STL.Compiler.Native
                         return LiteralKind(call);
                     case "addToArr":
                         if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
-                        return ValueKind.Array;
+                        if (!known) return null;
+                        return ArrayAppendKind(types[0]);
+                    case "$textView": case "$textEncode": case "encode": case "encoding": case "textBytes": case "textLength": case "textChar":
+                        return InferTextBuiltin(call.NativeName, args.Count, known && args.Count != 0 ? (ValueKind?)types[0] : null);
                     case "dims": case "shape": return ValueKind.Array;
                     case "stringToArray": return ValueKind.StringArray;
                     case "input": case "readf": case "utf16Decode": return ValueKind.String;
                     case "arrSet":
                         if (args.Count < 3 || !known) return null;
-                        return IsTypedArray(types[0]) ? TypedAccessKind(types[0], args.Count - 2, true, call.NativeName) : types[args.Count - 1];
+                        return IsTypedArray(ArrayStorageKind(types[0])) ? TypedAccessKind(ArrayStorageKind(types[0]), args.Count - 2, true, call.NativeName) : types[args.Count - 1];
                     case "arrGet": case "arrGetArray": case "arrGetString":
                         if (args.Count < 2 || !known) return null;
-                        return IsTypedArray(types[0]) ? TypedAccessKind(types[0], args.Count - 1, false, call.NativeName) :
+                        return IsTypedArray(ArrayStorageKind(types[0])) ? TypedAccessKind(ArrayStorageKind(types[0]), args.Count - 1, false, call.NativeName) :
                             call.NativeName == "arrGetArray" ? ValueKind.Array : call.NativeName == "arrGetString" ? ValueKind.String : ValueKind.Number;
                     case "ptrAlignDown": case "ptrAlignUp":
                         if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
@@ -2372,7 +2408,7 @@ namespace STL.Compiler.Native
             ValueKind expected = ForeignArgumentKind(target);
             return source == expected || (expected == ValueKind.Number && IsSizedNumeric(source)) ||
                 (source == ValueKind.RuntimeNumeric && target.SizedName() != null) ||
-                (target.IsBuffer() && source == TypedArrayKind(ValueKind.uint8));
+                (target.IsBuffer() && IsByteArrayKind(source));
         }
 
         private ValueKind EmitCall(FunctionalExpression call, bool discardResult = false)
@@ -2437,7 +2473,7 @@ namespace STL.Compiler.Native
                     {
                         bufferIndex = i;
                         slots[i] = emitter.PrepareForeignBuffer(originals[i], foreign.Parameters[i] == ForeignKind.InOutBytes,
-                            foreign.MinimumBufferLength, foreign.BufferSizeMessage, sourceKinds[i] == TypedArrayKind(ValueKind.uint8));
+                            foreign.MinimumBufferLength, foreign.BufferSizeMessage, IsByteArrayKind(sourceKinds[i]));
                     }
                     else
                     {
@@ -2462,6 +2498,7 @@ namespace STL.Compiler.Native
                         {
                             if (IsSizedInteger(sourceKinds[i]))
                                 emitter.SizedIntegerToDouble(UnsignedInteger(sourceKinds[i]), false, "extern " + foreign.Alias);
+                            if (parameter.IsText()) emitter.TextToRawUtf8();
                             slots[i] = emitter.PrepareForeignArgument(parameter, foreign.IsGdiHandleArgument(i));
                         }
                     }
@@ -2497,7 +2534,7 @@ namespace STL.Compiler.Native
                 {
                     int result = emitter.NewSlot(); emitter.StoreSlot(result);
                     emitter.CopyForeignBufferBack(originals[bufferIndex], slots[bufferIndex],
-                        sourceKinds[bufferIndex] == TypedArrayKind(ValueKind.uint8));
+                        IsByteArrayKind(sourceKinds[bufferIndex]));
                     emitter.LoadSlot(result);
                 }
                 return ForeignResultKind(foreign.Result);
@@ -2977,6 +3014,7 @@ namespace STL.Compiler.Native
 
         private static ValueKind IntegerArrayElement(ValueKind array)
         {
+            array = ArrayStorageKind(array);
             if (!IsTypedArray(array) || TypedRank(array) != 1 || !IsSizedInteger(ElementKind(array)))
                 throw new CompilerException("Native: binary array transfer requires a rank-one typed integer array.", 0);
             return ElementKind(array);
@@ -3077,7 +3115,7 @@ namespace STL.Compiler.Native
 
         internal static bool IsMachineIntrinsic(string name)
         {
-            if (gcOps.Contains(name) || sharedOps.ContainsKey(name)) return true;
+            if (CpuIntrinsic(name) || gcOps.Contains(name) || sharedOps.ContainsKey(name)) return true;
             if (NetAsyncOperation(name) >= 0) return true;
             if (TlsOperation(name) >= 0) return true;
             if (name.StartsWith(":", StringComparison.Ordinal) || IsArrayMemoryIntrinsic(name) ||
@@ -3172,6 +3210,7 @@ namespace STL.Compiler.Native
         {
             if (EmitExpression(argument) != ValueKind.String)
                 throw new CompilerException("Native: " + name + " requires a string.", 0);
+            emitter.TextToRawUtf8();
             return emitter.PrepareForeignArgument(ForeignKind.Utf16);
         }
 
@@ -3410,6 +3449,7 @@ namespace STL.Compiler.Native
             {
                 if (EmitExpression(args[0]) != ValueKind.String)
                     throw new CompilerException("Native: " + name + " requires a string.", 0);
+                emitter.TextToRawUtf8();
                 int host = emitter.PrepareForeignArgument(ForeignKind.Utf16);
                 if (name == "ipv6Endpoint")
                 {
@@ -3429,7 +3469,10 @@ namespace STL.Compiler.Native
             {
                 int first = EmitSocketWord(args[0], ValueKind.uint64, name);
                 if (name == "ipv6Text")
+                {
                     emitter.MachineIpv6Text(first, threadGetId, tcpImports["InetNtopW"], error);
+                    emitter.RawUtf8ToText();
+                }
                 else if (name == "netFamily")
                     emitter.MachineSocketFamily(first, threadGetId);
                 else if (name == "netSetV6Only")
@@ -3558,6 +3601,7 @@ namespace STL.Compiler.Native
             {
                 if (EmitExpression(args[0]) != ValueKind.String)
                     throw new CompilerException("Native: " + name + " requires a string host name.", 0);
+                emitter.TextToRawUtf8();
                 int host = emitter.PrepareForeignArgument(ForeignKind.Utf16);
                 if (name == "tcpResolve4") emitter.MachineTcpResolveOne(host, threadGetId);
                 else
@@ -3745,6 +3789,7 @@ namespace STL.Compiler.Native
         {
             string name = call.NativeName;
             var args = call.NativeArguments;
+            if (CpuIntrinsic(name)) return EmitCpu(call);
             if (IsRawStructureIntrinsic(name)) return EmitRawStructureIntrinsic(call);
             if (IsArrayMemoryIntrinsic(name)) return EmitArrayMemoryIntrinsic(call);
             if (gcOps.Contains(name))
@@ -4013,7 +4058,7 @@ namespace STL.Compiler.Native
             if (kind == ValueKind.Number) emitter.LoadInteger(8);
             else if (IsSizedNumeric(kind))
                 emitter.LoadInteger((ulong)(((IsSizedInteger(kind) ? IntegerBits(kind) : FloatBits(kind)) + 7) / 8));
-            else if (kind == ValueKind.String) emitter.StringByteSize();
+            else if (kind == ValueKind.String) emitter.ArrayPayloadSize(6);
             else if (IsTypedArray(kind))
             {
                 int rank = TypedRank(kind);
@@ -4085,6 +4130,108 @@ namespace STL.Compiler.Native
             return ValueKind.uint64;
         }
 
+        private static ValueKind InferTextBuiltin(string name, int count, ValueKind? source)
+        {
+            if (name == "$textEncode") name = "encode";
+            int arity = name == "$textView" || name == "encode" || name == "textChar" ? 2 : 1;
+            if (count != arity) throw BuiltinArity(name, arity);
+            if (source.HasValue)
+            {
+                bool requiresText = name == "encode" || name == "textLength" || name == "textChar";
+                if (requiresText ? source.Value != ValueKind.String :
+                    !IsByteArrayKind(source.Value) && source.Value != ValueKind.uint8)
+                    throw new CompilerException("Native: " + name + " requires text or a rank-one uint8 array/scalar.", 0);
+            }
+            if (name == "encoding") return ValueKind.uint8;
+            if (name == "textBytes") return TypedArrayKind(ValueKind.uint8);
+            if (name == "textLength") return ValueKind.Number;
+            return ValueKind.String;
+        }
+
+        private int EmitEncodingTarget(Expression arg)
+        {
+            var literal = arg as ValueExpression;
+            var text = literal == null ? null : literal.NativeValue as StringValue;
+            if (text != null)
+            {
+                byte id = TextEncoding.Id(text.ToString());
+                if (id == 0) throw new CompilerException("Native: unknown text encoding.", 0);
+                emitter.LoadInteger(id);
+            }
+            else
+            {
+                ValueKind kind = EmitExpression(arg);
+                if (kind == ValueKind.String)
+                {
+                    emitter.TextToRawUtf8();
+                    int raw = emitter.NewSlot(); emitter.StoreSlot(raw);
+                    int result = emitter.NewSlot();
+                    var done = new X64Emitter.Label();
+                    foreach (string name in new[] { "ascii", "utf8", "utf16", "utf16le", "utf32", "utf32le", "cp1251", "cp1252", "koi8u" })
+                    {
+                        var next = new X64Emitter.Label();
+                        emitter.LoadString(name);
+                        int candidate = emitter.NewSlot(); emitter.StoreSlot(candidate);
+                        emitter.StringCompare(ConditionalExpression.Operator.Equals, raw, candidate);
+                        emitter.JumpIfFalse(next);
+                        emitter.LoadInteger(TextEncoding.Id(name)); emitter.StoreSlot(result);
+                        emitter.Jump(done);
+                        emitter.Mark(next);
+                    }
+                    emitter.RuntimeFailure("unknown text encoding name");
+                    emitter.Mark(done);
+                    return result;
+                }
+                if (kind != ValueKind.Number && !IsSizedInteger(kind))
+                    throw new CompilerException("Native: expected a text encoding name or integer ID.", 0);
+                ConvertInteger(kind, ValueKind.uint8, false, "text encoding ID");
+            }
+            int slot = emitter.NewSlot(); emitter.StoreSlot(slot); return slot;
+        }
+
+        private ValueKind EmitTextBuiltin(FunctionalExpression call)
+        {
+            string name = call.NativeName == "$textEncode" ? "encode" : call.NativeName;
+            var args = call.NativeArguments;
+            InferTextBuiltin(name, args.Count, null);
+            ValueKind sourceKind = EmitExpression(args[0]);
+            ValueKind result = InferTextBuiltin(name, args.Count, sourceKind);
+            if (sourceKind == ValueKind.uint8) emitter.ByteToTextArray();
+            int source = emitter.NewSlot(); emitter.StoreSlot(source);
+            if (name == "encoding")
+            {
+                emitter.LoadTextEncoding();
+                return result;
+            }
+            if (name == "textLength" || name == "textChar")
+            {
+                emitter.TextToRawUtf8();
+                if (name == "textLength") emitter.StringLength();
+                else
+                {
+                    int raw = emitter.NewSlot(); emitter.StoreSlot(raw);
+                    RequireArrayIndex(args[1]);
+                    emitter.StringIndex(raw); emitter.RawUtf8ToText();
+                }
+                return result;
+            }
+            int id;
+            if (name == "textBytes")
+            {
+                id = emitter.NewSlot(); emitter.LoadInteger(0); emitter.StoreSlot(id);
+            }
+            else
+            {
+                id = EmitEncodingTarget(args[1]);
+                // Encoding zero is reserved for numeric arrays. The view
+                // syntax always uses a valid literal ID; encode validates it.
+            }
+            emitter.LoadSlot(source);
+            if (name == "encode") emitter.TranscodeText(id);
+            else emitter.CopyTextBytes(id);
+            return result;
+        }
+
         private void EmitAlignmentArgument(Expression expression)
         {
             if (EmitRuntimeRead(expression, kind =>
@@ -4125,6 +4272,8 @@ namespace STL.Compiler.Native
             switch (call.NativeName)
             {
                 case "sizeof": return EmitSizeOf(call);
+                case "$textView": case "$textEncode": case "encode": case "encoding": case "textBytes": case "textLength": case "textChar":
+                    return EmitTextBuiltin(call);
                 case "parallelMap":
                     if (args.Count != 3) throw BuiltinArity(call.NativeName, 3);
                     string mapWorker = ForeignSignature.CallbackName(args[0]);
@@ -4159,19 +4308,23 @@ namespace STL.Compiler.Native
                 case "sin": case "cos": case "tan": case "toNum":
                     if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
                     ValueKind conversionKind = EmitExpression(args[0]);
-                    if (conversionKind == ValueKind.String) emitter.StringToNumber();
+                    if (conversionKind == ValueKind.String) { emitter.TextToRawUtf8(); emitter.StringToNumber(); }
                     else if (!IsNumericKind(conversionKind) && !IsSizedFloat(conversionKind))
                         throw new CompilerException("Native: a number or numeric string is required.", 0);
                     if (call.NativeName != "toNum") emitter.MathUnary(call.NativeName);
                     return ValueKind.Number;
                 case "utf16Decode":
                     if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
-                    RequireArray(args[0]); int utf16Array = emitter.NewSlot(); emitter.StoreSlot(utf16Array);
-                    RequireNumber(args[1]); emitter.DecodeUtf16(utf16Array);
+                    ValueKind utf16Kind = EmitExpression(args[0]);
+                    if (!IsByteArrayKind(utf16Kind) && utf16Kind != ValueKind.Array)
+                        throw new CompilerException("Native: utf16Decode requires a byte array.", 0);
+                    int utf16Array = emitter.NewSlot(); emitter.StoreSlot(utf16Array);
+                    RequireArrayIndex(args[1]); emitter.DecodeUtf16(utf16Array, IsByteArrayKind(utf16Kind));
+                    emitter.RawUtf8ToText();
                     return ValueKind.String;
                 case "input":
                     if (args.Count != 0) throw BuiltinArity(call.NativeName, 0);
-                    emitter.ReadLine();
+                    emitter.ReadLine(); emitter.RawUtf8ToText();
                     return ValueKind.String;
                 case "readf": case "existsFile": case "writef": case "del":
                 case "appendText": case "copy": case "move":
@@ -4184,7 +4337,7 @@ namespace STL.Compiler.Native
                     int other = twoArguments ? EmitTextArgument(args[1], fileOperation == "appendText") : -1;
                     switch (fileOperation)
                     {
-                        case "readf": emitter.FileRead(path); return ValueKind.String;
+                        case "readf": emitter.FileRead(path); emitter.RawUtf8ToText(); return ValueKind.String;
                         case "existsFile": emitter.FileExists(path); break;
                         case "writef": emitter.FileWrite(path, -1, false); break;
                         case "appendText": emitter.FileWrite(path, other, true); break;
@@ -4283,7 +4436,7 @@ namespace STL.Compiler.Native
                 case "len":
                     if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
                     ValueKind lengthKind = EmitExpression(args[0]);
-                    if (IsArrayKind(lengthKind)) emitter.ArrayLength();
+                    if (IsArrayKind(lengthKind) || lengthKind == ValueKind.String) emitter.ArrayLength();
                     else
                     {
                         ConvertToText(lengthKind);
@@ -4303,6 +4456,7 @@ namespace STL.Compiler.Native
                 case "dims": case "shape":
                     if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
                     ValueKind shapeKind = EmitExpression(args[0]);
+                    shapeKind = ArrayStorageKind(shapeKind);
                     if (!IsTypedArray(shapeKind)) throw new CompilerException("Native: dims/shape currently require a typed array.", 0);
                     EmitTypedShape(TypedRank(shapeKind));
                     return ValueKind.Array;
@@ -4324,7 +4478,7 @@ namespace STL.Compiler.Native
         // interpreter's function-call evaluation order.
         private ValueKind EmitIndexedCall(IList<Expression> args, bool set, ValueKind result, string name)
         {
-            ValueKind arrayKind = EmitExpression(args[0]);
+            ValueKind arrayKind = ArrayStorageKind(EmitExpression(args[0]));
             if (!IsArrayKind(arrayKind)) throw new CompilerException("Native: an array is required.", 0);
             bool typed = IsTypedArray(arrayKind);
             ValueKind target = typed ? TypedAccessKind(arrayKind, args.Count - (set ? 2 : 1), set, name) : result;
@@ -4364,13 +4518,35 @@ namespace STL.Compiler.Native
             return result;
         }
 
+        private static ValueKind ArrayAppendKind(ValueKind kind)
+        {
+            if (kind == ValueKind.Array || (IsTypedArray(kind) && TypedRank(kind) == 1))
+                return kind;
+            throw new CompilerException("Native: addToArr requires an ordinary array or a rank-one numeric typed array.", 0);
+        }
+
         // The caller assigns the returned array. Keep both arrays rooted while
-        // copying and use the normal element tag checks for homogeneous arrays.
+        // copying. A rank-one typed array retains its packed element kind.
         private ValueKind EmitArrayAppend(IList<Expression> args)
         {
-            if (EmitExpression(args[0]) != ValueKind.Array)
-                throw new CompilerException("Native: addToArr requires an ordinary array.", 0);
+            ValueKind kind = ArrayAppendKind(EmitExpression(args[0]));
             int source = emitter.NewSlot(); emitter.StoreSlot(source);
+            if (IsTypedArray(kind))
+            {
+                ValueKind element = ElementKind(kind);
+                int packedTag = TypedArrayTag(element);
+                if (!EmitRuntimeRead(args[1], sourceKind => ConvertTyped(sourceKind, element, false, "typed array append")))
+                    ConvertTyped(EmitExpression(args[1]), element, false, "typed array append");
+                int appended = emitter.NewSlot(); emitter.StoreSlot(appended);
+                emitter.LoadSlot(source); emitter.ArrayLength();
+                int count = emitter.NewSlot(); emitter.StoreSlot(count);
+                emitter.LoadNumber(1); emitter.Binary("+", count); emitter.NewArray(packedTag);
+                int grown = emitter.NewSlot(); emitter.StoreSlot(grown);
+                emitter.CopyArrayPrefix(source, grown, count, packedTag);
+                emitter.ArraySet(grown, count, appended, packedTag);
+                emitter.LoadSlot(grown);
+                return kind;
+            }
             int tag = ArrayTag(EmitExpression(args[1]));
             int item = emitter.NewSlot(); emitter.StoreSlot(item);
             emitter.LoadSlot(source); emitter.ArrayLength();
@@ -4520,13 +4696,14 @@ namespace STL.Compiler.Native
             int offset;
             if (!assigned.Contains(name) || !variables.TryGetValue(name, out offset))
                 throw new CompilerException("Native: variable '" + name + "' is not definitely assigned.", 0);
-            if (!IsArrayKind(kinds[name]))
+            if (!IsArrayKind(ArrayStorageKind(kinds[name])))
                 throw new CompilerException("Native: '" + name + "' is not an array.", 0);
             LoadNamedValue(name, offset);
         }
 
         private void EmitArraySet(Expression index, Expression value, ValueKind arrayKind)
         {
+            arrayKind = ArrayStorageKind(arrayKind);
             // Save the reference before evaluating index/value; these may call functions.
             int arraySlot = emitter.NewSlot();
             emitter.StoreSlot(arraySlot);
@@ -4549,6 +4726,11 @@ namespace STL.Compiler.Native
 
         private void EmitWrite(Expression expression, bool newline)
         {
+            if (emitter.Target != NativeTarget.Windows)
+            {
+                EmitFirmwareWrite(expression, newline);
+                return;
+            }
             if (EmitRuntimeRead(expression, kind => EmitWriteKind(kind, newline))) return;
             EmitWriteKind(EmitExpression(expression), newline);
         }
@@ -4559,7 +4741,7 @@ namespace STL.Compiler.Native
             if (IsArrayKind(kind))
                 throw new CompilerException("Native: direct array output is not supported; output an element or len(array).", 0);
             if (IsSizedInteger(kind)) { emitter.WriteSizedInteger(newline, UnsignedInteger(kind)); return; }
-            if (kind == ValueKind.Null) ConvertToText(kind);
+            if (kind == ValueKind.Null || kind == ValueKind.String) ConvertToText(kind);
             emitter.Write(newline, kind == ValueKind.String || kind == ValueKind.Null);
         }
 
@@ -4700,11 +4882,11 @@ namespace STL.Compiler.Native
             ValueKind kind;
             if (name != null) return assigned.Contains(name) && kinds.TryGetValue(name, out kind) && kind == ValueKind.String;
             var index = expression as ArrayAccesExpression;
-            if (index != null) return kinds.TryGetValue(index.NativeVariable, out kind) && (kind == ValueKind.String || kind == ValueKind.StringArray);
+            if (index != null) return kinds.TryGetValue(index.NativeVariable, out kind) && kind == ValueKind.StringArray;
             var binary = expression as BinaryExpression;
             if (binary != null) return binary.NativeOperator == "+" && (IsKnownText(binary.NativeLeft) || IsKnownText(binary.NativeRight));
             var call = expression as FunctionalExpression;
-            return call != null && (call.NativeName == "input" || call.NativeName == "readf" || call.NativeName == "utf16Decode" || call.NativeName == "arrGetString");
+            return call != null && (call.NativeName == "input" || call.NativeName == "readf" || call.NativeName == "utf16Decode" || call.NativeName == "arrGetString" || call.NativeName == "$textView" || call.NativeName == "$textEncode" || call.NativeName == "encode" || call.NativeName == "textChar");
         }
 
         private bool ContainsRuntimeNumeric(Expression expression)
@@ -5515,8 +5697,8 @@ namespace STL.Compiler.Native
                 }
                 if (kind == ValueKind.String)
                 {
-                    emitter.StringIndex(arraySlot);
-                    return ValueKind.String;
+                    emitter.ArrayGet(arraySlot, 6);
+                    return ValueKind.uint8;
                 }
                 if (kind == ValueKind.StringArray)
                 {
@@ -5538,7 +5720,7 @@ namespace STL.Compiler.Native
                 var str = literal.NativeValue as StringValue;
                 if (str != null)
                 {
-                    emitter.LoadString(str.ToString());
+                    emitter.LoadTextLiteral(str.Bytes, str.EncodingId);
                     return ValueKind.String;
                 }
                 if (literal.NativeValue is NullValue)
@@ -5584,6 +5766,11 @@ namespace STL.Compiler.Native
             var binary = expression as BinaryExpression;
             if (binary != null)
             {
+                if (CpuPointerMath(binary, null, activeCpuInfo))
+                {
+                    EmitPointerMath(binary);
+                    return ValueKind.uint64;
+                }
                 string operation = binary.NativeOperator;
                 bool bitwise = IsBitwiseOperator(operation);
                 if (!bitwise && operation != "+" && operation != "-" && operation != "*" && operation != "/")
@@ -5595,7 +5782,7 @@ namespace STL.Compiler.Native
                     int leftText = emitter.NewSlot(); emitter.StoreSlot(leftText);
                     if (!EmitRuntimeRead(binary.NativeRight, ConvertToText)) ConvertToText(EmitExpression(binary.NativeRight));
                     int rightText = emitter.NewSlot(); emitter.StoreSlot(rightText);
-                    emitter.StringConcat(leftText, rightText);
+                    emitter.StringConcat(leftText, rightText); emitter.RawUtf8ToText();
                     return ValueKind.String;
                 }
                 ValueKind left = EmitExpression(binary.NativeLeft);
@@ -5654,13 +5841,10 @@ namespace STL.Compiler.Native
                 int rightSlot = emitter.NewSlot();
                 ConvertToText(right);
                 emitter.StoreSlot(rightSlot);
-                if (left != ValueKind.String)
-                {
-                    emitter.LoadSlot(temporary);
-                    ConvertToText(left);
-                    emitter.StoreSlot(temporary);
-                }
-                emitter.StringConcat(temporary, rightSlot);
+                emitter.LoadSlot(temporary);
+                ConvertToText(left);
+                emitter.StoreSlot(temporary);
+                emitter.StringConcat(temporary, rightSlot); emitter.RawUtf8ToText();
                 return ValueKind.String;
             }
             var comparison = expression as ConditionalExpression;
@@ -5715,6 +5899,7 @@ namespace STL.Compiler.Native
                     ConvertToText(right);
                     int rightSlot = emitter.NewSlot();
                     emitter.StoreSlot(rightSlot);
+                    emitter.LoadSlot(temporary); ConvertToText(left); emitter.StoreSlot(temporary);
                     emitter.StringCompare(comparison.NativeOperator, temporary, rightSlot);
                 }
                 else throw new CompilerException("Native: unsupported operand types for comparison.", 0);
@@ -5757,8 +5942,8 @@ namespace STL.Compiler.Native
         private int EmitTextArgument(Expression expression, bool allowNumber)
         {
             ValueKind kind = EmitExpression(expression);
-            if (IsNumericKind(kind) && allowNumber) ConvertToText(kind);
-            else if (kind != ValueKind.String) throw new CompilerException("Native: file operation requires a string.", 0);
+            if ((IsNumericKind(kind) && allowNumber) || kind == ValueKind.String) ConvertToText(kind);
+            else throw new CompilerException("Native: file operation requires a string.", 0);
             int slot = emitter.NewSlot(); emitter.StoreSlot(slot); return slot;
         }
 
@@ -6009,7 +6194,8 @@ namespace STL.Compiler.Native
 
         private static readonly HashSet<string> Reserved = new HashSet<string>(
             ("extern write writeln if else while for foreach do break continue function return import struct enum public private null true false " +
-             "sin cos tan len sizeof dims shape stringToArray arrGet arrSet arrGetString arrGetArray " +
+             "ascii utf8 utf16 utf16le utf32 utf32le cp1251 cp1252 koi8u " +
+             "sin cos tan len sizeof encode encoding textBytes textLength textChar dims shape stringToArray arrGet arrSet arrGetString arrGetArray " +
              "readf writef move copy del " +
              "existsFile appendText input toNum " +
              "band bor bxor bnot bshl bshr ptrAlignDown ptrAlignUp addToArr gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep").Split(' '),
@@ -6356,7 +6542,7 @@ namespace STL.Compiler.Native
             }
             if (name == "utf16Decode")
             {
-                if (args.Length != 2 || !(args[0] is ArrayValue) || !(args[1] is DoubleValue))
+                if (args.Length != 2 || !(args[0] is ArrayValue) || !(args[1] is DoubleValue || args[1] is SizedNumber))
                     throw new Exception("STL utf16Decode expects a byte array and code unit count.");
                 var array = (ArrayValue)args[0];
                 double count = args[1].ToDouble();
@@ -6369,8 +6555,8 @@ namespace STL.Compiler.Native
                 var bytes = new byte[length];
                 for (int i = 0; i < length; i++)
                 {
-                    var cell = array.GetValue(i) as DoubleValue;
-                    if (cell == null) throw new Exception("STL utf16Decode requires initialized numeric cells.");
+                    var cell = array.GetValue(i);
+                    if (!(cell is DoubleValue || cell is SizedNumber)) throw new Exception("STL utf16Decode requires initialized numeric cells.");
                     double b = cell.ToDouble();
                     if (double.IsNaN(b) || b < 0 || b > 255 || b != Math.Truncate(b))
                         throw new Exception("STL utf16Decode requires integers in 0..255.");

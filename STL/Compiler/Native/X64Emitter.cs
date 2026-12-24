@@ -6,7 +6,7 @@ using STL.Expressions;
 namespace STL.Compiler.Native
 {
     // Windows x64: XMM0 is the expression result; slots are RSP-relative.
-    internal sealed class X64Emitter
+    internal sealed partial class X64Emitter
     {
         private readonly List<byte> code = new List<byte>();
         private readonly List<Fixup> fixups = new List<Fixup>();
@@ -90,17 +90,16 @@ namespace STL.Compiler.Native
 
         private const int SlotBase = 112; // 12 outgoing ABI slots + 16-byte root frame header
         private readonly List<Frame> frames = new List<Frame>();
-        internal int ForeignIatStart { get; private set; }
-        internal int ForeignIatSize { get; private set; }
+        internal IList<Fixup> References { get { return fixups.AsReadOnly(); } }
 
         internal sealed class Frame
         {
-            internal int Start, End, Size;
+            internal int Start, End, Size, BlobBytes;
         }
 
         internal IList<Frame> Frames { get { return frames.AsReadOnly(); } }
 
-        private sealed class Fixup
+        internal sealed class Fixup
         {
             public int Position;
             public int DataOffset;
@@ -225,9 +224,10 @@ namespace STL.Compiler.Native
         public void BeginFrame(bool roots = true, bool nativeThread = false)
         {
             if (frameStart >= 0) throw new InvalidOperationException("Previous frame is open.");
+            RecordEmbeddedCode();
             frameStart = code.Count;
             slots = peakSlots = scratchDepth = 0;
-            directWords.Clear();
+            directWords.Clear(); BeginCpuFrame();
             persistentSlots.Clear();
             packedLocals.Clear(); packedReferences.Clear();
             packedBytes = 0; flagByte = 0; nextFlagBit = 8;
@@ -237,10 +237,13 @@ namespace STL.Compiler.Native
             Int32(0);
             if (roots)
             {
+                int saveRoot = code.Count;
                 // Root frame header: previous header, exclusive end of slots.
                 // Preserve RCX (private ABI argument pointer) and all nonvolatile registers.
                 Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcFrames);
                 Emit(0x48, 0x89, 0x44, 0x24, 0x60); // mov [rsp+96], rax
+                RootOnly(saveRoot);
+                clearStart = code.Count;
                 Emit(0x4C, 0x8D, 0x94, 0x24); // lea r10, [rsp+frameSize]
                 frameClearFixup = code.Count; Int32(0);
                 Emit(0x48, 0x8D, 0x44, 0x24, 0x70); // lea rax, [rsp+112]
@@ -250,12 +253,14 @@ namespace STL.Compiler.Native
                 Emit(0x48, 0xC7, 0x00); Int32(0); // mov qword [rax],0
                 Emit(0x48, 0x83, 0xC0, 0x08); Jump(clear);
                 Mark(done);
+                clearEnd = code.Count;
                 // The compact numeric tail is initialized but not traced by GC.
                 Emit(0x4C, 0x8D, 0x94, 0x24); // lea r10,[rsp+rootEnd]
                 frameBoundFixup = code.Count; Int32(0);
                 Emit(0x4C, 0x89, 0x54, 0x24, 0x68);
                 Emit(0x48, 0x8D, 0x44, 0x24, 0x60);
                 Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcFrames);
+                RootOnly(clearEnd);
             }
         }
 
@@ -294,6 +299,13 @@ namespace STL.Compiler.Native
         public void EndFrame(bool entryPoint)
         {
             if (frameStart < 0) throw new InvalidOperationException("No open frame.");
+            FinishCpuFrame();
+            if (entryPoint && Target != NativeTarget.Windows)
+            {
+                if (Target == NativeTarget.Raw && directWords.ContainsKey(0)) DirectWord(0, true);
+                else Emit(0x31, 0xC0); // EFI_SUCCESS or default raw result
+                entryPoint = false; // return through the host ABI adapter
+            }
             int rootEnd = SlotBase + peakSlots * 8;
             int required = checked(rootEnd + packedBytes);
             int frameSize = ((required + 8 + 15) & ~15) - 8;
@@ -306,9 +318,13 @@ namespace STL.Compiler.Native
             {
                 Patch32(frameClearFixup, frameSize);
                 Patch32(frameBoundFixup, rootEnd);
+                if (peakSlots == 0 && packedBytes == 0)
+                    rootOnly.Add(new KeyValuePair<int,int>(clearStart, clearEnd));
+                int restoreRoot = code.Count;
                 // Restore previous root frame without changing the XMM0 result.
                 Emit(0x48, 0x8B, 0x44, 0x24, 0x60);
                 Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcFrames);
+                RootOnly(restoreRoot);
             }
             if (entryPoint)
             {
@@ -404,18 +420,23 @@ namespace STL.Compiler.Native
         // MOV does not modify flags or the XMM0 expression result.
         public void ClearTemporariesSince(int first)
         {
+            int start = code.Count;
             for (int i = first; i < slots; i++)
             {
                 int offset = SlotBase + i * 8;
                 if (persistentSlots.Contains(offset)) continue;
                 Emit(0x48, 0xC7, 0x84, 0x24); Int32(offset); Int32(0);
             }
+            if (registerFrame) RootOnly(start);
         }
 
         // Sized integers use the raw 64-bit ABI word in XMM0, never binary64.
         public void LoadInteger(ulong value)
         {
-            Emit(0x48, 0xB8); Int64(unchecked((long)value)); RaxToValue();
+            if (value == 0) { Emit(0x66, 0x0F, 0xEF, 0xC0); return; } // pxor xmm0,xmm0
+            if (value <= uint.MaxValue) { Emit(0xB8); Int32(unchecked((int)value)); }
+            else { Emit(0x48, 0xB8); Int64(unchecked((long)value)); }
+            RaxToValue();
         }
 
         // Unmanaged memory belongs to the program, not the STL heap/GC.
@@ -455,6 +476,15 @@ namespace STL.Compiler.Native
             CheckEaxZero(op == 0 || op == 8 ? "shared: release failed" :
                 "shared: invalid handle or range");
             LoadSlot(frame);
+        }
+
+        // Count alignment padding and opaque runtime code separately from x64
+        // unwind ranges. Two adjacent blobs may follow the same generated frame.
+        private void RecordEmbeddedCode()
+        {
+            if (frames.Count == 0) return;
+            Frame previous = frames[frames.Count - 1];
+            previous.BlobBytes = code.Count - previous.End;
         }
 
         public void EmitSharedRuntime()
@@ -1200,6 +1230,8 @@ namespace STL.Compiler.Native
                 case "|": opcode = 0x09; break;
                 case "^": opcode = 0x31; break;
                 case "cmp": opcode = 0x39; break;
+                case "adc": opcode = 0x11; break;
+                case "sbb": opcode = 0x19; break;
                 default: throw MachineSyntax("unsupported register operation " + op);
             }
             OperandPrefix(bits, src, dest);
@@ -1919,10 +1951,14 @@ namespace STL.Compiler.Native
             Emit(0x0F, condition, 0xC0); Emit(0x0F, 0xB6, 0xC0); RaxToValue();
         }
 
+        private readonly int[] integerFormats = new int[4];
         private int SizedFormat(bool unsigned, bool newline)
         {
             // msvcrt's I64 length modifier works on the target Windows CRT.
-            return ReserveData(Encoding.ASCII.GetBytes((unsigned ? "%I64u" : "%I64d") + (newline ? "\n\0" : "\0")), 1);
+            int key = (unsigned ? 2 : 0) | (newline ? 1 : 0);
+            if (integerFormats[key] == 0)
+                integerFormats[key] = ReserveData(Encoding.ASCII.GetBytes((unsigned ? "%I64u" : "%I64d") + (newline ? "\n\0" : "\0")), 1);
+            return integerFormats[key];
         }
 
         public void WriteSizedInteger(bool newline, bool unsigned)
@@ -1944,6 +1980,7 @@ namespace STL.Compiler.Native
         public void LoadNumber(double value)
         {
             long bits = BitConverter.DoubleToInt64Bits(value);
+            if (bits == 0) { LoadInteger(0); return; } // Preserve negative zero.
             if (bits >= 0 && bits <= uint.MaxValue)
             {
                 // mov eax,imm32 zero-extends RAX, preserving flags like MOV r64.
@@ -1966,49 +2003,27 @@ namespace STL.Compiler.Native
             return offset;
         }
 
-        // Reserve all new IAT/ILT words before emission, keeping existing runtime
-        // offsets unchanged. PE writer fills in their RVAs after code size is known.
+        // Negative keys are disjoint from runtime keys and data offsets.
         internal IList<PeWriter.ForeignLibrary> PrepareForeignImports(IList<ForeignSignature> declarations)
         {
             var groups = new List<PeWriter.ForeignLibrary>();
             var lookup = new Dictionary<string, PeWriter.ForeignLibrary>(StringComparer.OrdinalIgnoreCase);
+            int next = -1;
             foreach (ForeignSignature signature in declarations)
             {
                 PeWriter.ForeignLibrary group;
                 if (!lookup.TryGetValue(signature.Library, out group))
                 {
                     group = new PeWriter.ForeignLibrary();
-                    group.Name = ReserveData(Encoding.ASCII.GetBytes(signature.Library + "\0"), 1);
                     lookup.Add(signature.Library, group); groups.Add(group);
                 }
+                signature.IatOffset = next--;
                 group.Signatures.Add(signature);
-            }
-            if (groups.Count == 0) return groups;
-            int total = PeWriter.IatSize;
-            foreach (PeWriter.ForeignLibrary group in groups)
-                total = checked(total + (group.Signatures.Count + 1) * 8);
-            // Keep the complete IAT contiguous for the PE IAT data directory.
-            // Existing runtime fixups will be redirected to this new region.
-            ForeignIatStart = ReserveData(new byte[total], 8);
-            ForeignIatSize = total;
-            int nextIat = ForeignIatStart + PeWriter.IatSize;
-            foreach (PeWriter.ForeignLibrary group in groups)
-            {
-                int size = checked((group.Signatures.Count + 1) * 8);
-                group.Lookup = ReserveData(new byte[size], 8);
-                group.Iat = nextIat;
-                nextIat += size;
-                for (int i = 0; i < group.Signatures.Count; i++)
-                {
-                    ForeignSignature signature = group.Signatures[i];
-                    signature.IatOffset = group.Iat + i * 8;
-                    group.Names.Add(ReserveData(Encoding.ASCII.GetBytes("\0\0" + signature.Export + "\0"), 2));
-                }
             }
             return groups;
         }
 
-        // Convert arguments before loading any volatile ABI registers. Subsequent
+        // Arguments are copied before ABI registers are assigned because
         // conversions can call the tracked allocator/CRT, so all words are rooted.
         // The source must be a live tracked STL range. The small ABI values
         // are loaded exactly once. Larger ones get private 16-byte aligned
@@ -2127,7 +2142,7 @@ namespace STL.Compiler.Native
             if (packedByte)
             {
                 Emit(0x83, 0x7A, 0xFC, 0x04); RuntimeCheck(0x84, "extern buffer storage mismatch");
-                Emit(0x48, 0x83, 0x7A, 0x08, 0x06); RuntimeCheck(0x84, "extern packed byte buffer requires uint8");
+                Emit(0x80, 0x7A, 0x08, 0x06); RuntimeCheck(0x84, "extern packed byte buffer requires uint8");
             }
             Emit(0x48, 0x8B, 0x0A); // mov rcx,[rdx] (length)
             Emit(0x48, 0x83, 0xF9, 0x01); RuntimeCheck(0x83, "extern byte buffer size out of range (1..1048576)");
@@ -2181,7 +2196,7 @@ namespace STL.Compiler.Native
 
         // Decode exactly count UTF-16LE code units from an initialized byte
         // array. The destination is GC rooted and NUL-terminated by calloc.
-        public void DecodeUtf16(int arraySlot)
+        public void DecodeUtf16(int arraySlot, bool packedByte = false)
         {
             int units = PrepareForeignArgument(ForeignKind.I64);
             var empty = new Label(); var done = new Label();
@@ -2192,7 +2207,7 @@ namespace STL.Compiler.Native
             LoadPointerRdx(arraySlot);
             Emit(0x48, 0x8B, 0x0A, 0x48, 0xD1, 0xE9);
             Emit(0x49, 0x39, 0xC8); RuntimeCheck(0x86, "utf16Decode count exceeds array length");
-            int source = PrepareForeignBuffer(arraySlot, true, 1, "");
+            int source = PrepareForeignBuffer(arraySlot, true, 1, "", packedByte);
             LoadPointerRcx(units);
             Emit(0x48, 0x8D, 0x0C, 0x49); // lea rcx,[rcx+rcx*2]
             int capacity = NewSlot();
@@ -5258,8 +5273,34 @@ namespace STL.Compiler.Native
             Mark(ok);
         }
 
+        private bool Referenced(Label label)
+        {
+            return branches.Exists(b => b.Target == label);
+        }
+
+        private void EmitFatalMessage()
+        {
+            if (Referenced(fatalMessage))
+            {
+                Mark(fatalMessage); BeginFrame(false);
+                Emit(0x48, 0x8D, 0x0D); DataReference(PeWriter.StringNewLineFormat);
+                CallImport(PeWriter.PrintfIat);
+                Emit(0xB9); Int32(2);
+                CallImport(PeWriter.ExitIat);
+                Emit(0x0F, 0x0B);
+                EndFrame(false);
+            }
+        }
+
+        private readonly Label fatalMessage = new Label();
+
         public void RuntimeFailure(string message)
         {
+            if (Target != NativeTarget.Windows)
+            {
+                Emit(Freestanding.Abort);
+                return;
+            }
             if (nativeThreadFrame)
             {
                 // CreateThread workers deliberately never enter the CRT or
@@ -5292,11 +5333,9 @@ namespace STL.Compiler.Native
                 offset = ReserveData(Encoding.UTF8.GetBytes("STL runtime error: " + message + "\0"), 1);
                 runtimeMessages.Add(message, offset);
             }
-            Emit(0x48, 0x8D, 0x05); DataReference(offset); RaxToValue();
-            Write(true, true);
-            Emit(0xB9); Int32(2); // mov ecx, 2
-            Emit(0xFF, 0x15); DataReference(PeWriter.ExitIat);
-            Emit(0x0F, 0x0B); // exit is noreturn
+            // The shared, non-returning helper receives the message in RDX.
+            Emit(0x48, 0x8D, 0x15); DataReference(offset);
+            CallRaw(fatalMessage);
         }
 
         public void CheckArraySize()
@@ -5386,7 +5425,7 @@ namespace STL.Compiler.Native
             LoadPointerRcx(array);
             CheckRcxNonzero("binary array: null array");
             Emit(0x83, 0x79, 0xFC, 0x04); RuntimeCheck(0x84, "binary array: packed storage required");
-            Emit(0x48, 0x83, 0x79, 0x08, (byte)tag);
+            Emit(0x80, 0x79, 0x08, (byte)tag);
             RuntimeCheck(0x84, "binary array: element type mismatch");
             Emit(0x48, 0x8B, 0x01); // mov rax,[rcx] (element count)
             PackedIntegerBytes(tag);
@@ -5404,7 +5443,7 @@ namespace STL.Compiler.Native
             RuntimeCheck(0x84, "sizeof: array storage kind mismatch");
             if (tag != 0)
             {
-                Emit(0x48, 0x83, 0x79, 0x08, (byte)tag);
+                Emit(0x80, 0x79, 0x08, (byte)tag);
                 RuntimeCheck(0x84, "sizeof: array element type mismatch");
             }
             Emit(0x48, 0x8B, 0x01); // element count
@@ -5425,6 +5464,147 @@ namespace STL.Compiler.Native
             Emit(0x48, 0x89, 0xC1); // strlen argument
             CallImport(PeWriter.StrlenIat);
             RaxToValue();
+        }
+
+        // All language-level text uses the ordinary packed uint8 payload:
+        // [uint64 length][tag=6, encoding ID, six reserved bytes][bytes...].
+        // Raw UTF-8 NUL-terminated buffers remain internal ABI temporaries only.
+        private readonly Label textCodec = new Label();
+        private bool textCodecUsed;
+
+        private void SetTextEncoding(int array, int id)
+        {
+            LoadSlot(id); ValueToRax();
+            CompareRaxConstant(7); RuntimeCheck(0x86, "unknown text encoding ID");
+            LoadPointerRcx(array);
+            Emit(0x88, 0x41, 0x09); // mov byte [rcx+9],al
+            LoadSlot(array);
+        }
+
+        public void LoadTextEncoding()
+        {
+            int array = NewSlot(); StoreSlot(array);
+            ArrayPayloadSize(6); // validate the packed representation
+            LoadPointerRcx(array);
+            Emit(0x0F, 0xB6, 0x41, 0x09); RaxToValue();
+        }
+
+        public void LoadTextLiteral(byte[] bytes, byte encoding)
+        {
+            if (bytes.Length > 10000000)
+                throw new CompilerException("Native: text literal exceeds 10000000 bytes.", 0);
+            int source = ReserveData(bytes, 1);
+            LoadNumber(bytes.Length); NewArray(6);
+            int array = NewSlot(); StoreSlot(array);
+            if (bytes.Length != 0)
+            {
+                LoadPointerRcx(array); Emit(0x48, 0x83, 0xC1, 0x10);
+                Emit(0x48, 0x8D, 0x15); DataReference(source);
+                Emit(0x41, 0xB8); Int32(bytes.Length);
+                CallImport(PeWriter.MemcpyIat);
+            }
+            int id = NewSlot(); LoadInteger(encoding); StoreSlot(id);
+            SetTextEncoding(array, id);
+        }
+
+        // XMM0 is a raw uint8 (ABI word); make a one-byte packed array.
+        public void ByteToTextArray()
+        {
+            int value = NewSlot(); StoreSlot(value);
+            LoadNumber(1); NewArray(6); int array = NewSlot(); StoreSlot(array);
+            int index = NewSlot(); LoadNumber(0); StoreSlot(index);
+            ArraySet(array, index, value, 6);
+            LoadSlot(array);
+        }
+
+        // Copy bytes, not characters; never change the source object's encoding.
+        public void CopyTextBytes(int id)
+        {
+            int source = NewSlot(); StoreSlot(source);
+            ArrayPayloadSize(6); int length = NewSlot(); StoreSlot(length);
+            ValueToRax(); RaxToNumber(); NewArray(6);
+            int array = NewSlot(); StoreSlot(array);
+            LoadPointerRcx(array); Emit(0x48, 0x83, 0xC1, 0x10);
+            LoadPointerRdx(source); Emit(0x48, 0x83, 0xC2, 0x10);
+            LoadR8(length); CallImport(PeWriter.MemcpyIat);
+            SetTextEncoding(array, id);
+        }
+
+        // Copy from a legacy internal C string to the public packed representation.
+        public void RawUtf8ToText()
+        {
+            int raw = NewSlot(); StoreSlot(raw);
+            LoadPointerRcx(raw); CallImport(PeWriter.StrlenIat);
+            CompareRaxConstant(10000000); RuntimeCheck(0x86, "text exceeds 10000000 bytes");
+            int length = SaveRax();
+            RaxToNumber(); NewArray(6);
+            int array = NewSlot(); StoreSlot(array);
+            LoadPointerRcx(array); Emit(0x48, 0x83, 0xC1, 0x10);
+            LoadPointerRdx(raw); LoadR8(length); CallImport(PeWriter.MemcpyIat);
+            int id = NewSlot(); LoadInteger(2); StoreSlot(id);
+            SetTextEncoding(array, id);
+        }
+
+        // Freestanding codec uses the Win64 ABI: source object, destination
+        // bytes (or NULL for measuring), capacity, and output encoding ID.
+        private void TextCodecCall(int source, int destination, bool packedDestination, int capacity, int id)
+        {
+            textCodecUsed = true;
+            LoadPointerRcx(source);
+            if (destination < 0) Emit(0x31, 0xD2);
+            else
+            {
+                LoadPointerRdx(destination);
+                if (packedDestination) Emit(0x48, 0x83, 0xC2, 0x10);
+            }
+            LoadR8(capacity); LoadR9(id);
+            CallRaw(textCodec);
+            CompareRaxConstant(ulong.MaxValue);
+            RuntimeCheck(0x85, "invalid text or unrepresentable character in encoding");
+        }
+
+        private int MeasureText(int source, int id)
+        {
+            LoadSlot(source); ArrayPayloadSize(6); // checked input object
+            int limit = NewSlot(); LoadInteger(40000000); StoreSlot(limit);
+            TextCodecCall(source, -1, false, limit, id);
+            return SaveRax();
+        }
+
+        // Convert between encodings, returning a new packed text array.
+        public void TranscodeText(int id)
+        {
+            int source = NewSlot(); StoreSlot(source);
+            int length = MeasureText(source, id);
+            LoadSlot(length); ValueToRax(); RaxToNumber(); NewArray(6);
+            int array = NewSlot(); StoreSlot(array);
+            TextCodecCall(source, array, true, length, id);
+            CheckRaxEqualsSlot(length, "text conversion length changed");
+            SetTextEncoding(array, id);
+        }
+
+        // Adapt a public text array to existing UTF-8 CRT/WinAPI internals.
+        public void TextToRawUtf8()
+        {
+            int source = NewSlot(); StoreSlot(source);
+            int id = NewSlot(); LoadInteger(2); StoreSlot(id);
+            int length = MeasureText(source, id);
+            LoadSlot(length); ValueToRax();
+            Emit(0x48, 0x8D, 0x48, 0x01); // allocation adds trailing NUL
+            AllocateString(); int raw = SaveRax();
+            TextCodecCall(source, raw, false, length, id);
+            CheckRaxEqualsSlot(length, "text conversion length changed");
+            LoadPointerRcx(raw); CallImport(PeWriter.StrlenIat);
+            CheckRaxEqualsSlot(length, "embedded NUL cannot be passed to a C text API");
+            LoadSlot(raw);
+        }
+
+        private void EmitTextCodecRuntime()
+        {
+            if (!textCodecUsed) return;
+            while (code.Count % 16 != 0) Emit(0x90);
+            Mark(textCodec);
+            Emit(TextCodecBlob.Code);
         }
 
         private void CheckPackedCapacity(int bytes, int capacity)
@@ -5580,7 +5760,7 @@ namespace STL.Compiler.Native
                 Emit(0x48, 0x8D, 0x44, 0x02, 0x08); // lea rax,[rdx+rax+8]
                 return;
             }
-            Emit(0x48, 0x83, 0x7A, 0x08, (byte)tag); // shared element tag
+            Emit(0x80, 0x7A, 0x08, (byte)tag); // shared element tag (next byte = encoding)
             RuntimeCheck(0x84, "packed array element type mismatch");
             int width = PackedWidth(tag);
             if (width == 0)
@@ -5908,6 +6088,7 @@ namespace STL.Compiler.Native
             EmitAllocator();
             EmitCollector();
             EmitUtf8Converter();
+            EmitTextCodecRuntime();
             if (rawTracker >= 0) EmitRawTracker();
         }
 
@@ -5917,91 +6098,103 @@ namespace STL.Compiler.Native
         private void EmitRawTracker()
         {
             int head = RawTracker(), bytes = head + 8, count = head + 16;
-            // RCX=input pointer; RAX=node or zero; RDX=offset; R8=link to node.
-            Mark(rawFind); BeginFrame(false);
-            var loop = new Label(); var advance = new Label();
-            var miss = new Label(); var found = new Label();
-            Emit(0x4C, 0x8D, 0x05); DataReference(head);
-            Mark(loop);
-            Emit(0x49, 0x8B, 0x00); // rax=[r8]
-            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, miss);
-            Emit(0x48, 0x89, 0xCA); // rdx=rcx
-            Emit(0x48, 0x2B, 0x50, 0x08); JumpCondition(0x82, advance);
-            Emit(0x48, 0x3B, 0x50, 0x10); JumpCondition(0x82, found);
-            Mark(advance);
-            Emit(0x49, 0x89, 0xC0); Jump(loop); // next link is at node offset 0
-            Mark(miss); Emit(0x31, 0xD2);
-            Mark(found); EndFrame(false);
-
-            // RCX=requested size, returns the original zeroed CRT pointer.
-            Mark(rawAllocate); BeginFrame(false);
-            int size = NewSlot();
-            Emit(0x48, 0x89, 0x8C, 0x24); Int32(size);
-            LoadPointerRdx(size); Emit(0xB9); Int32(1);
-            CallImport(PeWriter.CallocIat);
-            CheckRaxNonzero("memAlloc: allocation failed");
-            int payload = SaveRax();
-            Emit(0xB9); Int32(1); Emit(0xBA); Int32(24);
-            CallImport(PeWriter.CallocIat);
-            CheckRaxNonzero("memAlloc: allocation metadata failed");
-            // Node fields: next, payload, size. Publish only initialized nodes.
-            Emit(0x48, 0x8B, 0x15); DataReference(head);
-            Emit(0x48, 0x89, 0x10);
-            LoadPointerRdx(payload); Emit(0x48, 0x89, 0x50, 0x08);
-            LoadPointerRdx(size); Emit(0x48, 0x89, 0x50, 0x10);
-            Emit(0x48, 0x89, 0x05); DataReference(head);
-            Emit(0x48, 0x01, 0x15); DataReference(bytes);
-            Emit(0x48, 0xFF, 0x05); DataReference(count);
-            LoadSlot(payload); ValueToRax(); EndFrame(false);
-
-            // RCX=base or zero. Only exact live bases can be freed.
-            Mark(rawFree); BeginFrame(false);
-            var freeDone = new Label();
-            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, freeDone);
-            CallRaw(rawFind);
-            CheckRaxNonzero("memFree: address is not a live STL allocation");
-            Emit(0x48, 0x85, 0xD2);
-            RuntimeCheck(0x84, "memFree: allocation base required");
-            int node = SaveRax();
-            Emit(0x48, 0x8B, 0x10); Emit(0x49, 0x89, 0x10); // *link=node->next
-            Emit(0x48, 0x8B, 0x50, 0x10);
-            Emit(0x48, 0x29, 0x15); DataReference(bytes);
-            Emit(0x48, 0xFF, 0x0D); DataReference(count);
-            Emit(0x48, 0x8B, 0x48, 0x08); CallImport(PeWriter.FreeIat);
-            LoadPointerRcx(node); CallImport(PeWriter.FreeIat);
-            Mark(freeDone); EndFrame(false);
-
-            // RCX=base or zero, RDX=new size. Retain the same list node, so
-            // moved allocations never leave stale entries in the registry.
-            Mark(rawReallocate); BeginFrame(false);
-            var newAllocation = new Label(); var reallocDone = new Label();
-            int requested = NewSlot();
-            Emit(0x48, 0x89, 0x94, 0x24); Int32(requested);
-            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, newAllocation);
-            CallRaw(rawFind);
-            CheckRaxNonzero("memRealloc: address is not a live STL allocation");
-            Emit(0x48, 0x85, 0xD2);
-            RuntimeCheck(0x84, "memRealloc: allocation base required");
-            int originalNode = SaveRax();
-            Emit(0x48, 0x8B, 0x48, 0x08);
-            LoadPointerRdx(requested); CallImport(PeWriter.ReallocIat);
-            CheckRaxNonzero("memRealloc: allocation failed");
-            // No calls until registry is consistent again.
-            LoadPointerRcx(originalNode);
-            Emit(0x48, 0x8B, 0x51, 0x10);
-            Emit(0x48, 0x29, 0x15); DataReference(bytes);
-            Emit(0x48, 0x89, 0x41, 0x08);
-            LoadPointerRdx(requested);
-            Emit(0x48, 0x89, 0x51, 0x10);
-            Emit(0x48, 0x01, 0x15); DataReference(bytes);
-            Jump(reallocDone);
-            Mark(newAllocation);
-            LoadPointerRcx(requested); CallRaw(rawAllocate);
-            Mark(reallocDone); EndFrame(false);
+            bool resize = Referenced(rawReallocate);
+            bool release = Referenced(rawFree);
+            if (resize || release || Referenced(rawFind))
+            {
+                // RCX=input pointer; RAX=node or zero; RDX=offset; R8=link to node.
+                Mark(rawFind); BeginFrame(false);
+                var loop = new Label(); var advance = new Label();
+                var miss = new Label(); var found = new Label();
+                Emit(0x4C, 0x8D, 0x05); DataReference(head);
+                Mark(loop);
+                Emit(0x49, 0x8B, 0x00); // rax=[r8]
+                Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, miss);
+                Emit(0x48, 0x89, 0xCA); // rdx=rcx
+                Emit(0x48, 0x2B, 0x50, 0x08); JumpCondition(0x82, advance);
+                Emit(0x48, 0x3B, 0x50, 0x10); JumpCondition(0x82, found);
+                Mark(advance);
+                Emit(0x49, 0x89, 0xC0); Jump(loop); // next link is at node offset 0
+                Mark(miss); Emit(0x31, 0xD2);
+                Mark(found); EndFrame(false);
+            }
+            if (resize || Referenced(rawAllocate))
+            {
+                // RCX=requested size, returns the original zeroed CRT pointer.
+                Mark(rawAllocate); BeginFrame(false);
+                int size = NewSlot();
+                Emit(0x48, 0x89, 0x8C, 0x24); Int32(size);
+                LoadPointerRdx(size); Emit(0xB9); Int32(1);
+                CallImport(PeWriter.CallocIat);
+                CheckRaxNonzero("memAlloc: allocation failed");
+                int payload = SaveRax();
+                Emit(0xB9); Int32(1); Emit(0xBA); Int32(24);
+                CallImport(PeWriter.CallocIat);
+                CheckRaxNonzero("memAlloc: allocation metadata failed");
+                // Node fields: next, payload, size. Publish only initialized nodes.
+                Emit(0x48, 0x8B, 0x15); DataReference(head);
+                Emit(0x48, 0x89, 0x10);
+                LoadPointerRdx(payload); Emit(0x48, 0x89, 0x50, 0x08);
+                LoadPointerRdx(size); Emit(0x48, 0x89, 0x50, 0x10);
+                Emit(0x48, 0x89, 0x05); DataReference(head);
+                Emit(0x48, 0x01, 0x15); DataReference(bytes);
+                Emit(0x48, 0xFF, 0x05); DataReference(count);
+                LoadSlot(payload); ValueToRax(); EndFrame(false);
+            }
+            if (release)
+            {
+                // RCX=base or zero. Only exact live bases can be freed.
+                Mark(rawFree); BeginFrame(false);
+                var freeDone = new Label();
+                Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, freeDone);
+                CallRaw(rawFind);
+                CheckRaxNonzero("memFree: address is not a live STL allocation");
+                Emit(0x48, 0x85, 0xD2);
+                RuntimeCheck(0x84, "memFree: allocation base required");
+                int node = SaveRax();
+                Emit(0x48, 0x8B, 0x10); Emit(0x49, 0x89, 0x10); // *link=node->next
+                Emit(0x48, 0x8B, 0x50, 0x10);
+                Emit(0x48, 0x29, 0x15); DataReference(bytes);
+                Emit(0x48, 0xFF, 0x0D); DataReference(count);
+                Emit(0x48, 0x8B, 0x48, 0x08); CallImport(PeWriter.FreeIat);
+                LoadPointerRcx(node); CallImport(PeWriter.FreeIat);
+                Mark(freeDone); EndFrame(false);
+            }
+            if (resize)
+            {
+                // RCX=base or zero, RDX=new size. Retain the same list node, so
+                // moved allocations never leave stale entries in the registry.
+                Mark(rawReallocate); BeginFrame(false);
+                var newAllocation = new Label(); var reallocDone = new Label();
+                int requested = NewSlot();
+                Emit(0x48, 0x89, 0x94, 0x24); Int32(requested);
+                Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, newAllocation);
+                CallRaw(rawFind);
+                CheckRaxNonzero("memRealloc: address is not a live STL allocation");
+                Emit(0x48, 0x85, 0xD2);
+                RuntimeCheck(0x84, "memRealloc: allocation base required");
+                int originalNode = SaveRax();
+                Emit(0x48, 0x8B, 0x48, 0x08);
+                LoadPointerRdx(requested); CallImport(PeWriter.ReallocIat);
+                CheckRaxNonzero("memRealloc: allocation failed");
+                // No calls until registry is consistent again.
+                LoadPointerRcx(originalNode);
+                Emit(0x48, 0x8B, 0x51, 0x10);
+                Emit(0x48, 0x29, 0x15); DataReference(bytes);
+                Emit(0x48, 0x89, 0x41, 0x08);
+                LoadPointerRdx(requested);
+                Emit(0x48, 0x89, 0x51, 0x10);
+                Emit(0x48, 0x01, 0x15); DataReference(bytes);
+                Jump(reallocDone);
+                Mark(newAllocation);
+                LoadPointerRcx(requested); CallRaw(rawAllocate);
+                Mark(reallocDone); EndFrame(false);
+            }
         }
 
         private void EmitAllocator()
         {
+            if (!Referenced(heapAllocate)) return;
             Mark(heapAllocate);
             BeginFrame(false); // helper locals are not STL roots
             int size = NewSlot(); int charge = NewSlot();
@@ -6057,6 +6250,7 @@ namespace STL.Compiler.Native
 
         private void EmitCollector()
         {
+            if (!Referenced(heapCollect)) return;
             Mark(heapCollect);
             BeginFrame(false);
             int link = NewSlot(); int changed = NewSlot();
@@ -6145,6 +6339,7 @@ namespace STL.Compiler.Native
         // No allocation or GC occurs in this helper.
         private void EmitUtf8Converter()
         {
+            if (!Referenced(utf8Convert)) return;
             Mark(utf8Convert);
             BeginFrame(false);
             Emit(0x48, 0x89, 0x54, 0x24, 0x20); // dest
@@ -6751,7 +6946,7 @@ namespace STL.Compiler.Native
             LoadSlot(length);
             Compare(ConditionalExpression.Operator.LT, index);
             JumpIfFalse(done);
-            LoadSlot(index); StringIndex(text); StoreSlot(character);
+            LoadSlot(index); StringIndex(text); RawUtf8ToText(); StoreSlot(character);
             ArraySet(array, index, character, 2);
             LoadSlot(index); BinaryConstant("+", 1); StoreSlot(index);
             Jump(loop);
@@ -6762,7 +6957,7 @@ namespace STL.Compiler.Native
         {
             // printf(format, double): Win64 varargs duplicates the second
             // argument in XMM1 and RDX. RCX holds the format pointer.
-            Emit(0x66, 0x0F, 0x28, 0xC8); // movapd xmm1, xmm0
+            if (!isString) Emit(0x66, 0x0F, 0x28, 0xC8); // movapd xmm1, xmm0
             Emit(0x66, 0x48, 0x0F, 0x7E, 0xC2); // movq rdx, xmm0
             Emit(0x48, 0x8D, 0x0D); // lea rcx, [rip+disp32]
             DataReference(isString
@@ -6772,22 +6967,62 @@ namespace STL.Compiler.Native
             DataReference(PeWriter.PrintfIat);
         }
 
+        private readonly List<KeyValuePair<int,int>> rootOnly = new List<KeyValuePair<int,int>>();
+        private int clearStart, clearEnd;
+
+        private void RootOnly(int start)
+        {
+            if (start < code.Count) rootOnly.Add(new KeyValuePair<int,int>(start, code.Count));
+        }
+
+        // Only drop ranges explicitly tagged during emission. Retain initialization
+        // of live stack slots, including the direct-register bank. Embedded runtime
+        // blobs have fixed alignment and internal displacements, so keep their layout.
+        private void StripUnusedRoots()
+        {
+            if (heapCollect.Position >= 0 || rootOnly.Count == 0) return;
+            if (frames.Exists(f => f.BlobBytes != 0)) return;
+            int[] map = new int[code.Count + 1];
+            foreach (var range in rootOnly)
+                for (int i = range.Key; i < range.Value; i++) map[i] = -1;
+            int next = 0;
+            for (int i = 0; i < code.Count; i++)
+            {
+                bool keep = map[i] == 0;
+                map[i] = next;
+                if (keep) code[next++] = code[i];
+            }
+            map[code.Count] = next;
+            code.RemoveRange(next, code.Count - next);
+            branches.RemoveAll(b => map[b.Position + 4] == map[b.Position]);
+            fixups.RemoveAll(f => map[f.Position + 4] == map[f.Position]);
+            var moved = new HashSet<Label>();
+            foreach (var branch in branches)
+            {
+                branch.Position = map[branch.Position];
+                if (moved.Add(branch.Target) && branch.Target.Position >= 0)
+                    branch.Target.Position = map[branch.Target.Position];
+            }
+            foreach (var fixup in fixups) fixup.Position = map[fixup.Position];
+            foreach (var frame in frames)
+            {
+                frame.Start = map[frame.Start];
+                frame.End = map[frame.End];
+            }
+        }
+
         public byte[] Finish()
         {
+            // Include error paths emitted by all helpers and preserve trailing blobs.
+            EmitFatalMessage();
+            RecordEmbeddedCode();
+            StripUnusedRoots();
+            if (Target != NativeTarget.Windows) FinishFreestanding();
             if (frameStart >= 0) throw new InvalidOperationException("Unclosed frame.");
             foreach (BranchFixup branch in branches)
             {
                 if (branch.Target.Position < 0) throw new InvalidOperationException("Unbound branch label.");
                 Patch32(branch.Position, checked(branch.Target.Position - (branch.Position + 4)));
-            }
-            int dataRva = PeWriter.DataRva(code.Count);
-            foreach (Fixup fixup in fixups)
-            {
-                int offset = fixup.DataOffset;
-                if (ForeignIatStart != 0 && offset >= PeWriter.PrintfIat && offset < PeWriter.PrintfIat + PeWriter.IatSize)
-                    offset = checked(ForeignIatStart + offset - PeWriter.PrintfIat);
-                Patch32(fixup.Position, checked(dataRva + offset -
-                    (PeWriter.TextRva + fixup.Position + 4)));
             }
             return code.ToArray();
         }

@@ -15,6 +15,13 @@ namespace STL.LIb
             {"cos", new CosFunction()},
             {"tan", new TanFunction()},
             {"len", new Length()},
+            {"$textView", new TextFunction("$textView")},
+            {"$textEncode", new TextFunction("encode")},
+            {"encode", new TextFunction("encode")},
+            {"encoding", new TextFunction("encoding")},
+            {"textBytes", new TextFunction("textBytes")},
+            {"textLength", new TextFunction("textLength")},
+            {"textChar", new TextFunction("textChar")},
             {"sizeof", new SizeOfFunction()},
             {"dims", new DimensionsFunction()},
             {"shape", new DimensionsFunction()},
@@ -284,7 +291,7 @@ namespace STL.LIb
                     break;
 
                 Value next = current.GetValue(0);
-                if (next is ArrayValue nested)
+                if (next is ArrayValue nested && !(next is StringValue))
                     current = nested;
                 else
                     break;
@@ -330,7 +337,7 @@ namespace STL.LIb
             if (value is DoubleValue) return 8;
             var text = value as StringValue;
             if (text != null)
-                return (ulong)new System.Text.UTF8Encoding(false, true).GetByteCount(text.ToString());
+                return (ulong)text.Length();
             var array = value as ArrayValue;
             if (array != null)
             {
@@ -358,6 +365,41 @@ namespace STL.LIb
         {
             BuiltinArgs.Require(args, 1, "sizeof");
             return Result(Size(args[0]));
+        }
+    }
+
+    internal sealed class TextFunction : Function
+    {
+        private readonly string name;
+        internal TextFunction(string name) { this.name = name; }
+        public Value Execute(Value[] args)
+        {
+            BuiltinArgs.Require(args, name == "$textView" || name == "encode" || name == "textChar" ? 2 : 1, name);
+            var text = args[0] as StringValue;
+            switch (name)
+            {
+                case "$textView": return new StringValue(TextEncoding.ReadBytes(args[0]), TextEncoding.TargetId(args[1]));
+                case "encoding":
+                    if (text == null) TextEncoding.ReadBytes(args[0]);
+                    return new SizedNumber("uint8", (decimal)(text == null ? 0 : text.EncodingId));
+                case "textBytes": return TextEncoding.Untagged(TextEncoding.ReadBytes(args[0]));
+                case "encode":
+                    if (text == null) throw SizedTypes.Error("encode requires text with a source encoding.");
+                    return new StringValue(text.ToString(), TextEncoding.TargetId(args[1]));
+                case "textLength":
+                    if (text == null) throw SizedTypes.Error("textLength requires text.");
+                    return new DoubleValue(text.ToString().Length);
+                case "textChar":
+                    if (text == null) throw SizedTypes.Error("textChar requires text.");
+                    string decoded = text.ToString();
+                    if (!(args[1] is DoubleValue || args[1] is SizedNumber))
+                        throw SizedTypes.Error("textChar requires a numeric index.");
+                    int index = args[1].ToInt();
+                    if (index < 0 || index >= decoded.Length || char.IsSurrogate(decoded[index]))
+                        throw SizedTypes.Error("Text character index outside BMP character boundaries.");
+                    return new StringValue(decoded[index]);
+                default: throw new InvalidOperationException(name);
+            }
         }
     }
 
@@ -403,7 +445,7 @@ namespace STL.LIb
             ArrayValue array = ArrayMath.RequireArray(args[0], "array");
             int[] indices = ArrayMath.ReadIndices(args, 1, args.Length - 1);
             Value result = array.GetAt(indices);
-            if (expectString ? !(result is StringValue) : !(result is ArrayValue))
+            if (expectString ? !(result is StringValue) : !(result is ArrayValue) || result is StringValue)
                 throw new Exception(name + ": expected " + (expectString ? "string" : "array") + " element.");
 
             // Return the original reference; do not copy nested arrays.
