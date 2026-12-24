@@ -1,5 +1,5 @@
 text = "keep" + " me"
-values = newArray(int8 10 20 30)
+values = { int8 10 20 30 }
 flag = uint1 1
 small = float16 0.125
 struct Sample {

@@ -118,6 +118,11 @@ namespace STL.LIb
             while (i < kind.Length && !char.IsDigit(kind[i])) i++;
             return int.Parse(kind.Substring(i), Invariant);
         }
+        internal static int ByteWidth(string kind)
+        {
+            return (Bits(kind) + 7) / 8;
+        }
+
         private static decimal Pow2(int bits)
         {
             decimal result = 1;

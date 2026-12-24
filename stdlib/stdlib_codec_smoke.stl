@@ -3,7 +3,7 @@ import stl stlencoding
 import stl stlhash
 
 function codecCheckText() {
-    codecPacked = newArray(uint8 0 15 128 255)
+    codecPacked = { uint8 0 15 128 255 }
     if encodingHex(codecPacked) != "000F80FF" { return 1 }
     if encodingHex(encodingFromHex("000f80Ff")) != "000F80FF" { return 2 }
     if encodingIsHex("F") { return 3 }
@@ -13,7 +13,7 @@ function codecCheckText() {
     if encodingBase64(encodingFromHex("666F")) != "Zm8=" { return 7 }
     if encodingBase64(encodingFromHex("666F6F")) != "Zm9v" { return 8 }
     if encodingBase64(codecPacked) != "AA+A/w==" { return 9 }
-    if encodingBase64(newArray(0)) != "" { return 10 }
+    if encodingBase64({}) != "" { return 10 }
     return 0
 }
 
@@ -33,17 +33,17 @@ function codecCheckUnicode() {
     if encodingUtf8Decode(encodingFromHex("410042")) != "" { return 21 }
     if encodingUtf8Decode(encodingFromHex("41E282AC")) != "A€" { return 22 }
     if encodingUtf8Count(encodingFromHex("00")) != 1 { return 23 }
-    codecPoints = newArray(uint32 65 1031 8364 128512)
+    codecPoints = { uint32 65 1031 8364 128512 }
     if encodingHex(encodingUtf8FromScalars(codecPoints)) != "41D087E282ACF09F9880" { return 32 }
-    if len(encodingUtf8FromScalars(newArray(65 55296))) != 0 { return 33 }
+    if len(encodingUtf8FromScalars({ 65 55296 })) != 0 { return 33 }
     return 0
 }
 
 function codecCheckHash() {
     codecData = encodingFromHex("313233343536373839")
-    codecLeft = newArray(uint8 49 50 51 52)
-    codecRight = newArray(uint8 53 54 55 56 57)
-    codecEmpty = newArray(0)
+    codecLeft = { uint8 49 50 51 52 }
+    codecRight = { uint8 53 54 55 56 57 }
+    codecEmpty = {}
     if hashCrc32(codecData) != uint32 #CBF43926 { return 24 }
     if hashAdler32(codecData) != uint32 #091E01DE { return 25 }
     if hashFnv1a32(codecData) != uint32 #BB86B11C { return 26 }

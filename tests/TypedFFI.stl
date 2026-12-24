@@ -25,7 +25,7 @@ writeln v
 writeln ef32(float32 1.5)
 writeln ef64(float64 -2.25)
 writeln mix(int8 -128 float32 1.5 uint16 65535 float64 -2.25 uint64 18446744073709551615 float32 3.5)
-bytes = newArray(uint8 0 127 255)
+bytes = { uint8 0 127 255 }
 writeln mut(bytes uint32 3)
 writeln bytes[0]
 writeln bytes[1]

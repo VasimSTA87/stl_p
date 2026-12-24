@@ -10,7 +10,7 @@ public function gridCreate(width height) {
         stlGridW = int64 0
         stlGridH = int64 0
     }
-    stlGridData = newNDArray(int64 2 + stlGridW * stlGridH int64 0)
+    stlGridData = stlFillIndex = uint64 0 stlFillIndex < uint64 (int64 2 + stlGridW * stlGridH) stlFillIndex += uint64 1 int64 0
     stlGridData[0] = stlGridW
     stlGridData[1] = stlGridH
     return stlGridData

@@ -9,7 +9,7 @@ public function graphCreate(vertices capacity) {
     if stlGraphN < int64 0 { stlGraphN = int64 0 }
     if stlGraphCap < int64 0 { stlGraphCap = int64 0 }
     stlGraphSlots = int64 3 + stlGraphN + stlGraphCap * int64 2
-    stlGraphNew = newNDArray(stlGraphSlots int64 0)
+    stlGraphNew = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlGraphSlots) stlFillIndex += uint64 1 int64 0
     stlGraphNew[0] = stlGraphN
     stlGraphNew[2] = stlGraphCap
     return stlGraphNew
@@ -80,8 +80,8 @@ public function graphBfs(graph source) {
 // Only read slots 1..count when count is nonnegative.
 public function graphTopological(graph) {
     stlTopoN = graph[0]
-    stlTopoOrder = newNDArray(stlTopoN + int64 1 int64 0)
-    stlTopoDegree = newNDArray(stlTopoN + int64 1 int64 0)
+    stlTopoOrder = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlTopoN + int64 1) stlFillIndex += uint64 1 int64 0
+    stlTopoDegree = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlTopoN + int64 1) stlFillIndex += uint64 1 int64 0
     stlTopoQueue = dequeCreate(stlTopoN)
     stlTopoSlot = int64 3 + stlTopoN
     stlTopoEnd = stlTopoSlot + graph[1] * int64 2

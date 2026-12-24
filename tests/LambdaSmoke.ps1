@@ -90,6 +90,8 @@ try {
     Reject-Interpreter 'import stl closureModule writeln secret' 'Access denied'
 
     Reject-Interpreter 'f = (x x) => x' 'duplicate lambda parameter'
+    Reject-Interpreter 'if 1 =>' 'EOF'
+    Reject-Interpreter 'for i = 0 i < 1 i++ =>' 'EOF'
     Reject-Interpreter 'f = (x) => x writeln f()' 'Lambda expects 1 argument'
     Reject-Interpreter 'f = () => 1 writeln f(1)' 'Lambda expects 0 argument'
     Reject-Interpreter 'f = (x) => (x + 1' 'Expected RParen'
@@ -104,15 +106,15 @@ try {
     Test-Native $nativeClosures $nativeExpected
 
     # The original factory, aliases and scope tests also exercise the native
-    # implementation, except for the interpreter-only callable array section.
-    $nativeCompatible = $closures.Substring(0, $closures.IndexOf('functions = newArray'))
-    $compatibleExpected = ($closuresExpected -split "`n")[0..(($closuresExpected -split "`n").Length - 2)] -join "`n"
+    # implementation, up to the interpreter-only callable array and arrow cases.
+    $nativeCompatible = $closures.Substring(0, $closures.IndexOf('functions = {'))
+    $compatibleExpected = ($closuresExpected -split "`n")[0..(($closuresExpected -split "`n").Length - 4)] -join "`n"
     Test-Native $nativeCompatible $compatibleExpected
 
     Test-Native 'function make(n) return () => n old = make(42) i = 0 while i < 150 { temp = make(i) i++ } gcCollect() writeln old()' '42'
     Reject-Native 'f = (x) => x writeln f()' 'incorrect argument count'
     Reject-Native 'n = 2 f = () => n n = uint64 3 writeln f()' 'must retain a single concrete type'
-    Reject-Native 'f = () => 1 a = newArray(f f)' 'storing functions in ordinary STL arrays'
+    Reject-Native 'f = () => 1 a = { f f }' 'storing functions in ordinary STL arrays'
     Reject-Native 'f = () => 1 writeln f + 2' 'a callable is not a numeric'
     Write-Host 'PASS: native closures, shared mutable captures, escaped environments, function values, dispatch and GC diagnostics.'
 }

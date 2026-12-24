@@ -27,7 +27,7 @@ if loopWnd == 0 {
         writeln "Timer creation failed"
     } else {
         loopShow(loopWnd, 5)
-        loopMsg = newArray(48)
+        loopMsg = { 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 }
         loopCount = 0
         // Poll the target window instead of blocking in GetMessage after it closes.
         while loopExists(loopWnd) != 0 {

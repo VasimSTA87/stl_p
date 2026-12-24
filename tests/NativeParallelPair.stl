@@ -10,7 +10,7 @@ function square(x) {
     return x * x
 }
 
-keep = newArray(42, 43)
+keep = { 42 43 }
 result = parallelPair("sumTo", 10, 100)
 gcCollect()
 writeln result[0]

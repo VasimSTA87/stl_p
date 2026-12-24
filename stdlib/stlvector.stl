@@ -1,6 +1,7 @@
-// Nonempty float64 vectors. Use newNDArray(size float64 0).
+// Nonempty float64 vectors.
 // Keep inputs and intermediate results finite. Requires stlmath from 01.
 import stl stlmath
+import stl stlmatrix
 
 public function vecMaxAbs(values) {
     stlVA = float64 0
@@ -71,12 +72,12 @@ public function vecCrossInto(a b dest) {
 }
 
 public function vecOuter(a b) {
-    stlOuter = newMatrix(len(a) len(b) float64 0)
+    stlOuter = matFilled(len(a) len(b) float64 0)
     stlOuterI = 0
     while stlOuterI < len(a) {
         stlOuterJ = 0
         while stlOuterJ < len(b) {
-            matrixSet(stlOuter stlOuterI stlOuterJ a[stlOuterI] * b[stlOuterJ])
+            arrSet(stlOuter stlOuterI stlOuterJ a[stlOuterI] * b[stlOuterJ])
             stlOuterJ++
         }
         stlOuterI++

@@ -1,0 +1,2333 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index b07ed37..f9958b4 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -233,6 +233,10 @@ namespace STL.Compiler.Native
+         { return 4 + (int)element - (int)ValueKind.uint1; }
+         private static bool IsArrayKind(ValueKind kind)
+         { return kind == ValueKind.Array || kind == ValueKind.StringArray || IsTypedArray(kind); }
++        private static bool IsByteArrayKind(ValueKind kind)
++        { return kind == ValueKind.String || kind == TypedArrayKind(ValueKind.uint8); }
++        private static ValueKind ArrayStorageKind(ValueKind kind)
++        { return kind == ValueKind.String ? TypedArrayKind(ValueKind.uint8) : kind; }
+         private static bool IsProtectedKind(ValueKind kind)
+         { return IsSizedNumeric(kind) || kind == ValueKind.String || kind == ValueKind.RuntimeNumeric; }
+         private static bool IsRuntimeNumericKind(ValueKind kind)
+@@ -286,8 +290,8 @@ namespace STL.Compiler.Native
+             if (kind == ValueKind.Null) emitter.LoadString("null");
+             else if (kind == ValueKind.Number || IsSizedFloat(kind)) emitter.NumberToString();
+             else if (IsSizedInteger(kind)) emitter.SizedIntegerToString(UnsignedInteger(kind));
+-            else if (kind != ValueKind.String)
+-                throw new CompilerException("Native: array-to-text conversion is not supported.", 0);
++            else if (kind == ValueKind.String) emitter.TextToRawUtf8();
++            else throw new CompilerException("Native: array-to-text conversion is not supported.", 0);
+         }
+         private readonly Dictionary<string, ValueKind> kinds = new Dictionary<string, ValueKind>(StringComparer.Ordinal);
+ 
+@@ -2090,7 +2094,8 @@ namespace STL.Compiler.Native
+                     throw new CompilerException("Native: variable '" + index.NativeVariable + "' is not definitely assigned.", 0);
+                 if (!kind.HasValue) return null;
+                 if (IsTypedArray(kind.Value)) return IndexedKind(kind.Value, 1);
+-                return kind == ValueKind.String || kind == ValueKind.StringArray ? ValueKind.String : ValueKind.Number;
++                return kind == ValueKind.String ? ValueKind.uint8 :
++                    kind == ValueKind.StringArray ? ValueKind.String : ValueKind.Number;
+             }
+             var binary = expression as BinaryExpression;
+             if (binary != null)
+@@ -2327,15 +2332,17 @@ namespace STL.Compiler.Native
+                     case "addToArr":
+                         if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
+                         return ValueKind.Array;
++                    case "$textView": case "encode": case "encoding": case "textBytes": case "textLength": case "textChar":
++                        return InferTextBuiltin(call.NativeName, args.Count, known && args.Count != 0 ? (ValueKind?)types[0] : null);
+                     case "dims": case "shape": return ValueKind.Array;
+                     case "stringToArray": return ValueKind.StringArray;
+                     case "input": case "readf": case "utf16Decode": return ValueKind.String;
+                     case "arrSet":
+                         if (args.Count < 3 || !known) return null;
+-                        return IsTypedArray(types[0]) ? TypedAccessKind(types[0], args.Count - 2, true, call.NativeName) : types[args.Count - 1];
++                        return IsTypedArray(ArrayStorageKind(types[0])) ? TypedAccessKind(ArrayStorageKind(types[0]), args.Count - 2, true, call.NativeName) : types[args.Count - 1];
+                     case "arrGet": case "arrGetArray": case "arrGetString":
+                         if (args.Count < 2 || !known) return null;
+-                        return IsTypedArray(types[0]) ? TypedAccessKind(types[0], args.Count - 1, false, call.NativeName) :
++                        return IsTypedArray(ArrayStorageKind(types[0])) ? TypedAccessKind(ArrayStorageKind(types[0]), args.Count - 1, false, call.NativeName) :
+                             call.NativeName == "arrGetArray" ? ValueKind.Array : call.NativeName == "arrGetString" ? ValueKind.String : ValueKind.Number;
+                     case "ptrAlignDown": case "ptrAlignUp":
+                         if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
+@@ -2370,7 +2377,7 @@ namespace STL.Compiler.Native
+             ValueKind expected = ForeignArgumentKind(target);
+             return source == expected || (expected == ValueKind.Number && IsSizedNumeric(source)) ||
+                 (source == ValueKind.RuntimeNumeric && target.SizedName() != null) ||
+-                (target.IsBuffer() && source == TypedArrayKind(ValueKind.uint8));
++                (target.IsBuffer() && IsByteArrayKind(source));
+         }
+ 
+         private ValueKind EmitCall(FunctionalExpression call, bool discardResult = false)
+@@ -2435,7 +2442,7 @@ namespace STL.Compiler.Native
+                     {
+                         bufferIndex = i;
+                         slots[i] = emitter.PrepareForeignBuffer(originals[i], foreign.Parameters[i] == ForeignKind.InOutBytes,
+-                            foreign.MinimumBufferLength, foreign.BufferSizeMessage, sourceKinds[i] == TypedArrayKind(ValueKind.uint8));
++                            foreign.MinimumBufferLength, foreign.BufferSizeMessage, IsByteArrayKind(sourceKinds[i]));
+                     }
+                     else
+                     {
+@@ -2460,6 +2467,7 @@ namespace STL.Compiler.Native
+                         {
+                             if (IsSizedInteger(sourceKinds[i]))
+                                 emitter.SizedIntegerToDouble(UnsignedInteger(sourceKinds[i]), false, "extern " + foreign.Alias);
++                            if (parameter.IsText()) emitter.TextToRawUtf8();
+                             slots[i] = emitter.PrepareForeignArgument(parameter, foreign.IsGdiHandleArgument(i));
+                         }
+                     }
+@@ -2495,7 +2503,7 @@ namespace STL.Compiler.Native
+                 {
+                     int result = emitter.NewSlot(); emitter.StoreSlot(result);
+                     emitter.CopyForeignBufferBack(originals[bufferIndex], slots[bufferIndex],
+-                        sourceKinds[bufferIndex] == TypedArrayKind(ValueKind.uint8));
++                        IsByteArrayKind(sourceKinds[bufferIndex]));
+                     emitter.LoadSlot(result);
+                 }
+                 return ForeignResultKind(foreign.Result);
+@@ -2975,6 +2983,7 @@ namespace STL.Compiler.Native
+ 
+         private static ValueKind IntegerArrayElement(ValueKind array)
+         {
++            array = ArrayStorageKind(array);
+             if (!IsTypedArray(array) || TypedRank(array) != 1 || !IsSizedInteger(ElementKind(array)))
+                 throw new CompilerException("Native: binary array transfer requires a rank-one typed integer array.", 0);
+             return ElementKind(array);
+@@ -3170,6 +3179,7 @@ namespace STL.Compiler.Native
+         {
+             if (EmitExpression(argument) != ValueKind.String)
+                 throw new CompilerException("Native: " + name + " requires a string.", 0);
++            emitter.TextToRawUtf8();
+             return emitter.PrepareForeignArgument(ForeignKind.Utf16);
+         }
+ 
+@@ -3408,6 +3418,7 @@ namespace STL.Compiler.Native
+             {
+                 if (EmitExpression(args[0]) != ValueKind.String)
+                     throw new CompilerException("Native: " + name + " requires a string.", 0);
++                emitter.TextToRawUtf8();
+                 int host = emitter.PrepareForeignArgument(ForeignKind.Utf16);
+                 if (name == "ipv6Endpoint")
+                 {
+@@ -3427,7 +3438,10 @@ namespace STL.Compiler.Native
+             {
+                 int first = EmitSocketWord(args[0], ValueKind.uint64, name);
+                 if (name == "ipv6Text")
++                {
+                     emitter.MachineIpv6Text(first, threadGetId, tcpImports["InetNtopW"], error);
++                    emitter.RawUtf8ToText();
++                }
+                 else if (name == "netFamily")
+                     emitter.MachineSocketFamily(first, threadGetId);
+                 else if (name == "netSetV6Only")
+@@ -3556,6 +3570,7 @@ namespace STL.Compiler.Native
+             {
+                 if (EmitExpression(args[0]) != ValueKind.String)
+                     throw new CompilerException("Native: " + name + " requires a string host name.", 0);
++                emitter.TextToRawUtf8();
+                 int host = emitter.PrepareForeignArgument(ForeignKind.Utf16);
+                 if (name == "tcpResolve4") emitter.MachineTcpResolveOne(host, threadGetId);
+                 else
+@@ -4011,7 +4026,7 @@ namespace STL.Compiler.Native
+             if (kind == ValueKind.Number) emitter.LoadInteger(8);
+             else if (IsSizedNumeric(kind))
+                 emitter.LoadInteger((ulong)(((IsSizedInteger(kind) ? IntegerBits(kind) : FloatBits(kind)) + 7) / 8));
+-            else if (kind == ValueKind.String) emitter.StringByteSize();
++            else if (kind == ValueKind.String) emitter.ArrayPayloadSize(6);
+             else if (IsTypedArray(kind))
+             {
+                 int rank = TypedRank(kind);
+@@ -4083,6 +4098,107 @@ namespace STL.Compiler.Native
+             return ValueKind.uint64;
+         }
+ 
++        private static ValueKind InferTextBuiltin(string name, int count, ValueKind? source)
++        {
++            int arity = name == "$textView" || name == "encode" || name == "textChar" ? 2 : 1;
++            if (count != arity) throw BuiltinArity(name, arity);
++            if (source.HasValue)
++            {
++                bool requiresText = name == "encode" || name == "textLength" || name == "textChar";
++                if (requiresText ? source.Value != ValueKind.String :
++                    !IsByteArrayKind(source.Value) && source.Value != ValueKind.uint8)
++                    throw new CompilerException("Native: " + name + " requires text or a rank-one uint8 array/scalar.", 0);
++            }
++            if (name == "encoding") return ValueKind.uint8;
++            if (name == "textBytes") return TypedArrayKind(ValueKind.uint8);
++            if (name == "textLength") return ValueKind.Number;
++            return ValueKind.String;
++        }
++
++        private int EmitEncodingTarget(Expression arg)
++        {
++            var literal = arg as ValueExpression;
++            var text = literal == null ? null : literal.NativeValue as StringValue;
++            if (text != null)
++            {
++                byte id = TextEncoding.Id(text.ToString());
++                if (id == 0) throw new CompilerException("Native: unknown text encoding.", 0);
++                emitter.LoadInteger(id);
++            }
++            else
++            {
++                ValueKind kind = EmitExpression(arg);
++                if (kind == ValueKind.String)
++                {
++                    emitter.TextToRawUtf8();
++                    int raw = emitter.NewSlot(); emitter.StoreSlot(raw);
++                    int result = emitter.NewSlot();
++                    var done = new X64Emitter.Label();
++                    foreach (string name in new[] { "ascii", "utf8", "utf16", "utf16le", "utf32", "utf32le", "cp1251", "cp1252", "koi8u" })
++                    {
++                        var next = new X64Emitter.Label();
++                        emitter.LoadString(name);
++                        int candidate = emitter.NewSlot(); emitter.StoreSlot(candidate);
++                        emitter.StringCompare(ConditionalExpression.Operator.Equals, raw, candidate);
++                        emitter.JumpIfFalse(next);
++                        emitter.LoadInteger(TextEncoding.Id(name)); emitter.StoreSlot(result);
++                        emitter.Jump(done);
++                        emitter.Mark(next);
++                    }
++                    emitter.RuntimeFailure("unknown text encoding name");
++                    emitter.Mark(done);
++                    return result;
++                }
++                if (kind != ValueKind.Number && !IsSizedInteger(kind))
++                    throw new CompilerException("Native: expected a text encoding name or integer ID.", 0);
++                ConvertInteger(kind, ValueKind.uint8, false, "text encoding ID");
++            }
++            int slot = emitter.NewSlot(); emitter.StoreSlot(slot); return slot;
++        }
++
++        private ValueKind EmitTextBuiltin(FunctionalExpression call)
++        {
++            string name = call.NativeName;
++            var args = call.NativeArguments;
++            InferTextBuiltin(name, args.Count, null);
++            ValueKind sourceKind = EmitExpression(args[0]);
++            ValueKind result = InferTextBuiltin(name, args.Count, sourceKind);
++            if (sourceKind == ValueKind.uint8) emitter.ByteToTextArray();
++            int source = emitter.NewSlot(); emitter.StoreSlot(source);
++            if (name == "encoding")
++            {
++                emitter.LoadTextEncoding();
++                return result;
++            }
++            if (name == "textLength" || name == "textChar")
++            {
++                emitter.TextToRawUtf8();
++                if (name == "textLength") emitter.StringLength();
++                else
++                {
++                    int raw = emitter.NewSlot(); emitter.StoreSlot(raw);
++                    RequireArrayIndex(args[1]);
++                    emitter.StringIndex(raw); emitter.RawUtf8ToText();
++                }
++                return result;
++            }
++            int id;
++            if (name == "textBytes")
++            {
++                id = emitter.NewSlot(); emitter.LoadInteger(0); emitter.StoreSlot(id);
++            }
++            else
++            {
++                id = EmitEncodingTarget(args[1]);
++                // Encoding zero is reserved for numeric arrays. The view
++                // syntax always uses a valid literal ID; encode validates it.
++            }
++            emitter.LoadSlot(source);
++            if (name == "encode") emitter.TranscodeText(id);
++            else emitter.CopyTextBytes(id);
++            return result;
++        }
++
+         private void EmitAlignmentArgument(Expression expression)
+         {
+             if (EmitRuntimeRead(expression, kind =>
+@@ -4123,6 +4239,8 @@ namespace STL.Compiler.Native
+             switch (call.NativeName)
+             {
+                 case "sizeof": return EmitSizeOf(call);
++                case "$textView": case "encode": case "encoding": case "textBytes": case "textLength": case "textChar":
++                    return EmitTextBuiltin(call);
+                 case "parallelMap":
+                     if (args.Count != 3) throw BuiltinArity(call.NativeName, 3);
+                     string mapWorker = ForeignSignature.CallbackName(args[0]);
+@@ -4157,19 +4275,23 @@ namespace STL.Compiler.Native
+                 case "sin": case "cos": case "tan": case "toNum":
+                     if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
+                     ValueKind conversionKind = EmitExpression(args[0]);
+-                    if (conversionKind == ValueKind.String) emitter.StringToNumber();
++                    if (conversionKind == ValueKind.String) { emitter.TextToRawUtf8(); emitter.StringToNumber(); }
+                     else if (!IsNumericKind(conversionKind) && !IsSizedFloat(conversionKind))
+                         throw new CompilerException("Native: a number or numeric string is required.", 0);
+                     if (call.NativeName != "toNum") emitter.MathUnary(call.NativeName);
+                     return ValueKind.Number;
+                 case "utf16Decode":
+                     if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
+-                    RequireArray(args[0]); int utf16Array = emitter.NewSlot(); emitter.StoreSlot(utf16Array);
+-                    RequireNumber(args[1]); emitter.DecodeUtf16(utf16Array);
++                    ValueKind utf16Kind = EmitExpression(args[0]);
++                    if (!IsByteArrayKind(utf16Kind) && utf16Kind != ValueKind.Array)
++                        throw new CompilerException("Native: utf16Decode requires a byte array.", 0);
++                    int utf16Array = emitter.NewSlot(); emitter.StoreSlot(utf16Array);
++                    RequireArrayIndex(args[1]); emitter.DecodeUtf16(utf16Array, IsByteArrayKind(utf16Kind));
++                    emitter.RawUtf8ToText();
+                     return ValueKind.String;
+                 case "input":
+                     if (args.Count != 0) throw BuiltinArity(call.NativeName, 0);
+-                    emitter.ReadLine();
++                    emitter.ReadLine(); emitter.RawUtf8ToText();
+                     return ValueKind.String;
+                 case "readf": case "existsFile": case "writef": case "del":
+                 case "appendText": case "copy": case "move":
+@@ -4182,7 +4304,7 @@ namespace STL.Compiler.Native
+                     int other = twoArguments ? EmitTextArgument(args[1], fileOperation == "appendText") : -1;
+                     switch (fileOperation)
+                     {
+-                        case "readf": emitter.FileRead(path); return ValueKind.String;
++                        case "readf": emitter.FileRead(path); emitter.RawUtf8ToText(); return ValueKind.String;
+                         case "existsFile": emitter.FileExists(path); break;
+                         case "writef": emitter.FileWrite(path, -1, false); break;
+                         case "appendText": emitter.FileWrite(path, other, true); break;
+@@ -4281,7 +4403,7 @@ namespace STL.Compiler.Native
+                 case "len":
+                     if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
+                     ValueKind lengthKind = EmitExpression(args[0]);
+-                    if (IsArrayKind(lengthKind)) emitter.ArrayLength();
++                    if (IsArrayKind(lengthKind) || lengthKind == ValueKind.String) emitter.ArrayLength();
+                     else
+                     {
+                         ConvertToText(lengthKind);
+@@ -4301,6 +4423,7 @@ namespace STL.Compiler.Native
+                 case "dims": case "shape":
+                     if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
+                     ValueKind shapeKind = EmitExpression(args[0]);
++                    shapeKind = ArrayStorageKind(shapeKind);
+                     if (!IsTypedArray(shapeKind)) throw new CompilerException("Native: dims/shape currently require a typed array.", 0);
+                     EmitTypedShape(TypedRank(shapeKind));
+                     return ValueKind.Array;
+@@ -4322,7 +4445,7 @@ namespace STL.Compiler.Native
+         // interpreter's function-call evaluation order.
+         private ValueKind EmitIndexedCall(IList<Expression> args, bool set, ValueKind result, string name)
+         {
+-            ValueKind arrayKind = EmitExpression(args[0]);
++            ValueKind arrayKind = ArrayStorageKind(EmitExpression(args[0]));
+             if (!IsArrayKind(arrayKind)) throw new CompilerException("Native: an array is required.", 0);
+             bool typed = IsTypedArray(arrayKind);
+             ValueKind target = typed ? TypedAccessKind(arrayKind, args.Count - (set ? 2 : 1), set, name) : result;
+@@ -4518,13 +4641,14 @@ namespace STL.Compiler.Native
+             int offset;
+             if (!assigned.Contains(name) || !variables.TryGetValue(name, out offset))
+                 throw new CompilerException("Native: variable '" + name + "' is not definitely assigned.", 0);
+-            if (!IsArrayKind(kinds[name]))
++            if (!IsArrayKind(ArrayStorageKind(kinds[name])))
+                 throw new CompilerException("Native: '" + name + "' is not an array.", 0);
+             LoadNamedValue(name, offset);
+         }
+ 
+         private void EmitArraySet(Expression index, Expression value, ValueKind arrayKind)
+         {
++            arrayKind = ArrayStorageKind(arrayKind);
+             // Save the reference before evaluating index/value; these may call functions.
+             int arraySlot = emitter.NewSlot();
+             emitter.StoreSlot(arraySlot);
+@@ -4557,7 +4681,7 @@ namespace STL.Compiler.Native
+             if (IsArrayKind(kind))
+                 throw new CompilerException("Native: direct array output is not supported; output an element or len(array).", 0);
+             if (IsSizedInteger(kind)) { emitter.WriteSizedInteger(newline, UnsignedInteger(kind)); return; }
+-            if (kind == ValueKind.Null) ConvertToText(kind);
++            if (kind == ValueKind.Null || kind == ValueKind.String) ConvertToText(kind);
+             emitter.Write(newline, kind == ValueKind.String || kind == ValueKind.Null);
+         }
+ 
+@@ -4698,11 +4822,11 @@ namespace STL.Compiler.Native
+             ValueKind kind;
+             if (name != null) return assigned.Contains(name) && kinds.TryGetValue(name, out kind) && kind == ValueKind.String;
+             var index = expression as ArrayAccesExpression;
+-            if (index != null) return kinds.TryGetValue(index.NativeVariable, out kind) && (kind == ValueKind.String || kind == ValueKind.StringArray);
++            if (index != null) return kinds.TryGetValue(index.NativeVariable, out kind) && kind == ValueKind.StringArray;
+             var binary = expression as BinaryExpression;
+             if (binary != null) return binary.NativeOperator == "+" && (IsKnownText(binary.NativeLeft) || IsKnownText(binary.NativeRight));
+             var call = expression as FunctionalExpression;
+-            return call != null && (call.NativeName == "input" || call.NativeName == "readf" || call.NativeName == "utf16Decode" || call.NativeName == "arrGetString");
++            return call != null && (call.NativeName == "input" || call.NativeName == "readf" || call.NativeName == "utf16Decode" || call.NativeName == "arrGetString" || call.NativeName == "$textView" || call.NativeName == "encode" || call.NativeName == "textChar");
+         }
+ 
+         private bool ContainsRuntimeNumeric(Expression expression)
+@@ -5513,8 +5637,8 @@ namespace STL.Compiler.Native
+                 }
+                 if (kind == ValueKind.String)
+                 {
+-                    emitter.StringIndex(arraySlot);
+-                    return ValueKind.String;
++                    emitter.ArrayGet(arraySlot, 6);
++                    return ValueKind.uint8;
+                 }
+                 if (kind == ValueKind.StringArray)
+                 {
+@@ -5536,7 +5660,7 @@ namespace STL.Compiler.Native
+                 var str = literal.NativeValue as StringValue;
+                 if (str != null)
+                 {
+-                    emitter.LoadString(str.ToString());
++                    emitter.LoadTextLiteral(str.Bytes, str.EncodingId);
+                     return ValueKind.String;
+                 }
+                 if (literal.NativeValue is NullValue)
+@@ -5593,7 +5717,7 @@ namespace STL.Compiler.Native
+                     int leftText = emitter.NewSlot(); emitter.StoreSlot(leftText);
+                     if (!EmitRuntimeRead(binary.NativeRight, ConvertToText)) ConvertToText(EmitExpression(binary.NativeRight));
+                     int rightText = emitter.NewSlot(); emitter.StoreSlot(rightText);
+-                    emitter.StringConcat(leftText, rightText);
++                    emitter.StringConcat(leftText, rightText); emitter.RawUtf8ToText();
+                     return ValueKind.String;
+                 }
+                 ValueKind left = EmitExpression(binary.NativeLeft);
+@@ -5652,13 +5776,10 @@ namespace STL.Compiler.Native
+                 int rightSlot = emitter.NewSlot();
+                 ConvertToText(right);
+                 emitter.StoreSlot(rightSlot);
+-                if (left != ValueKind.String)
+-                {
+-                    emitter.LoadSlot(temporary);
+-                    ConvertToText(left);
+-                    emitter.StoreSlot(temporary);
+-                }
+-                emitter.StringConcat(temporary, rightSlot);
++                emitter.LoadSlot(temporary);
++                ConvertToText(left);
++                emitter.StoreSlot(temporary);
++                emitter.StringConcat(temporary, rightSlot); emitter.RawUtf8ToText();
+                 return ValueKind.String;
+             }
+             var comparison = expression as ConditionalExpression;
+@@ -5713,6 +5834,7 @@ namespace STL.Compiler.Native
+                     ConvertToText(right);
+                     int rightSlot = emitter.NewSlot();
+                     emitter.StoreSlot(rightSlot);
++                    emitter.LoadSlot(temporary); ConvertToText(left); emitter.StoreSlot(temporary);
+                     emitter.StringCompare(comparison.NativeOperator, temporary, rightSlot);
+                 }
+                 else throw new CompilerException("Native: unsupported operand types for comparison.", 0);
+@@ -5755,8 +5877,8 @@ namespace STL.Compiler.Native
+         private int EmitTextArgument(Expression expression, bool allowNumber)
+         {
+             ValueKind kind = EmitExpression(expression);
+-            if (IsNumericKind(kind) && allowNumber) ConvertToText(kind);
+-            else if (kind != ValueKind.String) throw new CompilerException("Native: file operation requires a string.", 0);
++            if ((IsNumericKind(kind) && allowNumber) || kind == ValueKind.String) ConvertToText(kind);
++            else throw new CompilerException("Native: file operation requires a string.", 0);
+             int slot = emitter.NewSlot(); emitter.StoreSlot(slot); return slot;
+         }
+ 
+@@ -6007,7 +6129,8 @@ namespace STL.Compiler.Native
+ 
+         private static readonly HashSet<string> Reserved = new HashSet<string>(
+             ("extern write writeln if else while for foreach do break continue function return import struct enum public private null true false " +
+-             "sin cos tan len sizeof dims shape stringToArray arrGet arrSet arrGetString arrGetArray " +
++             "ascii utf8 utf16 utf16le utf32 utf32le cp1251 cp1252 koi8u " +
++             "sin cos tan len sizeof encode encoding textBytes textLength textChar dims shape stringToArray arrGet arrSet arrGetString arrGetArray " +
+              "readf writef move copy del " +
+              "existsFile appendText input toNum " +
+              "band bor bxor bnot bshl bshr ptrAlignDown ptrAlignUp addToArr gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep").Split(' '),
+@@ -6354,7 +6477,7 @@ namespace STL.Compiler.Native
+             }
+             if (name == "utf16Decode")
+             {
+-                if (args.Length != 2 || !(args[0] is ArrayValue) || !(args[1] is DoubleValue))
++                if (args.Length != 2 || !(args[0] is ArrayValue) || !(args[1] is DoubleValue || args[1] is SizedNumber))
+                     throw new Exception("STL utf16Decode expects a byte array and code unit count.");
+                 var array = (ArrayValue)args[0];
+                 double count = args[1].ToDouble();
+@@ -6367,8 +6490,8 @@ namespace STL.Compiler.Native
+                 var bytes = new byte[length];
+                 for (int i = 0; i < length; i++)
+                 {
+-                    var cell = array.GetValue(i) as DoubleValue;
+-                    if (cell == null) throw new Exception("STL utf16Decode requires initialized numeric cells.");
++                    var cell = array.GetValue(i);
++                    if (!(cell is DoubleValue || cell is SizedNumber)) throw new Exception("STL utf16Decode requires initialized numeric cells.");
+                     double b = cell.ToDouble();
+                     if (double.IsNaN(b) || b < 0 || b > 255 || b != Math.Truncate(b))
+                         throw new Exception("STL utf16Decode requires integers in 0..255.");
+diff --git a/STL/Compiler/Native/TextCodecBlob.cs b/STL/Compiler/Native/TextCodecBlob.cs
+new file mode 100644
+index 0000000..e2bf71b
+--- /dev/null
++++ b/STL/Compiler/Native/TextCodecBlob.cs
+@@ -0,0 +1,113 @@
++// Generated by native/runtime/generate_text_codec.py.
++// Blob SHA-256: 636b75ab181fba9f72c7412962032cbee5ecc3dd47524e3e1870eb8e4340ad8f
++using System;
++namespace STL.Compiler.Native
++{
++    internal static class TextCodecBlob
++    {
++        internal static readonly byte[] Code = Convert.FromBase64String(
++            "SY1B/0iD+AYPh4oBAABJictIhckPhH4BAACAeQgGD4V0AQAAQVdBVkFVQVRVV1ZTSIPsKA+2aQmNRf+D+AYPh+wBAABMiylJgf2A" +
++            "lpgAD4fcAQAATYXtD4Q0BQAAjUX7SInXMdtFMdJIweAIRYnOSIlEJAhmZi4PH4QAAAAAAJBBD7ZEGxBIjVMBicaD/QEPhNsBAACD" +
++            "/QIPhAIBAACD/QMPhHkCAACD/QQPhNADAABIi1wkCInASAHYSI0d3wQAAIsEg42wACj//z3//xAAD4dbAQAAgf7/BwAAD4ZPAQAA" +
++            "RInxQYP5AQ+EugEAAIP5Ag+E0QEAAIP5Aw+E+AIAAIP5BA+ELwQAAI1Z+0iNNY0EAAAxyUjB4wpIAfPrE2aQSIPBAUiB+QABAAAP" +
++            "hP8AAAA5BIt16ohMJBBIidO5AQAAAGZmLg8fhAAAAAAADx8ATTnQD4LXAAAATInAic5MKdBIOfAPgsYAAABIhf8Phc0AAABJAfJM" +
++            "OeoPggH///9Ig8QoTInQW15fXUFcQV1BXkFfww8fRAAASMfA/////8OD+H8PhmcCAACNiD7///+D+R0Ph0gDAACD4B++AQAAAEG8" +
++            "gAAAAEG/AQAAAEyJ6Ugp0Ug58XJZQY1P/0iNXAsC6y9mZi4PH4QAAAAAAGZmLg8fhAAAAAAADx+EAAAAAADB4AaD4T8JyEg52g+E" +
++            "rwIAAEiDwgFBD7ZMEw+JzoPmwECA/oB02mYuDx+EAAAAAABJx8L/////6UP///8PH0AASIkUJDHATo08F0yNZCQQQQ+2FARBiBQH" +
++            "SIPAATnIcu9IixQk6Qr///8PH4AAAAAAg/h/d7tEifFBg/kBdDFBg/kCdCtBg/kDD4Vy/v//SInTQIh0JBC5AgAAAIhkJBHprP7/" +
++            "/w8fQACD+H93g4nGQIh0JBBIidO5AQAAAOmP/v//Dx+AAAAAAInGg/h/duA9/wcAAA+GfgIAAInBQYnEicPB6QZBwewMg+M/g+E/" +
++            "RInmg8uAg8mAPf//AAAPh04BAABBg8zgiEwkEbkDAAAAiFwkEkiJ00SIZCQQ6TD+//9JOdUPhAf///9BD7ZMGxFIjVMCweEICciN" +
++            "sAAo//+B/v8DAAAPh4D9//9MiehIKdBIg/gBD4bW/v//QQ+2RBsTQQ+2VBsSweAICdCNkAAk//+B+v8DAAAPh7P+//9EiclBg/kB" +
++            "D4Sm/v//weYKSI1TBI2EMAAkAABBg/kCD4SRAAAAQYP5Aw+FVP3//w8fQACNiAAA//+Jw4hEJBLB6AjB6wrB6RKD4AOBw8DXAACB" +
++            "wdgAAAAF3AAAAIhcJBBIidOITCQRuQQAAACIRCQT6V79//9mDx9EAAA9//8AAHexicZIidPpiP7//w8fgAAAAABEiclBg/kBD4SS" +
++            "/v//QYP5Ag+EiP7//0GD+QMPhc/8///rzInBicOJxsHpBoPjP8HuDIPhP4PLgIPJgA8fRAAAwegSg+Y/iEwkErkEAAAAg8jwg86A" +
++            "iFwkE0iJ04hEJBBAiHQkEenW/P//Zg8fRAAATInpSCnRSIP5Ag+GoP3//0EPtlQbEUEPtkwbEsHiCMHhEAnKCcJBD7ZEGxPB4BgJ" +
++            "0EiNUwSNsAAo///pCvz//0Q54A+CZ/3//42IACj//4H5/wcAAA+GVf3//z3//xAAD4dK/f//RInJQYP5AQ+F+/v//+k4/f//Dx+E" +
++            "AAAAAACNiCD///+D+Q92bS3wAAAAg/gED4cX/f//ifBBvAAAAQC+AwAAAEG/AwAAAIPgB+mY/P//Dx9AAGaJRCQQwegQSInTiEQk" +
++            "EsZEJBMA6f/7//8PH4AAAAAAwegGg+Y/SInTg8jAg86AiEQkEECIdCQR6dv7//8PHwCD4A9BvwIAAAC+AgAAAEG8AAgAAOk7/P//" +
++            "RTHS6eb7//8PH4AAAAAAAAAAAAEAAAACAAAAAwAAAAQAAAAFAAAABgAAAAcAAAAIAAAACQAAAAoAAAALAAAADAAAAA0AAAAOAAAA" +
++            "DwAAABAAAAARAAAAEgAAABMAAAAUAAAAFQAAABYAAAAXAAAAGAAAABkAAAAaAAAAGwAAABwAAAAdAAAAHgAAAB8AAAAgAAAAIQAA" +
++            "ACIAAAAjAAAAJAAAACUAAAAmAAAAJwAAACgAAAApAAAAKgAAACsAAAAsAAAALQAAAC4AAAAvAAAAMAAAADEAAAAyAAAAMwAAADQA" +
++            "AAA1AAAANgAAADcAAAA4AAAAOQAAADoAAAA7AAAAPAAAAD0AAAA+AAAAPwAAAEAAAABBAAAAQgAAAEMAAABEAAAARQAAAEYAAABH" +
++            "AAAASAAAAEkAAABKAAAASwAAAEwAAABNAAAATgAAAE8AAABQAAAAUQAAAFIAAABTAAAAVAAAAFUAAABWAAAAVwAAAFgAAABZAAAA" +
++            "WgAAAFsAAABcAAAAXQAAAF4AAABfAAAAYAAAAGEAAABiAAAAYwAAAGQAAABlAAAAZgAAAGcAAABoAAAAaQAAAGoAAABrAAAAbAAA" +
++            "AG0AAABuAAAAbwAAAHAAAABxAAAAcgAAAHMAAAB0AAAAdQAAAHYAAAB3AAAAeAAAAHkAAAB6AAAAewAAAHwAAAB9AAAAfgAAAH8A" +
++            "AAACBAAAAwQAABogAABTBAAAHiAAACYgAAAgIAAAISAAAKwgAAAwIAAACQQAADkgAAAKBAAADAQAAAsEAAAPBAAAUgQAABggAAAZ" +
++            "IAAAHCAAAB0gAAAiIAAAEyAAABQgAAD/////IiEAAFkEAAA6IAAAWgQAAFwEAABbBAAAXwQAAKAAAAAOBAAAXgQAAAgEAACkAAAA" +
++            "kAQAAKYAAACnAAAAAQQAAKkAAAAEBAAAqwAAAKwAAACtAAAArgAAAAcEAACwAAAAsQAAAAYEAABWBAAAkQQAALUAAAC2AAAAtwAA" +
++            "AFEEAAAWIQAAVAQAALsAAABYBAAABQQAAFUEAABXBAAAEAQAABEEAAASBAAAEwQAABQEAAAVBAAAFgQAABcEAAAYBAAAGQQAABoE" +
++            "AAAbBAAAHAQAAB0EAAAeBAAAHwQAACAEAAAhBAAAIgQAACMEAAAkBAAAJQQAACYEAAAnBAAAKAQAACkEAAAqBAAAKwQAACwEAAAt" +
++            "BAAALgQAAC8EAAAwBAAAMQQAADIEAAAzBAAANAQAADUEAAA2BAAANwQAADgEAAA5BAAAOgQAADsEAAA8BAAAPQQAAD4EAAA/BAAA" +
++            "QAQAAEEEAABCBAAAQwQAAEQEAABFBAAARgQAAEcEAABIBAAASQQAAEoEAABLBAAATAQAAE0EAABOBAAATwQAAAAAAAABAAAAAgAA" +
++            "AAMAAAAEAAAABQAAAAYAAAAHAAAACAAAAAkAAAAKAAAACwAAAAwAAAANAAAADgAAAA8AAAAQAAAAEQAAABIAAAATAAAAFAAAABUA" +
++            "AAAWAAAAFwAAABgAAAAZAAAAGgAAABsAAAAcAAAAHQAAAB4AAAAfAAAAIAAAACEAAAAiAAAAIwAAACQAAAAlAAAAJgAAACcAAAAo" +
++            "AAAAKQAAACoAAAArAAAALAAAAC0AAAAuAAAALwAAADAAAAAxAAAAMgAAADMAAAA0AAAANQAAADYAAAA3AAAAOAAAADkAAAA6AAAA" +
++            "OwAAADwAAAA9AAAAPgAAAD8AAABAAAAAQQAAAEIAAABDAAAARAAAAEUAAABGAAAARwAAAEgAAABJAAAASgAAAEsAAABMAAAATQAA" +
++            "AE4AAABPAAAAUAAAAFEAAABSAAAAUwAAAFQAAABVAAAAVgAAAFcAAABYAAAAWQAAAFoAAABbAAAAXAAAAF0AAABeAAAAXwAAAGAA" +
++            "AABhAAAAYgAAAGMAAABkAAAAZQAAAGYAAABnAAAAaAAAAGkAAABqAAAAawAAAGwAAABtAAAAbgAAAG8AAABwAAAAcQAAAHIAAABz" +
++            "AAAAdAAAAHUAAAB2AAAAdwAAAHgAAAB5AAAAegAAAHsAAAB8AAAAfQAAAH4AAAB/AAAArCAAAP////8aIAAAkgEAAB4gAAAmIAAA" +
++            "ICAAACEgAADGAgAAMCAAAGABAAA5IAAAUgEAAP////99AQAA//////////8YIAAAGSAAABwgAAAdIAAAIiAAABMgAAAUIAAA3AIA" +
++            "ACIhAABhAQAAOiAAAFMBAAD/////fgEAAHgBAACgAAAAoQAAAKIAAACjAAAApAAAAKUAAACmAAAApwAAAKgAAACpAAAAqgAAAKsA" +
++            "AACsAAAArQAAAK4AAACvAAAAsAAAALEAAACyAAAAswAAALQAAAC1AAAAtgAAALcAAAC4AAAAuQAAALoAAAC7AAAAvAAAAL0AAAC+" +
++            "AAAAvwAAAMAAAADBAAAAwgAAAMMAAADEAAAAxQAAAMYAAADHAAAAyAAAAMkAAADKAAAAywAAAMwAAADNAAAAzgAAAM8AAADQAAAA" +
++            "0QAAANIAAADTAAAA1AAAANUAAADWAAAA1wAAANgAAADZAAAA2gAAANsAAADcAAAA3QAAAN4AAADfAAAA4AAAAOEAAADiAAAA4wAA" +
++            "AOQAAADlAAAA5gAAAOcAAADoAAAA6QAAAOoAAADrAAAA7AAAAO0AAADuAAAA7wAAAPAAAADxAAAA8gAAAPMAAAD0AAAA9QAAAPYA" +
++            "AAD3AAAA+AAAAPkAAAD6AAAA+wAAAPwAAAD9AAAA/gAAAP8AAAAAAAAAAQAAAAIAAAADAAAABAAAAAUAAAAGAAAABwAAAAgAAAAJ" +
++            "AAAACgAAAAsAAAAMAAAADQAAAA4AAAAPAAAAEAAAABEAAAASAAAAEwAAABQAAAAVAAAAFgAAABcAAAAYAAAAGQAAABoAAAAbAAAA" +
++            "HAAAAB0AAAAeAAAAHwAAACAAAAAhAAAAIgAAACMAAAAkAAAAJQAAACYAAAAnAAAAKAAAACkAAAAqAAAAKwAAACwAAAAtAAAALgAA" +
++            "AC8AAAAwAAAAMQAAADIAAAAzAAAANAAAADUAAAA2AAAANwAAADgAAAA5AAAAOgAAADsAAAA8AAAAPQAAAD4AAAA/AAAAQAAAAEEA" +
++            "AABCAAAAQwAAAEQAAABFAAAARgAAAEcAAABIAAAASQAAAEoAAABLAAAATAAAAE0AAABOAAAATwAAAFAAAABRAAAAUgAAAFMAAABU" +
++            "AAAAVQAAAFYAAABXAAAAWAAAAFkAAABaAAAAWwAAAFwAAABdAAAAXgAAAF8AAABgAAAAYQAAAGIAAABjAAAAZAAAAGUAAABmAAAA" +
++            "ZwAAAGgAAABpAAAAagAAAGsAAABsAAAAbQAAAG4AAABvAAAAcAAAAHEAAAByAAAAcwAAAHQAAAB1AAAAdgAAAHcAAAB4AAAAeQAA" +
++            "AHoAAAB7AAAAfAAAAH0AAAB+AAAAfwAAAAAlAAACJQAADCUAABAlAAAUJQAAGCUAABwlAAAkJQAALCUAADQlAAA8JQAAgCUAAIQl" +
++            "AACIJQAAjCUAAJAlAACRJQAAkiUAAJMlAAAgIwAAoCUAABkiAAAaIgAASCIAAGQiAABlIgAAoAAAACEjAACwAAAAsgAAALcAAAD3" +
++            "AAAAUCUAAFElAABSJQAAUQQAAFQEAABUJQAAVgQAAFcEAABXJQAAWCUAAFklAABaJQAAWyUAAJEEAABdJQAAXiUAAF8lAABgJQAA" +
++            "YSUAAAEEAAAEBAAAYyUAAAYEAAAHBAAAZiUAAGclAABoJQAAaSUAAGolAACQBAAAbCUAAKkAAABOBAAAMAQAADEEAABGBAAANAQA" +
++            "ADUEAABEBAAAMwQAAEUEAAA4BAAAOQQAADoEAAA7BAAAPAQAAD0EAAA+BAAAPwQAAE8EAABABAAAQQQAAEIEAABDBAAANgQAADIE" +
++            "AABMBAAASwQAADcEAABIBAAATQQAAEkEAABHBAAASgQAAC4EAAAQBAAAEQQAACYEAAAUBAAAFQQAACQEAAATBAAAJQQAABgEAAAZ" +
++            "BAAAGgQAABsEAAAcBAAAHQQAAB4EAAAfBAAALwQAACAEAAAhBAAAIgQAACMEAAAWBAAAEgQAACwEAAArBAAAFwQAACgEAAAtBAAA" +
++            "KQQAACcEAAAqBAAA");
++        internal static readonly byte[] Tables = Convert.FromBase64String(
++            "AAAAAAEAAAACAAAAAwAAAAQAAAAFAAAABgAAAAcAAAAIAAAACQAAAAoAAAALAAAADAAAAA0AAAAOAAAADwAAABAAAAARAAAAEgAA" +
++            "ABMAAAAUAAAAFQAAABYAAAAXAAAAGAAAABkAAAAaAAAAGwAAABwAAAAdAAAAHgAAAB8AAAAgAAAAIQAAACIAAAAjAAAAJAAAACUA" +
++            "AAAmAAAAJwAAACgAAAApAAAAKgAAACsAAAAsAAAALQAAAC4AAAAvAAAAMAAAADEAAAAyAAAAMwAAADQAAAA1AAAANgAAADcAAAA4" +
++            "AAAAOQAAADoAAAA7AAAAPAAAAD0AAAA+AAAAPwAAAEAAAABBAAAAQgAAAEMAAABEAAAARQAAAEYAAABHAAAASAAAAEkAAABKAAAA" +
++            "SwAAAEwAAABNAAAATgAAAE8AAABQAAAAUQAAAFIAAABTAAAAVAAAAFUAAABWAAAAVwAAAFgAAABZAAAAWgAAAFsAAABcAAAAXQAA" +
++            "AF4AAABfAAAAYAAAAGEAAABiAAAAYwAAAGQAAABlAAAAZgAAAGcAAABoAAAAaQAAAGoAAABrAAAAbAAAAG0AAABuAAAAbwAAAHAA" +
++            "AABxAAAAcgAAAHMAAAB0AAAAdQAAAHYAAAB3AAAAeAAAAHkAAAB6AAAAewAAAHwAAAB9AAAAfgAAAH8AAAACBAAAAwQAABogAABT" +
++            "BAAAHiAAACYgAAAgIAAAISAAAKwgAAAwIAAACQQAADkgAAAKBAAADAQAAAsEAAAPBAAAUgQAABggAAAZIAAAHCAAAB0gAAAiIAAA" +
++            "EyAAABQgAAD/////IiEAAFkEAAA6IAAAWgQAAFwEAABbBAAAXwQAAKAAAAAOBAAAXgQAAAgEAACkAAAAkAQAAKYAAACnAAAAAQQA" +
++            "AKkAAAAEBAAAqwAAAKwAAACtAAAArgAAAAcEAACwAAAAsQAAAAYEAABWBAAAkQQAALUAAAC2AAAAtwAAAFEEAAAWIQAAVAQAALsA" +
++            "AABYBAAABQQAAFUEAABXBAAAEAQAABEEAAASBAAAEwQAABQEAAAVBAAAFgQAABcEAAAYBAAAGQQAABoEAAAbBAAAHAQAAB0EAAAe" +
++            "BAAAHwQAACAEAAAhBAAAIgQAACMEAAAkBAAAJQQAACYEAAAnBAAAKAQAACkEAAAqBAAAKwQAACwEAAAtBAAALgQAAC8EAAAwBAAA" +
++            "MQQAADIEAAAzBAAANAQAADUEAAA2BAAANwQAADgEAAA5BAAAOgQAADsEAAA8BAAAPQQAAD4EAAA/BAAAQAQAAEEEAABCBAAAQwQA" +
++            "AEQEAABFBAAARgQAAEcEAABIBAAASQQAAEoEAABLBAAATAQAAE0EAABOBAAATwQAAAAAAAABAAAAAgAAAAMAAAAEAAAABQAAAAYA" +
++            "AAAHAAAACAAAAAkAAAAKAAAACwAAAAwAAAANAAAADgAAAA8AAAAQAAAAEQAAABIAAAATAAAAFAAAABUAAAAWAAAAFwAAABgAAAAZ" +
++            "AAAAGgAAABsAAAAcAAAAHQAAAB4AAAAfAAAAIAAAACEAAAAiAAAAIwAAACQAAAAlAAAAJgAAACcAAAAoAAAAKQAAACoAAAArAAAA" +
++            "LAAAAC0AAAAuAAAALwAAADAAAAAxAAAAMgAAADMAAAA0AAAANQAAADYAAAA3AAAAOAAAADkAAAA6AAAAOwAAADwAAAA9AAAAPgAA" +
++            "AD8AAABAAAAAQQAAAEIAAABDAAAARAAAAEUAAABGAAAARwAAAEgAAABJAAAASgAAAEsAAABMAAAATQAAAE4AAABPAAAAUAAAAFEA" +
++            "AABSAAAAUwAAAFQAAABVAAAAVgAAAFcAAABYAAAAWQAAAFoAAABbAAAAXAAAAF0AAABeAAAAXwAAAGAAAABhAAAAYgAAAGMAAABk" +
++            "AAAAZQAAAGYAAABnAAAAaAAAAGkAAABqAAAAawAAAGwAAABtAAAAbgAAAG8AAABwAAAAcQAAAHIAAABzAAAAdAAAAHUAAAB2AAAA" +
++            "dwAAAHgAAAB5AAAAegAAAHsAAAB8AAAAfQAAAH4AAAB/AAAArCAAAP////8aIAAAkgEAAB4gAAAmIAAAICAAACEgAADGAgAAMCAA" +
++            "AGABAAA5IAAAUgEAAP////99AQAA//////////8YIAAAGSAAABwgAAAdIAAAIiAAABMgAAAUIAAA3AIAACIhAABhAQAAOiAAAFMB" +
++            "AAD/////fgEAAHgBAACgAAAAoQAAAKIAAACjAAAApAAAAKUAAACmAAAApwAAAKgAAACpAAAAqgAAAKsAAACsAAAArQAAAK4AAACv" +
++            "AAAAsAAAALEAAACyAAAAswAAALQAAAC1AAAAtgAAALcAAAC4AAAAuQAAALoAAAC7AAAAvAAAAL0AAAC+AAAAvwAAAMAAAADBAAAA" +
++            "wgAAAMMAAADEAAAAxQAAAMYAAADHAAAAyAAAAMkAAADKAAAAywAAAMwAAADNAAAAzgAAAM8AAADQAAAA0QAAANIAAADTAAAA1AAA" +
++            "ANUAAADWAAAA1wAAANgAAADZAAAA2gAAANsAAADcAAAA3QAAAN4AAADfAAAA4AAAAOEAAADiAAAA4wAAAOQAAADlAAAA5gAAAOcA" +
++            "AADoAAAA6QAAAOoAAADrAAAA7AAAAO0AAADuAAAA7wAAAPAAAADxAAAA8gAAAPMAAAD0AAAA9QAAAPYAAAD3AAAA+AAAAPkAAAD6" +
++            "AAAA+wAAAPwAAAD9AAAA/gAAAP8AAAAAAAAAAQAAAAIAAAADAAAABAAAAAUAAAAGAAAABwAAAAgAAAAJAAAACgAAAAsAAAAMAAAA" +
++            "DQAAAA4AAAAPAAAAEAAAABEAAAASAAAAEwAAABQAAAAVAAAAFgAAABcAAAAYAAAAGQAAABoAAAAbAAAAHAAAAB0AAAAeAAAAHwAA" +
++            "ACAAAAAhAAAAIgAAACMAAAAkAAAAJQAAACYAAAAnAAAAKAAAACkAAAAqAAAAKwAAACwAAAAtAAAALgAAAC8AAAAwAAAAMQAAADIA" +
++            "AAAzAAAANAAAADUAAAA2AAAANwAAADgAAAA5AAAAOgAAADsAAAA8AAAAPQAAAD4AAAA/AAAAQAAAAEEAAABCAAAAQwAAAEQAAABF" +
++            "AAAARgAAAEcAAABIAAAASQAAAEoAAABLAAAATAAAAE0AAABOAAAATwAAAFAAAABRAAAAUgAAAFMAAABUAAAAVQAAAFYAAABXAAAA" +
++            "WAAAAFkAAABaAAAAWwAAAFwAAABdAAAAXgAAAF8AAABgAAAAYQAAAGIAAABjAAAAZAAAAGUAAABmAAAAZwAAAGgAAABpAAAAagAA" +
++            "AGsAAABsAAAAbQAAAG4AAABvAAAAcAAAAHEAAAByAAAAcwAAAHQAAAB1AAAAdgAAAHcAAAB4AAAAeQAAAHoAAAB7AAAAfAAAAH0A" +
++            "AAB+AAAAfwAAAAAlAAACJQAADCUAABAlAAAUJQAAGCUAABwlAAAkJQAALCUAADQlAAA8JQAAgCUAAIQlAACIJQAAjCUAAJAlAACR" +
++            "JQAAkiUAAJMlAAAgIwAAoCUAABkiAAAaIgAASCIAAGQiAABlIgAAoAAAACEjAACwAAAAsgAAALcAAAD3AAAAUCUAAFElAABSJQAA" +
++            "UQQAAFQEAABUJQAAVgQAAFcEAABXJQAAWCUAAFklAABaJQAAWyUAAJEEAABdJQAAXiUAAF8lAABgJQAAYSUAAAEEAAAEBAAAYyUA" +
++            "AAYEAAAHBAAAZiUAAGclAABoJQAAaSUAAGolAACQBAAAbCUAAKkAAABOBAAAMAQAADEEAABGBAAANAQAADUEAABEBAAAMwQAAEUE" +
++            "AAA4BAAAOQQAADoEAAA7BAAAPAQAAD0EAAA+BAAAPwQAAE8EAABABAAAQQQAAEIEAABDBAAANgQAADIEAABMBAAASwQAADcEAABI" +
++            "BAAATQQAAEkEAABHBAAASgQAAC4EAAAQBAAAEQQAACYEAAAUBAAAFQQAACQEAAATBAAAJQQAABgEAAAZBAAAGgQAABsEAAAcBAAA" +
++            "HQQAAB4EAAAfBAAALwQAACAEAAAhBAAAIgQAACMEAAAWBAAAEgQAACwEAAArBAAAFwQAACgEAAAtBAAAKQQAACcEAAAqBAAA");
++    }
++}
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 4f0d44a..b624c47 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -2127,7 +2127,7 @@ namespace STL.Compiler.Native
+             if (packedByte)
+             {
+                 Emit(0x83, 0x7A, 0xFC, 0x04); RuntimeCheck(0x84, "extern buffer storage mismatch");
+-                Emit(0x48, 0x83, 0x7A, 0x08, 0x06); RuntimeCheck(0x84, "extern packed byte buffer requires uint8");
++                Emit(0x80, 0x7A, 0x08, 0x06); RuntimeCheck(0x84, "extern packed byte buffer requires uint8");
+             }
+             Emit(0x48, 0x8B, 0x0A); // mov rcx,[rdx] (length)
+             Emit(0x48, 0x83, 0xF9, 0x01); RuntimeCheck(0x83, "extern byte buffer size out of range (1..1048576)");
+@@ -2181,7 +2181,7 @@ namespace STL.Compiler.Native
+ 
+         // Decode exactly count UTF-16LE code units from an initialized byte
+         // array. The destination is GC rooted and NUL-terminated by calloc.
+-        public void DecodeUtf16(int arraySlot)
++        public void DecodeUtf16(int arraySlot, bool packedByte = false)
+         {
+             int units = PrepareForeignArgument(ForeignKind.I64);
+             var empty = new Label(); var done = new Label();
+@@ -2192,7 +2192,7 @@ namespace STL.Compiler.Native
+             LoadPointerRdx(arraySlot);
+             Emit(0x48, 0x8B, 0x0A, 0x48, 0xD1, 0xE9);
+             Emit(0x49, 0x39, 0xC8); RuntimeCheck(0x86, "utf16Decode count exceeds array length");
+-            int source = PrepareForeignBuffer(arraySlot, true, 1, "");
++            int source = PrepareForeignBuffer(arraySlot, true, 1, "", packedByte);
+             LoadPointerRcx(units);
+             Emit(0x48, 0x8D, 0x0C, 0x49); // lea rcx,[rcx+rcx*2]
+             int capacity = NewSlot();
+@@ -5386,7 +5386,7 @@ namespace STL.Compiler.Native
+             LoadPointerRcx(array);
+             CheckRcxNonzero("binary array: null array");
+             Emit(0x83, 0x79, 0xFC, 0x04); RuntimeCheck(0x84, "binary array: packed storage required");
+-            Emit(0x48, 0x83, 0x79, 0x08, (byte)tag);
++            Emit(0x80, 0x79, 0x08, (byte)tag);
+             RuntimeCheck(0x84, "binary array: element type mismatch");
+             Emit(0x48, 0x8B, 0x01); // mov rax,[rcx] (element count)
+             PackedIntegerBytes(tag);
+@@ -5404,7 +5404,7 @@ namespace STL.Compiler.Native
+             RuntimeCheck(0x84, "sizeof: array storage kind mismatch");
+             if (tag != 0)
+             {
+-                Emit(0x48, 0x83, 0x79, 0x08, (byte)tag);
++                Emit(0x80, 0x79, 0x08, (byte)tag);
+                 RuntimeCheck(0x84, "sizeof: array element type mismatch");
+             }
+             Emit(0x48, 0x8B, 0x01); // element count
+@@ -5427,6 +5427,147 @@ namespace STL.Compiler.Native
+             RaxToValue();
+         }
+ 
++        // All language-level text uses the ordinary packed uint8 payload:
++        // [uint64 length][tag=6, encoding ID, six reserved bytes][bytes...].
++        // Raw UTF-8 NUL-terminated buffers remain internal ABI temporaries only.
++        private readonly Label textCodec = new Label();
++        private bool textCodecUsed;
++
++        private void SetTextEncoding(int array, int id)
++        {
++            LoadSlot(id); ValueToRax();
++            CompareRaxConstant(7); RuntimeCheck(0x86, "unknown text encoding ID");
++            LoadPointerRcx(array);
++            Emit(0x88, 0x41, 0x09); // mov byte [rcx+9],al
++            LoadSlot(array);
++        }
++
++        public void LoadTextEncoding()
++        {
++            int array = NewSlot(); StoreSlot(array);
++            ArrayPayloadSize(6); // validate the packed representation
++            LoadPointerRcx(array);
++            Emit(0x0F, 0xB6, 0x41, 0x09); RaxToValue();
++        }
++
++        public void LoadTextLiteral(byte[] bytes, byte encoding)
++        {
++            if (bytes.Length > 10000000)
++                throw new CompilerException("Native: text literal exceeds 10000000 bytes.", 0);
++            int source = ReserveData(bytes, 1);
++            LoadNumber(bytes.Length); NewArray(6);
++            int array = NewSlot(); StoreSlot(array);
++            if (bytes.Length != 0)
++            {
++                LoadPointerRcx(array); Emit(0x48, 0x83, 0xC1, 0x10);
++                Emit(0x48, 0x8D, 0x15); DataReference(source);
++                Emit(0x41, 0xB8); Int32(bytes.Length);
++                CallImport(PeWriter.MemcpyIat);
++            }
++            int id = NewSlot(); LoadInteger(encoding); StoreSlot(id);
++            SetTextEncoding(array, id);
++        }
++
++        // XMM0 is a raw uint8 (ABI word); make a one-byte packed array.
++        public void ByteToTextArray()
++        {
++            int value = NewSlot(); StoreSlot(value);
++            LoadNumber(1); NewArray(6); int array = NewSlot(); StoreSlot(array);
++            int index = NewSlot(); LoadNumber(0); StoreSlot(index);
++            ArraySet(array, index, value, 6);
++            LoadSlot(array);
++        }
++
++        // Copy bytes, not characters; never change the source object's encoding.
++        public void CopyTextBytes(int id)
++        {
++            int source = NewSlot(); StoreSlot(source);
++            ArrayPayloadSize(6); int length = NewSlot(); StoreSlot(length);
++            ValueToRax(); RaxToNumber(); NewArray(6);
++            int array = NewSlot(); StoreSlot(array);
++            LoadPointerRcx(array); Emit(0x48, 0x83, 0xC1, 0x10);
++            LoadPointerRdx(source); Emit(0x48, 0x83, 0xC2, 0x10);
++            LoadR8(length); CallImport(PeWriter.MemcpyIat);
++            SetTextEncoding(array, id);
++        }
++
++        // Copy from a legacy internal C string to the public packed representation.
++        public void RawUtf8ToText()
++        {
++            int raw = NewSlot(); StoreSlot(raw);
++            LoadPointerRcx(raw); CallImport(PeWriter.StrlenIat);
++            CompareRaxConstant(10000000); RuntimeCheck(0x86, "text exceeds 10000000 bytes");
++            int length = SaveRax();
++            RaxToNumber(); NewArray(6);
++            int array = NewSlot(); StoreSlot(array);
++            LoadPointerRcx(array); Emit(0x48, 0x83, 0xC1, 0x10);
++            LoadPointerRdx(raw); LoadR8(length); CallImport(PeWriter.MemcpyIat);
++            int id = NewSlot(); LoadInteger(2); StoreSlot(id);
++            SetTextEncoding(array, id);
++        }
++
++        // Freestanding codec uses the Win64 ABI: source object, destination
++        // bytes (or NULL for measuring), capacity, and output encoding ID.
++        private void TextCodecCall(int source, int destination, bool packedDestination, int capacity, int id)
++        {
++            textCodecUsed = true;
++            LoadPointerRcx(source);
++            if (destination < 0) Emit(0x31, 0xD2);
++            else
++            {
++                LoadPointerRdx(destination);
++                if (packedDestination) Emit(0x48, 0x83, 0xC2, 0x10);
++            }
++            LoadR8(capacity); LoadR9(id);
++            CallRaw(textCodec);
++            CompareRaxConstant(ulong.MaxValue);
++            RuntimeCheck(0x85, "invalid text or unrepresentable character in encoding");
++        }
++
++        private int MeasureText(int source, int id)
++        {
++            LoadSlot(source); ArrayPayloadSize(6); // checked input object
++            int limit = NewSlot(); LoadInteger(40000000); StoreSlot(limit);
++            TextCodecCall(source, -1, false, limit, id);
++            return SaveRax();
++        }
++
++        // Convert between encodings, returning a new packed text array.
++        public void TranscodeText(int id)
++        {
++            int source = NewSlot(); StoreSlot(source);
++            int length = MeasureText(source, id);
++            LoadSlot(length); ValueToRax(); RaxToNumber(); NewArray(6);
++            int array = NewSlot(); StoreSlot(array);
++            TextCodecCall(source, array, true, length, id);
++            CheckRaxEqualsSlot(length, "text conversion length changed");
++            SetTextEncoding(array, id);
++        }
++
++        // Adapt a public text array to existing UTF-8 CRT/WinAPI internals.
++        public void TextToRawUtf8()
++        {
++            int source = NewSlot(); StoreSlot(source);
++            int id = NewSlot(); LoadInteger(2); StoreSlot(id);
++            int length = MeasureText(source, id);
++            LoadSlot(length); ValueToRax();
++            Emit(0x48, 0x8D, 0x48, 0x01); // allocation adds trailing NUL
++            AllocateString(); int raw = SaveRax();
++            TextCodecCall(source, raw, false, length, id);
++            CheckRaxEqualsSlot(length, "text conversion length changed");
++            LoadPointerRcx(raw); CallImport(PeWriter.StrlenIat);
++            CheckRaxEqualsSlot(length, "embedded NUL cannot be passed to a C text API");
++            LoadSlot(raw);
++        }
++
++        private void EmitTextCodecRuntime()
++        {
++            if (!textCodecUsed) return;
++            while (code.Count % 16 != 0) Emit(0x90);
++            Mark(textCodec);
++            Emit(TextCodecBlob.Code);
++        }
++
+         private void CheckPackedCapacity(int bytes, int capacity)
+         {
+             LoadSlot(bytes); ValueToRax();
+@@ -5580,7 +5721,7 @@ namespace STL.Compiler.Native
+                 Emit(0x48, 0x8D, 0x44, 0x02, 0x08); // lea rax,[rdx+rax+8]
+                 return;
+             }
+-            Emit(0x48, 0x83, 0x7A, 0x08, (byte)tag); // shared element tag
++            Emit(0x80, 0x7A, 0x08, (byte)tag); // shared element tag (next byte = encoding)
+             RuntimeCheck(0x84, "packed array element type mismatch");
+             int width = PackedWidth(tag);
+             if (width == 0)
+@@ -5908,6 +6049,7 @@ namespace STL.Compiler.Native
+             EmitAllocator();
+             EmitCollector();
+             EmitUtf8Converter();
++            EmitTextCodecRuntime();
+             if (rawTracker >= 0) EmitRawTracker();
+         }
+ 
+@@ -6751,7 +6893,7 @@ namespace STL.Compiler.Native
+             LoadSlot(length);
+             Compare(ConditionalExpression.Operator.LT, index);
+             JumpIfFalse(done);
+-            LoadSlot(index); StringIndex(text); StoreSlot(character);
++            LoadSlot(index); StringIndex(text); RawUtf8ToText(); StoreSlot(character);
+             ArraySet(array, index, character, 2);
+             LoadSlot(index); BinaryConstant("+", 1); StoreSlot(index);
+             Jump(loop);
+diff --git a/STL/Expressions/ExplicitTypeExpression.cs b/STL/Expressions/ExplicitTypeExpression.cs
+index f515e84..b86a6d7 100644
+--- a/STL/Expressions/ExplicitTypeExpression.cs
++++ b/STL/Expressions/ExplicitTypeExpression.cs
+@@ -233,8 +233,10 @@ namespace STL.LIb
+         internal static bool AllowsTypeChange(STL.Expressions.Expression expression)
+         {
+             var literal = expression as STL.Expressions.ValueExpression;
++            var call = expression as STL.Expressions.FunctionalExpression;
+             return expression is STL.Expressions.ExplicitTypeExpression ||
+-                (literal != null && literal.NativeValue is StringValue);
++                (literal != null && literal.NativeValue is StringValue) ||
++                (call != null && (call.NativeName == "$textView" || call.NativeName == "encode" || call.NativeName == "textBytes"));
+         }
+         internal static Value Assign(string name, Value previous, Value next, bool explicitChange)
+         {
+diff --git a/STL/Expressions/ValueExpression.cs b/STL/Expressions/ValueExpression.cs
+index 12b716b..8390b1a 100644
+--- a/STL/Expressions/ValueExpression.cs
++++ b/STL/Expressions/ValueExpression.cs
+@@ -32,6 +32,8 @@ namespace STL.Expressions
+ 
+         public Value Eval()
+         {
++            var text = value as StringValue;
++            if (text != null) return new StringValue(text.Bytes, text.EncodingId);
+             return booleanLiteral.HasValue ? SizedTypes.Boolean(booleanLiteral.Value) : value;
+         }
+     }
+diff --git a/STL/LIb/ArrayValue.cs b/STL/LIb/ArrayValue.cs
+index f923979..71dc7c7 100644
+--- a/STL/LIb/ArrayValue.cs
++++ b/STL/LIb/ArrayValue.cs
+@@ -38,7 +38,7 @@ namespace STL.LIb
+             return array;
+         }
+ 
+-        private ArrayValue(int size, string kind, int rank)
++        protected ArrayValue(int size, string kind, int rank)
+         {
+             elementKind = kind;
+             nestedRank = rank;
+@@ -104,8 +104,7 @@ namespace STL.LIb
+                 throw new System.ArgumentNullException(nameof(array));
+             elementKind = array.elementKind;
+             nestedRank = array.nestedRank;
+-            elements = new Value[array.elements.Length];
+-            array.elements.CopyTo(elements, 0);
++            elements = array.ToValues();
+         }
+ 
+         public ArrayValue(string text)
+@@ -114,25 +113,25 @@ namespace STL.LIb
+             for(int i = 0; i < text.Length; i++)
+                 elements[i] = new StringValue(text[i].ToString());
+         }
+-        public int Length()
++        public virtual int Length()
+         {
+             return elements.Length;
+         }
+ 
+-        public Value[] ToValues()
++        public virtual Value[] ToValues()
+         {
+             Value[] copy = new Value[elements.Length];
+             elements.CopyTo(copy, 0);
+             return copy;
+         }
+ 
+-        public Value GetValue(int index)
++        public virtual Value GetValue(int index)
+         {
+             EnsureIndex(index);
+             return elements[index];
+         }
+ 
+-        public void Set(int index, Value value)
++        public virtual void Set(int index, Value value)
+         {
+             EnsureIndex(index);
+             elements[index] = CheckElement(value);
+@@ -172,7 +171,7 @@ namespace STL.LIb
+             current.Set(indices[indices.Length - 1], value);
+         }
+ 
+-        public ArrayValue Append(Value value)
++        public virtual ArrayValue Append(Value value)
+         {
+             if (nestedRank != 0) throw SizedTypes.Error("A dimensioned typed array has fixed lengths.");
+             Value[] next = new Value[elements.Length + 1];
+@@ -226,42 +225,42 @@ namespace STL.LIb
+             }
+             return stringBuilder.ToString();
+         }
+-        public bool ToBool()
++        public virtual bool ToBool()
+         {
+             throw new System.NotImplementedException();
+         }
+ 
+-        public byte ToByte()
++        public virtual byte ToByte()
+         {
+             throw new System.NotImplementedException();
+         }
+ 
+-        public double ToDouble()
++        public virtual double ToDouble()
+         {
+             throw new System.NotImplementedException();
+         }
+ 
+-        public int ToInt()
++        public virtual int ToInt()
+         {
+             throw new System.NotImplementedException();
+         }
+ 
+-        public long ToLong()
++        public virtual long ToLong()
+         {
+             throw new System.NotImplementedException();
+         }
+ 
+-        public short ToShort()
++        public virtual short ToShort()
+         {
+             throw new System.NotImplementedException();
+         }
+ 
+-        public ArrayValue ToArray()
++        public virtual ArrayValue ToArray()
+         {
+             return this;
+         }
+ 
+-        public StructValue ToStruct()
++        public virtual StructValue ToStruct()
+         {
+             throw new System.NotImplementedException();
+         }
+diff --git a/STL/LIb/Functions.cs b/STL/LIb/Functions.cs
+index 1a5a00d..0101194 100644
+--- a/STL/LIb/Functions.cs
++++ b/STL/LIb/Functions.cs
+@@ -15,6 +15,12 @@ namespace STL.LIb
+             {"cos", new CosFunction()},
+             {"tan", new TanFunction()},
+             {"len", new Length()},
++            {"$textView", new TextFunction("$textView")},
++            {"encode", new TextFunction("encode")},
++            {"encoding", new TextFunction("encoding")},
++            {"textBytes", new TextFunction("textBytes")},
++            {"textLength", new TextFunction("textLength")},
++            {"textChar", new TextFunction("textChar")},
+             {"sizeof", new SizeOfFunction()},
+             {"dims", new DimensionsFunction()},
+             {"shape", new DimensionsFunction()},
+@@ -284,7 +290,7 @@ namespace STL.LIb
+                     break;
+ 
+                 Value next = current.GetValue(0);
+-                if (next is ArrayValue nested)
++                if (next is ArrayValue nested && !(next is StringValue))
+                     current = nested;
+                 else
+                     break;
+@@ -330,7 +336,7 @@ namespace STL.LIb
+             if (value is DoubleValue) return 8;
+             var text = value as StringValue;
+             if (text != null)
+-                return (ulong)new System.Text.UTF8Encoding(false, true).GetByteCount(text.ToString());
++                return (ulong)text.Length();
+             var array = value as ArrayValue;
+             if (array != null)
+             {
+@@ -361,6 +367,41 @@ namespace STL.LIb
+         }
+     }
+ 
++    internal sealed class TextFunction : Function
++    {
++        private readonly string name;
++        internal TextFunction(string name) { this.name = name; }
++        public Value Execute(Value[] args)
++        {
++            BuiltinArgs.Require(args, name == "$textView" || name == "encode" || name == "textChar" ? 2 : 1, name);
++            var text = args[0] as StringValue;
++            switch (name)
++            {
++                case "$textView": return new StringValue(TextEncoding.ReadBytes(args[0]), TextEncoding.TargetId(args[1]));
++                case "encoding":
++                    if (text == null) TextEncoding.ReadBytes(args[0]);
++                    return new SizedNumber("uint8", (decimal)(text == null ? 0 : text.EncodingId));
++                case "textBytes": return TextEncoding.Untagged(TextEncoding.ReadBytes(args[0]));
++                case "encode":
++                    if (text == null) throw SizedTypes.Error("encode requires text with a source encoding.");
++                    return new StringValue(text.ToString(), TextEncoding.TargetId(args[1]));
++                case "textLength":
++                    if (text == null) throw SizedTypes.Error("textLength requires text.");
++                    return new DoubleValue(text.ToString().Length);
++                case "textChar":
++                    if (text == null) throw SizedTypes.Error("textChar requires text.");
++                    string decoded = text.ToString();
++                    if (!(args[1] is DoubleValue || args[1] is SizedNumber))
++                        throw SizedTypes.Error("textChar requires a numeric index.");
++                    int index = args[1].ToInt();
++                    if (index < 0 || index >= decoded.Length || char.IsSurrogate(decoded[index]))
++                        throw SizedTypes.Error("Text character index outside BMP character boundaries.");
++                    return new StringValue(decoded[index]);
++                default: throw new InvalidOperationException(name);
++            }
++        }
++    }
++
+     class DimensionsFunction : Function
+     {
+         public Value Execute(Value[] args)
+@@ -403,7 +444,7 @@ namespace STL.LIb
+             ArrayValue array = ArrayMath.RequireArray(args[0], "array");
+             int[] indices = ArrayMath.ReadIndices(args, 1, args.Length - 1);
+             Value result = array.GetAt(indices);
+-            if (expectString ? !(result is StringValue) : !(result is ArrayValue))
++            if (expectString ? !(result is StringValue) : !(result is ArrayValue) || result is StringValue)
+                 throw new Exception(name + ": expected " + (expectString ? "string" : "array") + " element.");
+ 
+             // Return the original reference; do not copy nested arrays.
+diff --git a/STL/LIb/StringValue.cs b/STL/LIb/StringValue.cs
+index 3738ffb..5deb144 100644
+--- a/STL/LIb/StringValue.cs
++++ b/STL/LIb/StringValue.cs
+@@ -1,114 +1,137 @@
+-﻿using System.Globalization;
++﻿using System;
++using System.Globalization;
++using System.Text;
++using STL.Compiler.Native;
+ 
+ namespace STL.LIb
+ {
+-    internal class StringValue : Value
++    // A text value is a mutable, compact uint8 array with an encoding tag.
++    // StringValue is kept as an internal semantic adapter for existing APIs.
++    internal sealed class StringValue : ArrayValue
+     {
+-        private readonly string _value;
++        private readonly byte[] bytes;
++        internal byte EncodingId { get; private set; }
++        internal byte[] Bytes { get { return (byte[])bytes.Clone(); } }
+ 
+-        public StringValue(string value)
++        public StringValue(string value) : this(value, 2) { }
++        public StringValue(char value) : this(value.ToString()) { }
++        internal StringValue(string value, byte encoding) : this(TextEncoding.Encode(value ?? "", encoding), encoding) { }
++        internal StringValue(byte[] value, byte encoding) : base(0, "uint8", 1)
+         {
+-            _value = value;
++            TextEncoding.CheckId(encoding);
++            bytes = (byte[])value.Clone();
++            EncodingId = encoding;
+         }
+-
+-        public StringValue(char value)
++        public override int Length() { return bytes.Length; }
++        public override Value GetValue(int index) { return new SizedNumber("uint8", (decimal)bytes[index]); }
++        public override void Set(int index, Value value)
+         {
+-            _value = value.ToString();
++            bytes[index] = (byte)((SizedNumber)SizedTypes.ConvertValue("uint8", value, false)).Integer;
+         }
+-
+-        public ArrayValue ToArray()
++        public override Value[] ToValues()
+         {
+-            int size = _value.ToString().Length;
+-            ArrayValue array = new ArrayValue(size);
+-            string value = _value.ToString();
+-
+-            for (int i = 0; i < size; i++)
+-            {
+-                array.Set(i, new StringValue(value[i]));
+-            }
+-            return array;
++            var values = new Value[bytes.Length];
++            for (int i = 0; i < values.Length; i++) values[i] = GetValue(i);
++            return values;
+         }
++        public override ArrayValue Append(Value value)
++        { throw SizedTypes.Error("Text byte arrays have fixed length; construct a replacement array."); }
++        public override string ToString() { return TextEncoding.Decode(bytes, EncodingId); }
++        public override bool ToBool() { return bool.Parse(ToString()); }
++        public override byte ToByte() { return byte.Parse(ToString(), CultureInfo.InvariantCulture); }
++        public override short ToShort() { return short.Parse(ToString(), CultureInfo.InvariantCulture); }
++        public override int ToInt() { return int.Parse(ToString(), CultureInfo.InvariantCulture); }
++        public override long ToLong() { return long.Parse(ToString(), CultureInfo.InvariantCulture); }
++        public override double ToDouble() { return double.Parse(ToString(), NumberStyles.Float, CultureInfo.InvariantCulture); }
++    }
+ 
+-        public bool ToBool()
++    internal static class TextEncoding
++    {
++        internal static byte Id(string name)
+         {
+-            try
++            switch (name)
+             {
+-                return bool.Parse(_value);
+-            }
+-            catch
+-            {
+-                throw new System.Exception("0c00000");
++                case "ascii": return 1;
++                case "utf8": return 2;
++                case "utf16": case "utf16le": return 3;
++                case "utf32": case "utf32le": return 4;
++                case "cp1251": return 5;
++                case "cp1252": return 6;
++                case "koi8u": return 7;
++                default: return 0;
+             }
+         }
+-
+-        public byte ToByte()
++        internal static void CheckId(byte id)
+         {
+-            try
+-            {
+-                return byte.Parse(_value);
+-            }
+-            catch
+-            {
+-                throw new System.Exception("0c00000");
+-            }
++            if (id < 1 || id > 7) throw SizedTypes.Error("Unknown text encoding ID.");
+         }
+-
+-        public double ToDouble()
++        private static Encoding Unicode(byte id)
+         {
+-            try
++            switch (id)
+             {
+-                return double.Parse(_value, NumberStyles.Float, CultureInfo.InvariantCulture);
+-            }
+-            catch
+-            {
+-                throw new System.Exception("0c00000");
++                case 1: return Encoding.GetEncoding(20127, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
++                case 2: return new UTF8Encoding(false, true);
++                case 3: return new UnicodeEncoding(false, false, true);
++                case 4: return new UTF32Encoding(false, false, true);
++                default: return null;
+             }
+         }
+-
+-        public int ToInt()
++        private static uint Table(byte id, int index)
++        { return BitConverter.ToUInt32(TextCodecBlob.Tables, ((id - 5) * 256 + index) * 4); }
++        internal static byte[] Encode(string text, byte id)
+         {
+-            try
+-            {
+-                return int.Parse(_value);
+-            }
+-            catch
++            CheckId(id);
++            var unicode = Unicode(id);
++            if (unicode != null) return unicode.GetBytes(text);
++            var result = new byte[text.Length];
++            for (int i = 0; i < text.Length; i++)
+             {
+-                throw new System.Exception("0c00000");
++                int j;
++                for (j = 0; j < 256 && Table(id, j) != text[i]; j++) { }
++                if (j == 256) throw SizedTypes.Error("Character cannot be represented in the requested encoding.");
++                result[i] = (byte)j;
+             }
++            return result;
+         }
+-
+-        public long ToLong()
++        internal static string Decode(byte[] bytes, byte id)
+         {
+-            try
+-            {
+-                return long.Parse(_value);
+-            }
+-            catch
++            CheckId(id);
++            var unicode = Unicode(id);
++            if (unicode != null) return unicode.GetString(bytes);
++            var result = new char[bytes.Length];
++            for (int i = 0; i < bytes.Length; i++)
+             {
+-                throw new System.Exception("0c00000");
++                uint c = Table(id, bytes[i]);
++                if (c == uint.MaxValue) throw SizedTypes.Error("Invalid byte for the requested encoding.");
++                result[i] = (char)c;
+             }
++            return new string(result);
+         }
+-
+-        public short ToShort()
++        internal static byte[] ReadBytes(Value value)
+         {
+-            try
+-            {
+-                return short.Parse(_value);
+-            }
+-            catch
+-            {
+-                throw new System.Exception("0c00000");
+-            }
++            var text = value as StringValue;
++            if (text != null) return text.Bytes;
++            var scalar = value as SizedNumber;
++            if (scalar != null && scalar.Kind == "uint8") return new[] { (byte)scalar.Integer };
++            var array = value as ArrayValue;
++            if (array == null || array.TypedRank != 1 || array.ElementKind != "uint8")
++                throw SizedTypes.Error("Text interpretation requires a rank-one uint8 array or a uint8 scalar.");
++            var bytes = new byte[array.Length()];
++            for (int i = 0; i < bytes.Length; i++) bytes[i] = (byte)((SizedNumber)array.GetValue(i)).Integer;
++            return bytes;
+         }
+-
+-        public override string ToString()
++        internal static byte TargetId(Value value)
+         {
+-            return _value;
++            var text = value as StringValue;
++            byte id = text == null ? (byte)((SizedNumber)SizedTypes.ConvertValue("uint8", value, false)).Integer : Id(text.ToString());
++            CheckId(id);
++            return id;
+         }
+-
+-        public StructValue ToStruct()
++        internal static ArrayValue Untagged(byte[] bytes)
+         {
+-            throw new System.NotImplementedException();
++            var values = new Value[bytes.Length];
++            for (int i = 0; i < values.Length; i++) values[i] = new SizedNumber("uint8", (decimal)bytes[i]);
++            return ArrayValue.FromLiteral(values, "uint8", 1);
+         }
+     }
+ }
+diff --git a/STL/Parser/Parser.cs b/STL/Parser/Parser.cs
+index 203a910..6c18b5f 100644
+--- a/STL/Parser/Parser.cs
++++ b/STL/Parser/Parser.cs
+@@ -826,6 +826,17 @@ namespace STL.Parser
+         private Expression Unary()
+         {
+             if (IsLambdaStart()) return ParseLambda();
++            if (LookMatch(0, TokenType.Word) && TextEncoding.Id(Get(0).GetText()) != 0)
++            {
++                byte encoding = TextEncoding.Id(Consume(TokenType.Word).GetText());
++                if (Check(TokenType.Text))
++                    return new ValueExpression(new StringValue(Consume(TokenType.Text).GetText(), encoding));
++                // Prefix interprets existing bytes, not transcodes them.
++                var view = new FunctionalExpression("$textView");
++                view.AddArguments(Unary());
++                view.AddArguments(new ValueExpression(new DoubleValue(encoding)));
++                return view;
++            }
+             if (LookMatch(0, TokenType.Word) && SizedTypes.IsTypeName(Get(0).GetText()))
+             {
+                 string type = Consume(TokenType.Word).GetText();
+diff --git a/STL/STL.csproj b/STL/STL.csproj
+index a8bfd05..831715e 100644
+--- a/STL/STL.csproj
++++ b/STL/STL.csproj
+@@ -165,6 +165,7 @@
+     <Compile Include="Compiler\Native\NativeCompiler.cs" />
+     <Compile Include="Compiler\Native\NativeCompiler.Closures.cs" />
+     <Compile Include="Compiler\Native\X64Emitter.cs" />
++    <Compile Include="Compiler\Native\TextCodecBlob.cs" />
+     <Compile Include="Compiler\Native\TlsRuntimeBlob.cs" />
+     <Compile Include="Compiler\Native\AsyncRuntimeBlob.cs" />
+     <Compile Include="Compiler\Native\WorkerMemoryBlob.cs" />
+diff --git a/docs/text-byte-arrays.md b/docs/text-byte-arrays.md
+new file mode 100644
+index 0000000..db1329c
+--- /dev/null
++++ b/docs/text-byte-arrays.md
+@@ -0,0 +1,111 @@
++# Text as byte arrays
++
++STL text is a fixed-length rank-one `uint8` array with an encoding ID.
++Text has no separate character-size or per-character metadata. A quoted
++literal is encoded as UTF-8 unless a prefix says otherwise.
++
++```stl
++text = "Hel108o"
++writeln text
++writeln text[2]      // 108, a uint8
++writeln sizeof(text) // 7 bytes of payload
++writeln len(text)    // 7 bytes
++
++a = "Україна"
++b = cp1251 "Україна"
++writeln len(a)       // 14
++writeln len(b)       // 7
++writeln b            // Україна
++writeln encoding(b)  // 5
++```
++
++| ID (uint8) | Prefix/name | Interpretation |
++| --- | --- | --- |
++| 0 | none | Ordinary numeric byte array |
++| 1 | ascii | 7-bit ASCII |
++| 2 | utf8 | UTF-8 (default) |
++| 3 | utf16 / utf16le | UTF-16 little-endian, no BOM |
++| 4 | utf32 / utf32le | UTF-32 little-endian, no BOM |
++| 5 | cp1251 | Windows-1251 |
++| 6 | cp1252 | Windows-1252 |
++| 7 | koi8u | KOI8-U |
++| 8–255 | reserved | Currently rejected |
++
++A prefix directly before a quoted literal encodes its text at parse time.
++A prefix before an existing byte array or uint8 scalar copies its bytes and
++sets the encoding ID, without transcoding. Invalid encodings are rejected
++when decoded, not when bytes are tagged or modified.
++
++```stl
++bytes = { uint8 72 101 108 108 111 }
++writeln utf8 bytes
++writeln ascii uint8 65
++
++text = cp1251 "Україна"
++converted = encode(text "utf8") // transcode, returns a new array
++writeln sizeof(converted)       // 14
++raw = textBytes(text)           // independent untagged byte array
++writeln encoding(raw)           // 0
++writeln cp1251 raw
++```
++
++`encode(text target)` accepts a case-sensitive encoding name or a numeric
++ID 1–7. The source must already be tagged text. Encoding conversion is strict:
++invalid sequences, unknown IDs and unrepresentable characters fail rather
++than silently replacing data. `encoding(value)` returns the ID as uint8;
++`textBytes(value)` returns an untagged copy; both also accept rank-one uint8
++arrays and uint8 scalars.
++
++Array indexing and `arrGet` return actual bytes; writes require values
++representable as uint8. Assignment between variables sharing the same
++text object aliases its bytes. Each evaluated literal is independent, and
++the prefix and `encode` produce independent copies. Byte modifications can
++invalidate the encoding; decoding will then fail. The explicit operations
++`textBytes`, `encode`, and the encoding prefix can rebind a variable's
++text interpretation. Encoding prefixes are reserved as expression prefixes.
++
++## Compatibility
++
++- `len(text)` and `sizeof(text)` both count bytes, without a terminator or
++  metadata.
++- `textLength(text)` counts UTF-16 code units. `textChar(text index)` returns
++  one UTF-8-encoded BMP character and rejects isolated surrogate halves.
++  `stringToArray` remains the legacy array-of-character-text function;
++  use `textBytes` for raw bytes.
++- Concatenation decodes both operands and creates UTF-8 text. Text comparison
++  works on decoded text. The selected encoding is not automatically changed
++  by byte writes.
++- The standard libraries stlstring and stlencoding keep their previous
++  character-oriented interfaces using textLength/textChar. TextOutW's length
++  argument uses UTF-16 units.
++- Native console/file/WinAPI paths decode to their existing UTF-8/UTF-16 ABI
++  representation. Embedded NUL can be stored and transcoded in byte arrays,
++  but native C-string-based operations (including output, textLength and
++  textChar) reject embedded NUL. File text APIs continue to use UTF-8;
++  use binary byte transfers to preserve file encoding.
++- Existing compiler/interpreter semantic string tags and arrGetString are
++  retained internally for compatibility; the actual language text payload is
++  an array of bytes. The native heap header is unchanged, and the array header
++  is 16 bytes: length (8 bytes), element kind (1 byte), encoding ID (1 byte)
++  and six reserved bytes. The byte payload starts at offset 16.
++- Native text allocation uses the existing 10,000,000-byte array limit.
++
++## Testing and regeneration
++
++Apply on feature/lambda-expressions after stl_sizeof.patch (the editor change
++from that patch is not required). Build STL normally in Visual Studio and
++run tests/TextArraysSmoke.ps1 with the resulting STL assembly path from
++64-bit Windows PowerShell 5.1. It is also registered in RunNativeValidation.ps1.
++
++The codec embedded in generated x64 PE files is freestanding, with no DLL
++dependencies for conversion. Its C source, code-page tables, generator and
++Linux x86-64 ABI bridge tests are in native/runtime. To regenerate the
++checked-in TextCodecBlob.cs, run:
++
++```sh
++python native/runtime/generate_text_codec.py
++python native/runtime/test_text_codec.py
++```
++
++These commands require x86-64 Linux with GCC, ld, objcopy and Python 3,
++but building STL from the checked-in C# blob does not require those tools.
+diff --git a/examples/gui/stlgui.stl b/examples/gui/stlgui.stl
+index a0bd92b..cc6329e 100644
+--- a/examples/gui/stlgui.stl
++++ b/examples/gui/stlgui.stl
+@@ -122,7 +122,7 @@ public function guiEllipse(dc left top right bottom) { return guiRawEllipse(dc,
+ public function guiPixel(dc x y color) { return guiRawPixel(dc, x, y, color) }
+ public function guiTextColor(dc color) { return guiRawColor(dc, color) }
+ public function guiTransparentText(dc) { return guiRawBkMode(dc, 1) }
+-public function guiDrawText(dc x y title) { return guiRawTextOut(dc, x, y, title, len(title)) }
++public function guiDrawText(dc x y title) { return guiRawTextOut(dc, x, y, title, textLength(title)) }
+ 
+ // Same-process control text; up to 32767 UTF-16 code units.
+ // Zero-length text and a failed GetWindowTextW both yield an empty string.
+diff --git a/native/runtime/generate_text_codec.py b/native/runtime/generate_text_codec.py
+new file mode 100644
+index 0000000..88f504c
+--- /dev/null
++++ b/native/runtime/generate_text_codec.py
+@@ -0,0 +1,41 @@
++"""Generate the code-page tables and relocatable Win64 codec blob with GCC.
++Run from the repository root on a system with x86_64 GCC, ld and objcopy.
++"""
++import base64, hashlib, pathlib, struct, subprocess, tempfile, textwrap
++root = pathlib.Path(__file__).resolve().parents[2]
++here = root / "native/runtime"
++tables = []
++for codec in ("cp1251", "cp1252", "koi8_u"):
++    table = []
++    for i in range(256):
++        try:
++            table.append(ord(bytes([i]).decode(codec)))
++        except UnicodeError:
++            table.append(0xffffffff)
++    tables.append(table)
++(here/"text_codec_tables.h").write_text(
++    "/* Generated by generate_text_codec.py. */\nstatic const u32 single_byte[3][256] = {\n" +
++    "".join("    {\n" + "".join("        " + ", ".join("0x%08xU" % n for n in t[i:i+8]) + ",\n"
++                                 for i in range(0,256,8)) + "    },\n" for t in tables) + "};\n")
++with tempfile.TemporaryDirectory() as d:
++    d = pathlib.Path(d)
++    subprocess.run(["gcc", "-m64", "-O2", "-ffreestanding", "-fno-stack-protector", "-fno-asynchronous-unwind-tables",
++                    "-fno-unwind-tables", "-fno-jump-tables", "-fno-tree-loop-distribute-patterns", "-fPIC",
++                    "-c", str(here/"text_codec.c"), "-o", str(d/"codec.o")], check=True)
++    (d/"layout.ld").write_text("SECTIONS { . = 0; .text : { *(.text.entry) *(.text*) *(.rodata*) } /DISCARD/ : { *(*) } }")
++    subprocess.run(["ld", "-T", str(d/"layout.ld"), "--no-undefined", "-o", str(d/"codec.elf"), str(d/"codec.o")], check=True)
++    symbols = subprocess.check_output(["nm", str(d/"codec.elf")], text=True)
++    assert any(line.startswith("0000000000000000 T stl_transcode") for line in symbols.splitlines()), symbols
++    relocs = subprocess.check_output(["readelf", "-r", str(d/"codec.elf")], text=True)
++    assert "There are no relocations" in relocs, relocs
++    subprocess.run(["objcopy", "-O", "binary", "-j", ".text", str(d/"codec.elf"), str(d/"codec.bin")], check=True)
++    code=(d/"codec.bin").read_bytes()
++def cs64(data):
++    return " +\n            ".join('"'+t+'"' for t in textwrap.wrap(base64.b64encode(data).decode(), 100))
++data=b"".join(struct.pack("<I", c) for t in tables for c in t)
++(root/"STL/Compiler/Native/TextCodecBlob.cs").write_text(
++    "// Generated by native/runtime/generate_text_codec.py.\n// Blob SHA-256: " + hashlib.sha256(code).hexdigest() +
++    "\nusing System;\nnamespace STL.Compiler.Native\n{\n    internal static class TextCodecBlob\n    {\n"
++    "        internal static readonly byte[] Code = Convert.FromBase64String(\n            "+cs64(code)+");\n"
++    "        internal static readonly byte[] Tables = Convert.FromBase64String(\n            "+cs64(data)+");\n    }\n}\n")
++print("Codec blob:", len(code), "bytes")
+diff --git a/native/runtime/test_text_codec.py b/native/runtime/test_text_codec.py
+new file mode 100644
+index 0000000..352be45
+--- /dev/null
++++ b/native/runtime/test_text_codec.py
+@@ -0,0 +1,71 @@
++"""Exercise the embedded Win64 machine code on Linux x86-64 via an ABI bridge."""
++import base64
++import ctypes
++import mmap
++import pathlib
++import random
++import re
++import struct
++import subprocess
++import tempfile
++
++ROOT = pathlib.Path(__file__).resolve().parents[2]
++SOURCE = (ROOT / "STL/Compiler/Native/TextCodecBlob.cs").read_text()
++CODE = base64.b64decode("".join(re.findall(r'"([A-Za-z0-9+/=]+)"', SOURCE.split("Tables =")[0])))
++ERROR = 2**64 - 1
++CODECS = ("ascii", "utf-8", "utf-16-le", "utf-32-le", "cp1251", "cp1252", "koi8_u")
++
++with tempfile.TemporaryDirectory() as directory:
++    path = pathlib.Path(directory)
++    (path / "bridge.c").write_text("""
++#include <stdint.h>
++typedef uint64_t (__attribute__((ms_abi)) *codec)(const void *, void *, uint64_t, uint64_t);
++uint64_t invoke(void *fn, const void *source, void *dest, uint64_t cap, uint64_t enc) {
++    return ((codec)fn)(source, dest, cap, enc);
++}
++""")
++    subprocess.run(["gcc", "-shared", "-fPIC", "-O2", str(path / "bridge.c"), "-o", str(path / "bridge.so")], check=True)
++    invoke = ctypes.CDLL(str(path / "bridge.so")).invoke
++    invoke.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64]
++    invoke.restype = ctypes.c_uint64
++    memory = mmap.mmap(-1, len(CODE), prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
++    memory.write(CODE)
++    fn = ctypes.addressof(ctypes.c_char.from_buffer(memory))
++
++    def transcode(data, source_id, target_id, expected):
++        obj = ctypes.create_string_buffer(struct.pack("<QBB6x", len(data), 6, source_id) + data)
++        size = invoke(fn, obj, None, 40_000_000, target_id)
++        if expected is None:
++            assert size == ERROR, (data, source_id, target_id, size)
++            return
++        assert size == len(expected), (source_id, target_id, data, size, expected)
++        out = ctypes.create_string_buffer(size + 1)
++        assert invoke(fn, obj, out, size, target_id) == size
++        assert out.raw[:size] == expected
++        if size:
++            assert invoke(fn, obj, out, size - 1, target_id) == ERROR
++
++    rng = random.Random(42)
++    samples = ["", "Hello108", "Україна", "Їжак", "À€", "😊", "a\0z", "𐍈", "\U0010ffff"]
++    samples.extend("".join(chr(rng.choice([rng.randrange(128), rng.randrange(0x400, 0x500), rng.randrange(0x10000, 0x110000)])) for _ in range(8)) for _ in range(100))
++    count = 0
++    for src_id, src in enumerate(CODECS, 1):
++        test_bytes = [bytes([b]) for b in range(256)]
++        for sample in samples:
++            try:
++                test_bytes.append(sample.encode(src))
++            except UnicodeError:
++                pass
++        test_bytes += [bytes(rng.randrange(256) for _ in range(rng.randrange(1, 14))) for _ in range(100)]
++        for data in test_bytes:
++            for dst_id, dst in enumerate(CODECS, 1):
++                try:
++                    expected = data.decode(src).encode(dst)
++                except UnicodeError:
++                    expected = None
++                transcode(data, src_id, dst_id, expected)
++                count += 1
++    transcode(b"abc", 0, 2, None)
++    transcode(b"abc", 2, 8, None)
++    print("PASS", count + 2, "embedded codec comparisons against Python's strict codecs")
++    memory.close()
+diff --git a/native/runtime/text_codec.c b/native/runtime/text_codec.c
+new file mode 100644
+index 0000000..57f378d
+--- /dev/null
++++ b/native/runtime/text_codec.c
+@@ -0,0 +1,108 @@
++/* Freestanding text codec. No allocator, OS API, or external symbols.
++ * Win64 ABI: packed STL uint8 array, output pointer (or NULL for sizing),
++ * output capacity, target encoding ID. UINT64_MAX means invalid input.
++ * IDs: 1 ASCII, 2 UTF-8, 3 UTF-16LE, 4 UTF-32LE,
++ *      5 Windows-1251, 6 Windows-1252, 7 KOI8-U.
++ */
++typedef unsigned char u8;
++typedef unsigned int u32;
++typedef unsigned long long u64;
++#define BAD ((u32)0xffffffffU)
++#define ERROR ((u64)-1)
++#include "text_codec_tables.h"
++
++static int scalar(u32 c) {
++    return c <= 0x10ffffU && !(c >= 0xd800U && c <= 0xdfffU);
++}
++
++static u32 take(const u8 *p, u64 n, u64 *pos, u32 enc) {
++    u64 i = *pos;
++    u32 c, a, b, width, minimum;
++    if (i >= n) return BAD;
++    a = p[i++];
++    if (enc == 1) {
++        if (a > 127) return BAD;
++        c = a;
++    } else if (enc == 2) {
++        if (a < 0x80) { c = a; width = 0; minimum = 0; }
++        else if (a >= 0xc2 && a < 0xe0) { c = a & 31; width = 1; minimum = 0x80; }
++        else if (a >= 0xe0 && a < 0xf0) { c = a & 15; width = 2; minimum = 0x800; }
++        else if (a >= 0xf0 && a <= 0xf4) { c = a & 7; width = 3; minimum = 0x10000; }
++        else return BAD;
++        if (n - i < width) return BAD;
++        while (width--) {
++            b = p[i++];
++            if ((b & 0xc0) != 0x80) return BAD;
++            c = (c << 6) | (b & 63);
++        }
++        if (c < minimum) return BAD;
++    } else if (enc == 3) {
++        if (n - i < 1) return BAD;
++        c = a | ((u32)p[i++] << 8);
++        if (c >= 0xd800 && c <= 0xdbff) {
++            if (n - i < 2) return BAD;
++            b = p[i] | ((u32)p[i+1] << 8); i += 2;
++            if (b < 0xdc00 || b > 0xdfff) return BAD;
++            c = 0x10000 + ((c - 0xd800) << 10) + b - 0xdc00;
++        }
++    } else if (enc == 4) {
++        if (n - i < 3) return BAD;
++        c = a | ((u32)p[i] << 8) | ((u32)p[i+1] << 16) | ((u32)p[i+2] << 24); i += 3;
++    } else if (enc >= 5 && enc <= 7) {
++        c = single_byte[enc - 5][a];
++    } else return BAD;
++    if (!scalar(c)) return BAD;
++    *pos = i;
++    return c;
++}
++
++static u32 put(u32 c, u32 enc, u8 *b) {
++    u32 i, a;
++    if (enc == 1) {
++        if (c > 127) return 0;
++        b[0] = (u8)c; return 1;
++    }
++    if (enc == 2) {
++        if (c < 0x80) { b[0] = (u8)c; return 1; }
++        if (c < 0x800) { b[0] = (u8)(0xc0 | c >> 6); b[1] = (u8)(0x80 | (c & 63)); return 2; }
++        if (c < 0x10000) {
++            b[0] = (u8)(0xe0 | c >> 12); b[1] = (u8)(0x80 | ((c >> 6) & 63));
++            b[2] = (u8)(0x80 | (c & 63)); return 3;
++        }
++        b[0] = (u8)(0xf0 | c >> 18); b[1] = (u8)(0x80 | ((c >> 12) & 63));
++        b[2] = (u8)(0x80 | ((c >> 6) & 63)); b[3] = (u8)(0x80 | (c & 63)); return 4;
++    }
++    if (enc == 3) {
++        if (c < 0x10000) { b[0] = (u8)c; b[1] = (u8)(c >> 8); return 2; }
++        c -= 0x10000; a = 0xd800 + (c >> 10); c = 0xdc00 + (c & 1023);
++        b[0] = (u8)a; b[1] = (u8)(a >> 8); b[2] = (u8)c; b[3] = (u8)(c >> 8); return 4;
++    }
++    if (enc == 4) {
++        b[0] = (u8)c; b[1] = (u8)(c >> 8); b[2] = (u8)(c >> 16); b[3] = (u8)(c >> 24); return 4;
++    }
++    if (enc >= 5 && enc <= 7) {
++        for (i = 0; i < 256; ++i) if (single_byte[enc - 5][i] == c) { b[0]=(u8)i; return 1; }
++    }
++    return 0;
++}
++
++__attribute__((ms_abi, section(".text.entry")))
++u64 stl_transcode(const u8 *object, u8 *dst, u64 capacity, u64 encoding) {
++    u64 length, i = 0, count = 0;
++    u32 src, c, width, j;
++    u8 bytes[4];
++    if (!object || encoding < 1 || encoding > 7 || object[8] != 6) return ERROR;
++    src = object[9];
++    if (src < 1 || src > 7) return ERROR;
++    length = *(const u64 *)object;
++    if (length > 10000000ULL) return ERROR;
++    while (i < length) {
++        c = take(object + 16, length, &i, src);
++        if (c == BAD) return ERROR;
++        width = put(c, (u32)encoding, bytes);
++        if (!width || count > capacity || width > capacity - count) return ERROR;
++        if (dst) for (j = 0; j < width; ++j) dst[count+j] = bytes[j];
++        count += width;
++    }
++    return count;
++}
+diff --git a/native/runtime/text_codec_tables.h b/native/runtime/text_codec_tables.h
+new file mode 100644
+index 0000000..f8c82a2
+--- /dev/null
++++ b/native/runtime/text_codec_tables.h
+@@ -0,0 +1,105 @@
++/* Generated by generate_text_codec.py. */
++static const u32 single_byte[3][256] = {
++    {
++        0x00000000U, 0x00000001U, 0x00000002U, 0x00000003U, 0x00000004U, 0x00000005U, 0x00000006U, 0x00000007U,
++        0x00000008U, 0x00000009U, 0x0000000aU, 0x0000000bU, 0x0000000cU, 0x0000000dU, 0x0000000eU, 0x0000000fU,
++        0x00000010U, 0x00000011U, 0x00000012U, 0x00000013U, 0x00000014U, 0x00000015U, 0x00000016U, 0x00000017U,
++        0x00000018U, 0x00000019U, 0x0000001aU, 0x0000001bU, 0x0000001cU, 0x0000001dU, 0x0000001eU, 0x0000001fU,
++        0x00000020U, 0x00000021U, 0x00000022U, 0x00000023U, 0x00000024U, 0x00000025U, 0x00000026U, 0x00000027U,
++        0x00000028U, 0x00000029U, 0x0000002aU, 0x0000002bU, 0x0000002cU, 0x0000002dU, 0x0000002eU, 0x0000002fU,
++        0x00000030U, 0x00000031U, 0x00000032U, 0x00000033U, 0x00000034U, 0x00000035U, 0x00000036U, 0x00000037U,
++        0x00000038U, 0x00000039U, 0x0000003aU, 0x0000003bU, 0x0000003cU, 0x0000003dU, 0x0000003eU, 0x0000003fU,
++        0x00000040U, 0x00000041U, 0x00000042U, 0x00000043U, 0x00000044U, 0x00000045U, 0x00000046U, 0x00000047U,
++        0x00000048U, 0x00000049U, 0x0000004aU, 0x0000004bU, 0x0000004cU, 0x0000004dU, 0x0000004eU, 0x0000004fU,
++        0x00000050U, 0x00000051U, 0x00000052U, 0x00000053U, 0x00000054U, 0x00000055U, 0x00000056U, 0x00000057U,
++        0x00000058U, 0x00000059U, 0x0000005aU, 0x0000005bU, 0x0000005cU, 0x0000005dU, 0x0000005eU, 0x0000005fU,
++        0x00000060U, 0x00000061U, 0x00000062U, 0x00000063U, 0x00000064U, 0x00000065U, 0x00000066U, 0x00000067U,
++        0x00000068U, 0x00000069U, 0x0000006aU, 0x0000006bU, 0x0000006cU, 0x0000006dU, 0x0000006eU, 0x0000006fU,
++        0x00000070U, 0x00000071U, 0x00000072U, 0x00000073U, 0x00000074U, 0x00000075U, 0x00000076U, 0x00000077U,
++        0x00000078U, 0x00000079U, 0x0000007aU, 0x0000007bU, 0x0000007cU, 0x0000007dU, 0x0000007eU, 0x0000007fU,
++        0x00000402U, 0x00000403U, 0x0000201aU, 0x00000453U, 0x0000201eU, 0x00002026U, 0x00002020U, 0x00002021U,
++        0x000020acU, 0x00002030U, 0x00000409U, 0x00002039U, 0x0000040aU, 0x0000040cU, 0x0000040bU, 0x0000040fU,
++        0x00000452U, 0x00002018U, 0x00002019U, 0x0000201cU, 0x0000201dU, 0x00002022U, 0x00002013U, 0x00002014U,
++        0xffffffffU, 0x00002122U, 0x00000459U, 0x0000203aU, 0x0000045aU, 0x0000045cU, 0x0000045bU, 0x0000045fU,
++        0x000000a0U, 0x0000040eU, 0x0000045eU, 0x00000408U, 0x000000a4U, 0x00000490U, 0x000000a6U, 0x000000a7U,
++        0x00000401U, 0x000000a9U, 0x00000404U, 0x000000abU, 0x000000acU, 0x000000adU, 0x000000aeU, 0x00000407U,
++        0x000000b0U, 0x000000b1U, 0x00000406U, 0x00000456U, 0x00000491U, 0x000000b5U, 0x000000b6U, 0x000000b7U,
++        0x00000451U, 0x00002116U, 0x00000454U, 0x000000bbU, 0x00000458U, 0x00000405U, 0x00000455U, 0x00000457U,
++        0x00000410U, 0x00000411U, 0x00000412U, 0x00000413U, 0x00000414U, 0x00000415U, 0x00000416U, 0x00000417U,
++        0x00000418U, 0x00000419U, 0x0000041aU, 0x0000041bU, 0x0000041cU, 0x0000041dU, 0x0000041eU, 0x0000041fU,
++        0x00000420U, 0x00000421U, 0x00000422U, 0x00000423U, 0x00000424U, 0x00000425U, 0x00000426U, 0x00000427U,
++        0x00000428U, 0x00000429U, 0x0000042aU, 0x0000042bU, 0x0000042cU, 0x0000042dU, 0x0000042eU, 0x0000042fU,
++        0x00000430U, 0x00000431U, 0x00000432U, 0x00000433U, 0x00000434U, 0x00000435U, 0x00000436U, 0x00000437U,
++        0x00000438U, 0x00000439U, 0x0000043aU, 0x0000043bU, 0x0000043cU, 0x0000043dU, 0x0000043eU, 0x0000043fU,
++        0x00000440U, 0x00000441U, 0x00000442U, 0x00000443U, 0x00000444U, 0x00000445U, 0x00000446U, 0x00000447U,
++        0x00000448U, 0x00000449U, 0x0000044aU, 0x0000044bU, 0x0000044cU, 0x0000044dU, 0x0000044eU, 0x0000044fU,
++    },
++    {
++        0x00000000U, 0x00000001U, 0x00000002U, 0x00000003U, 0x00000004U, 0x00000005U, 0x00000006U, 0x00000007U,
++        0x00000008U, 0x00000009U, 0x0000000aU, 0x0000000bU, 0x0000000cU, 0x0000000dU, 0x0000000eU, 0x0000000fU,
++        0x00000010U, 0x00000011U, 0x00000012U, 0x00000013U, 0x00000014U, 0x00000015U, 0x00000016U, 0x00000017U,
++        0x00000018U, 0x00000019U, 0x0000001aU, 0x0000001bU, 0x0000001cU, 0x0000001dU, 0x0000001eU, 0x0000001fU,
++        0x00000020U, 0x00000021U, 0x00000022U, 0x00000023U, 0x00000024U, 0x00000025U, 0x00000026U, 0x00000027U,
++        0x00000028U, 0x00000029U, 0x0000002aU, 0x0000002bU, 0x0000002cU, 0x0000002dU, 0x0000002eU, 0x0000002fU,
++        0x00000030U, 0x00000031U, 0x00000032U, 0x00000033U, 0x00000034U, 0x00000035U, 0x00000036U, 0x00000037U,
++        0x00000038U, 0x00000039U, 0x0000003aU, 0x0000003bU, 0x0000003cU, 0x0000003dU, 0x0000003eU, 0x0000003fU,
++        0x00000040U, 0x00000041U, 0x00000042U, 0x00000043U, 0x00000044U, 0x00000045U, 0x00000046U, 0x00000047U,
++        0x00000048U, 0x00000049U, 0x0000004aU, 0x0000004bU, 0x0000004cU, 0x0000004dU, 0x0000004eU, 0x0000004fU,
++        0x00000050U, 0x00000051U, 0x00000052U, 0x00000053U, 0x00000054U, 0x00000055U, 0x00000056U, 0x00000057U,
++        0x00000058U, 0x00000059U, 0x0000005aU, 0x0000005bU, 0x0000005cU, 0x0000005dU, 0x0000005eU, 0x0000005fU,
++        0x00000060U, 0x00000061U, 0x00000062U, 0x00000063U, 0x00000064U, 0x00000065U, 0x00000066U, 0x00000067U,
++        0x00000068U, 0x00000069U, 0x0000006aU, 0x0000006bU, 0x0000006cU, 0x0000006dU, 0x0000006eU, 0x0000006fU,
++        0x00000070U, 0x00000071U, 0x00000072U, 0x00000073U, 0x00000074U, 0x00000075U, 0x00000076U, 0x00000077U,
++        0x00000078U, 0x00000079U, 0x0000007aU, 0x0000007bU, 0x0000007cU, 0x0000007dU, 0x0000007eU, 0x0000007fU,
++        0x000020acU, 0xffffffffU, 0x0000201aU, 0x00000192U, 0x0000201eU, 0x00002026U, 0x00002020U, 0x00002021U,
++        0x000002c6U, 0x00002030U, 0x00000160U, 0x00002039U, 0x00000152U, 0xffffffffU, 0x0000017dU, 0xffffffffU,
++        0xffffffffU, 0x00002018U, 0x00002019U, 0x0000201cU, 0x0000201dU, 0x00002022U, 0x00002013U, 0x00002014U,
++        0x000002dcU, 0x00002122U, 0x00000161U, 0x0000203aU, 0x00000153U, 0xffffffffU, 0x0000017eU, 0x00000178U,
++        0x000000a0U, 0x000000a1U, 0x000000a2U, 0x000000a3U, 0x000000a4U, 0x000000a5U, 0x000000a6U, 0x000000a7U,
++        0x000000a8U, 0x000000a9U, 0x000000aaU, 0x000000abU, 0x000000acU, 0x000000adU, 0x000000aeU, 0x000000afU,
++        0x000000b0U, 0x000000b1U, 0x000000b2U, 0x000000b3U, 0x000000b4U, 0x000000b5U, 0x000000b6U, 0x000000b7U,
++        0x000000b8U, 0x000000b9U, 0x000000baU, 0x000000bbU, 0x000000bcU, 0x000000bdU, 0x000000beU, 0x000000bfU,
++        0x000000c0U, 0x000000c1U, 0x000000c2U, 0x000000c3U, 0x000000c4U, 0x000000c5U, 0x000000c6U, 0x000000c7U,
++        0x000000c8U, 0x000000c9U, 0x000000caU, 0x000000cbU, 0x000000ccU, 0x000000cdU, 0x000000ceU, 0x000000cfU,
++        0x000000d0U, 0x000000d1U, 0x000000d2U, 0x000000d3U, 0x000000d4U, 0x000000d5U, 0x000000d6U, 0x000000d7U,
++        0x000000d8U, 0x000000d9U, 0x000000daU, 0x000000dbU, 0x000000dcU, 0x000000ddU, 0x000000deU, 0x000000dfU,
++        0x000000e0U, 0x000000e1U, 0x000000e2U, 0x000000e3U, 0x000000e4U, 0x000000e5U, 0x000000e6U, 0x000000e7U,
++        0x000000e8U, 0x000000e9U, 0x000000eaU, 0x000000ebU, 0x000000ecU, 0x000000edU, 0x000000eeU, 0x000000efU,
++        0x000000f0U, 0x000000f1U, 0x000000f2U, 0x000000f3U, 0x000000f4U, 0x000000f5U, 0x000000f6U, 0x000000f7U,
++        0x000000f8U, 0x000000f9U, 0x000000faU, 0x000000fbU, 0x000000fcU, 0x000000fdU, 0x000000feU, 0x000000ffU,
++    },
++    {
++        0x00000000U, 0x00000001U, 0x00000002U, 0x00000003U, 0x00000004U, 0x00000005U, 0x00000006U, 0x00000007U,
++        0x00000008U, 0x00000009U, 0x0000000aU, 0x0000000bU, 0x0000000cU, 0x0000000dU, 0x0000000eU, 0x0000000fU,
++        0x00000010U, 0x00000011U, 0x00000012U, 0x00000013U, 0x00000014U, 0x00000015U, 0x00000016U, 0x00000017U,
++        0x00000018U, 0x00000019U, 0x0000001aU, 0x0000001bU, 0x0000001cU, 0x0000001dU, 0x0000001eU, 0x0000001fU,
++        0x00000020U, 0x00000021U, 0x00000022U, 0x00000023U, 0x00000024U, 0x00000025U, 0x00000026U, 0x00000027U,
++        0x00000028U, 0x00000029U, 0x0000002aU, 0x0000002bU, 0x0000002cU, 0x0000002dU, 0x0000002eU, 0x0000002fU,
++        0x00000030U, 0x00000031U, 0x00000032U, 0x00000033U, 0x00000034U, 0x00000035U, 0x00000036U, 0x00000037U,
++        0x00000038U, 0x00000039U, 0x0000003aU, 0x0000003bU, 0x0000003cU, 0x0000003dU, 0x0000003eU, 0x0000003fU,
++        0x00000040U, 0x00000041U, 0x00000042U, 0x00000043U, 0x00000044U, 0x00000045U, 0x00000046U, 0x00000047U,
++        0x00000048U, 0x00000049U, 0x0000004aU, 0x0000004bU, 0x0000004cU, 0x0000004dU, 0x0000004eU, 0x0000004fU,
++        0x00000050U, 0x00000051U, 0x00000052U, 0x00000053U, 0x00000054U, 0x00000055U, 0x00000056U, 0x00000057U,
++        0x00000058U, 0x00000059U, 0x0000005aU, 0x0000005bU, 0x0000005cU, 0x0000005dU, 0x0000005eU, 0x0000005fU,
++        0x00000060U, 0x00000061U, 0x00000062U, 0x00000063U, 0x00000064U, 0x00000065U, 0x00000066U, 0x00000067U,
++        0x00000068U, 0x00000069U, 0x0000006aU, 0x0000006bU, 0x0000006cU, 0x0000006dU, 0x0000006eU, 0x0000006fU,
++        0x00000070U, 0x00000071U, 0x00000072U, 0x00000073U, 0x00000074U, 0x00000075U, 0x00000076U, 0x00000077U,
++        0x00000078U, 0x00000079U, 0x0000007aU, 0x0000007bU, 0x0000007cU, 0x0000007dU, 0x0000007eU, 0x0000007fU,
++        0x00002500U, 0x00002502U, 0x0000250cU, 0x00002510U, 0x00002514U, 0x00002518U, 0x0000251cU, 0x00002524U,
++        0x0000252cU, 0x00002534U, 0x0000253cU, 0x00002580U, 0x00002584U, 0x00002588U, 0x0000258cU, 0x00002590U,
++        0x00002591U, 0x00002592U, 0x00002593U, 0x00002320U, 0x000025a0U, 0x00002219U, 0x0000221aU, 0x00002248U,
++        0x00002264U, 0x00002265U, 0x000000a0U, 0x00002321U, 0x000000b0U, 0x000000b2U, 0x000000b7U, 0x000000f7U,
++        0x00002550U, 0x00002551U, 0x00002552U, 0x00000451U, 0x00000454U, 0x00002554U, 0x00000456U, 0x00000457U,
++        0x00002557U, 0x00002558U, 0x00002559U, 0x0000255aU, 0x0000255bU, 0x00000491U, 0x0000255dU, 0x0000255eU,
++        0x0000255fU, 0x00002560U, 0x00002561U, 0x00000401U, 0x00000404U, 0x00002563U, 0x00000406U, 0x00000407U,
++        0x00002566U, 0x00002567U, 0x00002568U, 0x00002569U, 0x0000256aU, 0x00000490U, 0x0000256cU, 0x000000a9U,
++        0x0000044eU, 0x00000430U, 0x00000431U, 0x00000446U, 0x00000434U, 0x00000435U, 0x00000444U, 0x00000433U,
++        0x00000445U, 0x00000438U, 0x00000439U, 0x0000043aU, 0x0000043bU, 0x0000043cU, 0x0000043dU, 0x0000043eU,
++        0x0000043fU, 0x0000044fU, 0x00000440U, 0x00000441U, 0x00000442U, 0x00000443U, 0x00000436U, 0x00000432U,
++        0x0000044cU, 0x0000044bU, 0x00000437U, 0x00000448U, 0x0000044dU, 0x00000449U, 0x00000447U, 0x0000044aU,
++        0x0000042eU, 0x00000410U, 0x00000411U, 0x00000426U, 0x00000414U, 0x00000415U, 0x00000424U, 0x00000413U,
++        0x00000425U, 0x00000418U, 0x00000419U, 0x0000041aU, 0x0000041bU, 0x0000041cU, 0x0000041dU, 0x0000041eU,
++        0x0000041fU, 0x0000042fU, 0x00000420U, 0x00000421U, 0x00000422U, 0x00000423U, 0x00000416U, 0x00000412U,
++        0x0000042cU, 0x0000042bU, 0x00000417U, 0x00000428U, 0x0000042dU, 0x00000429U, 0x00000427U, 0x0000042aU,
++    },
++};
+diff --git a/stdlib/stlencoding.stl b/stdlib/stlencoding.stl
+index 3874c2a..e6bfc43 100644
+--- a/stdlib/stlencoding.stl
++++ b/stdlib/stlencoding.stl
+@@ -13,7 +13,7 @@ public function encodingHex(data) {
+     stlEncHexSize = len(data)
+     while stlEncHexIndex < stlEncHexSize {
+         stlEncHexByte = encodingByte(data[stlEncHexIndex])
+-        stlEncHexOut = stlEncHexOut + stlEncDigits[stlEncHexByte >> 4] + stlEncDigits[stlEncHexByte & 15]
++        stlEncHexOut = stlEncHexOut + textChar(stlEncDigits stlEncHexByte >> 4) + textChar(stlEncDigits stlEncHexByte & 15)
+         stlEncHexIndex++
+     }
+     return stlEncHexOut
+@@ -24,8 +24,8 @@ public function encodingHexDigit(character) {
+     stlEncLower = "0123456789abcdef"
+     stlEncDigitIndex = 0
+     while stlEncDigitIndex < 16 {
+-        if stlEncUpper[stlEncDigitIndex] == character { return stlEncDigitIndex }
+-        if stlEncLower[stlEncDigitIndex] == character { return stlEncDigitIndex }
++        if textChar(stlEncUpper stlEncDigitIndex) == character { return stlEncDigitIndex }
++        if textChar(stlEncLower stlEncDigitIndex) == character { return stlEncDigitIndex }
+         stlEncDigitIndex++
+     }
+     return -1
+@@ -33,11 +33,11 @@ public function encodingHexDigit(character) {
+ 
+ // Strict pairs of hex digits. No prefixes or whitespace.
+ public function encodingIsHex(text) {
+-    stlEncCheckSize = len(text)
++    stlEncCheckSize = textLength(text)
+     if (stlEncCheckSize & 1) != 0 { return uint1 0 }
+     stlEncCheckIndex = 0
+     while stlEncCheckIndex < stlEncCheckSize {
+-        if encodingHexDigit(text[stlEncCheckIndex]) < 0 { return uint1 0 }
++        if encodingHexDigit(textChar(text stlEncCheckIndex)) < 0 { return uint1 0 }
+         stlEncCheckIndex++
+     }
+     return uint1 1
+@@ -46,12 +46,12 @@ public function encodingIsHex(text) {
+ // Empty array for invalid input. Use encodingIsHex to distinguish empty text.
+ public function encodingFromHex(text) {
+     if !encodingIsHex(text) { return newArray(0) }
+-    stlEncPairs = len(text) / 2
++    stlEncPairs = textLength(text) / 2
+     stlEncBytes = newArray(stlEncPairs)
+     stlEncPair = 0
+     while stlEncPair < stlEncPairs {
+-        stlEncHigh = encodingHexDigit(text[stlEncPair * 2])
+-        stlEncLow = encodingHexDigit(text[stlEncPair * 2 + 1])
++        stlEncHigh = encodingHexDigit(textChar(text stlEncPair * 2))
++        stlEncLow = encodingHexDigit(textChar(text stlEncPair * 2 + 1))
+         stlEncBytes[stlEncPair] = stlEncHigh * 16 + stlEncLow
+         stlEncPair++
+     }
+@@ -74,13 +74,13 @@ public function encodingBase64(data) {
+         if stlEncBaseIndex + 2 < stlEncBaseSize {
+             stlEncBaseC = encodingByte(data[stlEncBaseIndex + 2])
+         }
+-        stlEncBaseOut = stlEncBaseOut + stlEncAlphabet[stlEncBaseA >> 2]
+-        stlEncBaseOut = stlEncBaseOut + stlEncAlphabet[((stlEncBaseA & 3) << 4) | (stlEncBaseB >> 4)]
++        stlEncBaseOut = stlEncBaseOut + textChar(stlEncAlphabet stlEncBaseA >> 2)
++        stlEncBaseOut = stlEncBaseOut + textChar(stlEncAlphabet ((stlEncBaseA & 3) << 4) | (stlEncBaseB >> 4))
+         if stlEncBaseIndex + 1 < stlEncBaseSize {
+-            stlEncBaseOut = stlEncBaseOut + stlEncAlphabet[((stlEncBaseB & 15) << 2) | (stlEncBaseC >> 6)]
++            stlEncBaseOut = stlEncBaseOut + textChar(stlEncAlphabet ((stlEncBaseB & 15) << 2) | (stlEncBaseC >> 6))
+         } else { stlEncBaseOut = stlEncBaseOut + "=" }
+         if stlEncBaseIndex + 2 < stlEncBaseSize {
+-            stlEncBaseOut = stlEncBaseOut + stlEncAlphabet[stlEncBaseC & 63]
++            stlEncBaseOut = stlEncBaseOut + textChar(stlEncAlphabet stlEncBaseC & 63)
+         } else { stlEncBaseOut = stlEncBaseOut + "=" }
+         stlEncBaseIndex += 3
+     }
+diff --git a/stdlib/stlstring.stl b/stdlib/stlstring.stl
+index a58bfb7..6b75d9b 100644
+--- a/stdlib/stlstring.stl
++++ b/stdlib/stlstring.stl
+@@ -18,12 +18,12 @@ public function stringCheckedIndex(value) {
+ public function stringSlice(text start stop) {
+     start = uint64 stringCheckedIndex(start)
+     stop = uint64 stringCheckedIndex(stop)
+-    stlStrSliceLength = uint64 len(text)
++    stlStrSliceLength = uint64 textLength(text)
+     if start > stlStrSliceLength { start = stlStrSliceLength }
+     if stop > stlStrSliceLength { stop = stlStrSliceLength }
+     stlStrSliceResult = ""
+     while start < stop {
+-        stlStrSliceResult = stlStrSliceResult + text[start]
++        stlStrSliceResult = stlStrSliceResult + textChar(text start)
+         start += uint64 1
+     }
+     return stlStrSliceResult
+@@ -36,7 +36,7 @@ public function stringLeft(text count) {
+ 
+ public function stringRight(text count) {
+     count = uint64 stringCheckedIndex(count)
+-    stlStrRightLength = uint64 len(text)
++    stlStrRightLength = uint64 textLength(text)
+     if count >= stlStrRightLength { return text }
+     return stringSlice(text stlStrRightLength - count stlStrRightLength)
+ }
+@@ -44,13 +44,13 @@ public function stringRight(text count) {
+ // Check whether needle occurs exactly at offset, including empty needles.
+ public function stringMatchAt(text needle offset) {
+     offset = uint64 stringCheckedIndex(offset)
+-    stlStrMatchLength = uint64 len(text)
+-    stlStrMatchNeedleLength = uint64 len(needle)
++    stlStrMatchLength = uint64 textLength(text)
++    stlStrMatchNeedleLength = uint64 textLength(needle)
+     if offset > stlStrMatchLength { return uint1 0 }
+     if stlStrMatchNeedleLength > stlStrMatchLength - offset { return uint1 0 }
+     stlStrMatchIndex = uint64 0
+     while stlStrMatchIndex < stlStrMatchNeedleLength {
+-        if text[offset + stlStrMatchIndex] != needle[stlStrMatchIndex] { return uint1 0 }
++        if textChar(text offset + stlStrMatchIndex) != textChar(needle stlStrMatchIndex) { return uint1 0 }
+         stlStrMatchIndex += uint64 1
+     }
+     return uint1 1
+@@ -60,8 +60,8 @@ public function stringMatchAt(text needle offset) {
+ // An empty needle matches at start provided start <= length.
+ public function stringFindFrom(text needle start) {
+     start = uint64 stringCheckedIndex(start)
+-    stlStrFindLength = uint64 len(text)
+-    stlStrFindNeedleLength = uint64 len(needle)
++    stlStrFindLength = uint64 textLength(text)
++    stlStrFindNeedleLength = uint64 textLength(needle)
+     if start > stlStrFindLength { return int64 -1 }
+     if stlStrFindNeedleLength > stlStrFindLength - start { return int64 -1 }
+     stlStrFindLast = stlStrFindLength - stlStrFindNeedleLength
+@@ -69,7 +69,7 @@ public function stringFindFrom(text needle start) {
+     while start <= stlStrFindLast {
+         stlStrFindIndex = uint64 0
+         while stlStrFindIndex < stlStrFindNeedleLength {
+-            if text[start + stlStrFindIndex] != needle[stlStrFindIndex] { break }
++            if textChar(text start + stlStrFindIndex) != textChar(needle stlStrFindIndex) { break }
+             stlStrFindIndex += uint64 1
+         }
+         if stlStrFindIndex == stlStrFindNeedleLength { return int64 start }
+@@ -83,8 +83,8 @@ public function stringFind(text needle) {
+ }
+ 
+ public function stringLastIndexOf(text needle) {
+-    stlStrLastLength = uint64 len(text)
+-    stlStrLastNeedleLength = uint64 len(needle)
++    stlStrLastLength = uint64 textLength(text)
++    stlStrLastNeedleLength = uint64 textLength(needle)
+     if stlStrLastNeedleLength > stlStrLastLength { return int64 -1 }
+     stlStrLastPos = stlStrLastLength - stlStrLastNeedleLength
+     while true {
+@@ -105,15 +105,15 @@ public function stringStartsWith(text prefix) {
+ }
+ 
+ public function stringEndsWith(text suffix) {
+-    stlStrEndsLength = uint64 len(text)
+-    stlStrEndsSuffixLength = uint64 len(suffix)
++    stlStrEndsLength = uint64 textLength(text)
++    stlStrEndsSuffixLength = uint64 textLength(suffix)
+     if stlStrEndsSuffixLength > stlStrEndsLength { return uint1 0 }
+     return stringMatchAt(text suffix stlStrEndsLength - stlStrEndsSuffixLength)
+ }
+ 
+ // Count nonoverlapping matches. Empty needle counts as zero.
+ public function stringCount(text needle) {
+-    stlStrCountWidth = uint64 len(needle)
++    stlStrCountWidth = uint64 textLength(needle)
+     if stlStrCountWidth == uint64 0 { return uint64 0 }
+     stlStrCountResult = uint64 0
+     stlStrCountPos = uint64 0
+@@ -130,7 +130,7 @@ public function stringCount(text needle) {
+ // Replace nonoverlapping matches from left to right, without rescanning
+ // replacements. An empty needle leaves text unchanged.
+ public function stringReplaceAll(text needle replacement) {
+-    stlStrReplaceWidth = uint64 len(needle)
++    stlStrReplaceWidth = uint64 textLength(needle)
+     if stlStrReplaceWidth == uint64 0 { return text }
+     stlStrReplaceResult = ""
+     stlStrReplacePos = uint64 0
+@@ -141,15 +141,15 @@ public function stringReplaceAll(text needle replacement) {
+         stlStrReplacePos = stlStrReplaceEnd + stlStrReplaceWidth
+         stlStrReplaceMatch = stringFindFrom(text needle stlStrReplacePos)
+     }
+-    return stlStrReplaceResult + stringSlice(text stlStrReplacePos uint64 len(text))
++    return stlStrReplaceResult + stringSlice(text stlStrReplacePos uint64 textLength(text))
+ }
+ 
+ // Split by a literal separator, retaining empty parts. Empty separator
+ // produces a singleton containing the original text. The result is a
+ // legacy array of strings; use arrGetString(result index) in Native x64.
+ public function stringSplit(text separator) {
+-    stlStrSplitWidth = uint64 len(separator)
+-    stlStrSplitLength = uint64 len(text)
++    stlStrSplitWidth = uint64 textLength(separator)
++    stlStrSplitLength = uint64 textLength(text)
+     if stlStrSplitWidth == uint64 0 {
+         stlStrSplitSingle = newArray(1)
+         stlStrSplitSingle[0] = text
+@@ -186,7 +186,7 @@ public function stringJoin(parts separator) {
+ // Repetition by doubling (logarithmic number of concatenation calls).
+ public function stringRepeat(text count) {
+     count = uint64 stringCheckedIndex(count)
+-    if len(text) == 0 { return "" }
++    if textLength(text) == 0 { return "" }
+     stlStrRepeatResult = ""
+     while count > uint64 0 {
+         if (count & uint64 1) != uint64 0 {
+@@ -199,11 +199,11 @@ public function stringRepeat(text count) {
+ }
+ 
+ public function stringReverse(text) {
+-    stlStrReverseIndex = uint64 len(text)
++    stlStrReverseIndex = uint64 textLength(text)
+     stlStrReverseResult = ""
+     while stlStrReverseIndex > uint64 0 {
+         stlStrReverseIndex -= uint64 1
+-        stlStrReverseResult = stlStrReverseResult + text[stlStrReverseIndex]
++        stlStrReverseResult = stlStrReverseResult + textChar(text stlStrReverseIndex)
+     }
+     return stlStrReverseResult
+ }
+@@ -213,15 +213,15 @@ public function stringReverse(text) {
+ public function stringTranslate(text source target) {
+     stlStrTransResult = ""
+     stlStrTransIndex = uint64 0
+-    stlStrTransLength = uint64 len(text)
+-    stlStrTransTargetLength = uint64 len(target)
++    stlStrTransLength = uint64 textLength(text)
++    stlStrTransTargetLength = uint64 textLength(target)
+     while stlStrTransIndex < stlStrTransLength {
+-        stlStrTransChar = text[stlStrTransIndex]
++        stlStrTransChar = textChar(text stlStrTransIndex)
+         stlStrTransMatch = stringFind(source stlStrTransChar)
+         if stlStrTransMatch >= int64 0 {
+             stlStrTransTargetIndex = uint64 stlStrTransMatch
+             if stlStrTransTargetIndex < stlStrTransTargetLength {
+-                stlStrTransChar = target[stlStrTransTargetIndex]
++                stlStrTransChar = textChar(target stlStrTransTargetIndex)
+             }
+         }
+         stlStrTransResult = stlStrTransResult + stlStrTransChar
+@@ -250,13 +250,13 @@ public function stringIsWhitespace(character) {
+ 
+ public function stringTrim(text) {
+     stlStrTrimLeft = uint64 0
+-    stlStrTrimRight = uint64 len(text)
++    stlStrTrimRight = uint64 textLength(text)
+     while stlStrTrimLeft < stlStrTrimRight {
+-        if !stringIsWhitespace(text[stlStrTrimLeft]) { break }
++        if !stringIsWhitespace(textChar(text stlStrTrimLeft)) { break }
+         stlStrTrimLeft += uint64 1
+     }
+     while stlStrTrimRight > stlStrTrimLeft {
+-        if !stringIsWhitespace(text[stlStrTrimRight - uint64 1]) { break }
++        if !stringIsWhitespace(textChar(text stlStrTrimRight - uint64 1)) { break }
+         stlStrTrimRight -= uint64 1
+     }
+     return stringSlice(text stlStrTrimLeft stlStrTrimRight)
+@@ -266,26 +266,26 @@ public function stringTrim(text) {
+ // character lengths leave text unchanged. Existing text is never truncated.
+ public function stringPadLeft(text width character) {
+     width = uint64 stringCheckedIndex(width)
+-    stlStrPadLeftLength = uint64 len(text)
++    stlStrPadLeftLength = uint64 textLength(text)
+     if width <= stlStrPadLeftLength { return text }
+-    if len(character) != 1 { return text }
++    if textLength(character) != 1 { return text }
+     return stringRepeat(character width - stlStrPadLeftLength) + text
+ }
+ 
+ public function stringPadRight(text width character) {
+     width = uint64 stringCheckedIndex(width)
+-    stlStrPadRightLength = uint64 len(text)
++    stlStrPadRightLength = uint64 textLength(text)
+     if width <= stlStrPadRightLength { return text }
+-    if len(character) != 1 { return text }
++    if textLength(character) != 1 { return text }
+     return text + stringRepeat(character width - stlStrPadRightLength)
+ }
+ 
+ public function stringIsAsciiDigits(text) {
+-    stlStrDigitsEnd = uint64 len(text)
++    stlStrDigitsEnd = uint64 textLength(text)
+     if stlStrDigitsEnd == uint64 0 { return uint1 0 }
+     stlStrDigitsIndex = uint64 0
+     while stlStrDigitsIndex < stlStrDigitsEnd {
+-        if stringFind("0123456789" text[stlStrDigitsIndex]) < int64 0 { return uint1 0 }
++        if stringFind("0123456789" textChar(text stlStrDigitsIndex)) < int64 0 { return uint1 0 }
+         stlStrDigitsIndex += uint64 1
+     }
+     return uint1 1
+diff --git a/tests/NativeCompilerSmoke.ps1 b/tests/NativeCompilerSmoke.ps1
+index 31c4489..40c0a19 100644
+--- a/tests/NativeCompilerSmoke.ps1
++++ b/tests/NativeCompilerSmoke.ps1
+@@ -182,19 +182,19 @@ try {
+     Test-Program 'concat-number' 'writeln "n=" + 2.5 writeln 4 + " apples" writeln "x" + (1 + 2)' "n=2.5`n4 apples`nx3"
+     Test-Program 'concat-loop' 's = "" for i = 0 i < 3 i++ { s += "x" } writeln s' 'xxx'
+     Test-Program 'string-len' 'a = "abc" writeln len(a) writeln len(123)' "3`n3"
+-    Test-Program 'string-index' 'a = "abc" writeln a[0] writeln a[2.9] writeln a[-0.5]' "a`nc`na"
++    Test-Program 'string-index' 'a = "abc" writeln textChar(a 0) writeln textChar(a 2.9) writeln textChar(a, -0.5)' "a`nc`na"
+     Test-Program 'string-compare' 'writeln "a" == "a" writeln "a" != "b" writeln "a" < "b" writeln "b" <= "a" writeln "b" > "a" writeln "a" >= "a" writeln "4" == 4' "1`n1`n1`n0`n1`n1`n1"
+     Test-Program 'string-compare-branches' 's = "ok" if s == "ok" { writeln "yes" } else { writeln "no" }' 'yes'
+     $ua = [string][char]0x0407 + [char]0x0436 + [char]0x0430
+-    Test-Program 'unicode-bmp' ('s = "' + $ua + '" writeln len(s) writeln s[0] writeln s + s') ("3`n" + $ua[0] + "`n" + $ua + $ua)
++    Test-Program 'unicode-bmp' ('s = "' + $ua + '" writeln textLength(s) writeln textChar(s 0) writeln s + s') ("3`n" + $ua[0] + "`n" + $ua + $ua)
+     $emoji = [char]::ConvertFromUtf32(0x1F600)
+-    Test-Program 'unicode-supplementary' ('s = "a' + $emoji + 'z" writeln len(s) writeln s[3]') "4`nz"
+-    Test-Program 'unicode-surrogate' ('s = "' + $emoji + '" writeln s[1]') 'STL runtime error: string index selects a UTF-16 surrogate' 2
+-    Test-Program 'string-negative-index' 's = "x" writeln s[-1]' 'STL runtime error: string index out of range' 2
+-    Test-Program 'string-upper-index' 's = "x" writeln s[1]' 'STL runtime error: string index out of range' 2
+-    Test-Program 'string-nan-index' 's = "x" writeln s[0 / 0]' 'STL runtime error: string index out of range' 2
++    Test-Program 'unicode-supplementary' ('s = "a' + $emoji + 'z" writeln textLength(s) writeln textChar(s 3)') "4`nz"
++    Test-Program 'unicode-surrogate' ('s = "' + $emoji + '" writeln textChar(s 1)') 'STL runtime error: string index selects a UTF-16 surrogate' 2
++    Test-Program 'string-negative-index' 's = "x" writeln textChar(s, -1)' 'STL runtime error: string index out of range' 2
++    Test-Program 'string-upper-index' 's = "x" writeln textChar(s 1)' 'STL runtime error: string index out of range' 2
++    Test-Program 'string-nan-index' 's = "x" writeln textChar(s 0 / 0)' 'STL runtime error: string index out of range' 2
+     Test-Rejected 'string-repeat' 'writeln "x" * 3'
+-    Test-Rejected 'string-index-assignment' 's = "x" s[0] = 2'
++    Test-Program 'string-index-assignment' 's = "x" s[0] = uint8 65 writeln s' 'A'
+     Test-Rejected 'string-mixed-compare' 'writeln 1 == "1"'
+     Test-Program 'typed-polymorphic' 'function twice(x) { return x + x } writeln twice(4) writeln twice("ab")' "8`nabab"
+     Test-Program 'typed-mixed-args' 'function greet(name n) { return name + ": " + n } writeln greet("STL", 7)' 'STL: 7'
+@@ -216,29 +216,29 @@ try {
+     Test-Rejected 'typed-unresolved-cycle' 'function f(x) { return f(x) } writeln f(1)'
+     Test-Rejected 'typed-global-read' 's = "global" function f() { return s } writeln f()'
+     Test-Program 'gc-empty' 'writeln gcLiveBytes() writeln gcCollect()' "0`n0"
+-    Test-Program 'gc-static-literal' 's = "static" writeln gcCollect() writeln s' "0`nstatic"
++    Test-Program 'gc-static-literal' 's = "static" writeln gcCollect() > 0 writeln s' "1`nstatic"
+     Test-Program 'gc-array-release' 'a = newArray(3) writeln gcLiveBytes() a = 0 writeln gcCollect()' "72`n0"
+     Test-Program 'gc-array-alias' 'a = newArray(4, 5) b = a a = 0 writeln gcCollect() writeln b[1] b = 0 writeln gcCollect()' "56`n5`n0"
+-    Test-Program 'gc-string-release' 's = "ab" + "cd" writeln gcLiveBytes() writeln s s = 0 writeln gcCollect()' "21`nabcd`n0"
++    Test-Program 'gc-string-release' 's = "ab" + "cd" writeln gcCollect() > 0 writeln s s = uint8 0 writeln gcCollect()' "1`nabcd`n0"
+     Test-Program 'gc-discarded-result' 'writeln "a" + "b" writeln gcCollect()' "ab`n0"
+     Test-Program 'gc-live-array' 'a = newArray(2, 3) gcCollect() a[1] = 8 writeln a[1]' '8'
+-    Test-Program 'gc-live-string' 's = "abc" + "def" gcCollect() writeln s[4] writeln s' "e`nabcdef"
++    Test-Program 'gc-live-string' 's = "abc" + "def" gcCollect() writeln textChar(s 4) writeln s' "e`nabcdef"
+     Test-Program 'gc-caller-root' 'function collect() { gcCollect() return 1 } a = newArray(7, 8) writeln collect() writeln a[1]' "1`n8"
+     Test-Program 'gc-argument-root' 'function collect() { gcCollect() return 3 } function f(a n) { gcCollect() return a[0] + n } writeln f(newArray(4, 5), collect()) writeln gcCollect()' "7`n0"
+     Test-Program 'gc-intermediate-root' 'function f() { gcCollect() return "z" } writeln ("a" + "b") + f() writeln gcCollect()' "abz`n0"
+-    Test-Program 'gc-return-root' 'function f() { return "x" + "y" } s = f() gcCollect() writeln s s = 0 writeln gcCollect()' "xy`n0"
++    Test-Program 'gc-return-root' 'function f() { return "x" + "y" } s = f() gcCollect() writeln s s = uint8 0 writeln gcCollect()' "xy`n0"
+     Test-Program 'gc-return-array' 'function f() { return newArray(2, 6) } a = f() gcCollect() writeln a[1] a = 0 writeln gcCollect()' "6`n0"
+     Test-Program 'gc-recursive-root' 'function f(n) { a = newArray(n, n + 1) if n > 0 { x = f(n - 1) } else { x = 0 } gcCollect() return a[1] + x } writeln f(8) writeln gcCollect()' "45`n0"
+     Test-Program 'gc-auto-array-pressure' 'a = newArray(0) for i = 0 i < 100 i++ { a = newArray(100000) a[0] = i } writeln gcLiveBytes() < 10000000 writeln a[0] a = 0 writeln gcCollect()' "1`n99`n0"
+-    Test-Program 'gc-auto-string-pressure' 's = "" for i = 0 i < 300 i++ { s += "x" } writeln len(s) writeln gcLiveBytes() < 100000 s = 0 writeln gcCollect()' "300`n1`n0"
+-    Test-Program 'gc-continue-break' 's = "" for i = 0 i < 100 i++ { s += "x" if i < 50 { continue } break } writeln len(s) s = 0 writeln gcCollect()' "51`n0"
++    Test-Program 'gc-auto-string-pressure' 's = "" for i = 0 i < 300 i++ { s += "x" } writeln len(s) writeln gcCollect() < 100000 s = uint8 0 writeln gcCollect()' "300`n1`n0"
++    Test-Program 'gc-continue-break' 's = "" for i = 0 i < 100 i++ { s += "x" if i < 50 { continue } break } writeln len(s) s = uint8 0 writeln gcCollect()' "51`n0"
+     Test-Program 'gc-condition-temporary' 'if ("a" + "b") == "ab" { writeln gcCollect() }' '0'
+     Test-Rejected 'gc-invalid-arity' 'writeln gcCollect(1)'
+     Test-Rejected 'gc-live-invalid-arity' 'writeln gcLiveBytes(1)'
+     Test-Program 'mixed-values' 'a = newArray(7, "STL", newArray(4,5)) writeln a[0] writeln arrGetString(a,1) writeln arrGet(a,2,1)' "7`nSTL`n5"
+     Test-Program 'mixed-store-return' 'a = newArray(2) writeln arrSet(a,0,"abc") writeln arrGetString(a,0) a[0] = 12 writeln a[0]' "abc`nabc`n12"
+     Test-Program 'mixed-nested-alias' 'a = newArray(2,3) b = newArray(1) b[0] = a c = arrGetArray(b,0) c[1] = 8 writeln arrGet(b,0,1)' '8'
+-    Test-Program 'mixed-string-index' 'a = newArray(1,"abc") s = arrGetString(a,1) writeln s[1]' 'b'
++    Test-Program 'mixed-string-index' 'a = newArray(1,"abc") s = arrGetString(a,1) writeln textChar(s 1)' 'b'
+     Test-Program 'mixed-typed-function' 'function get(a) { return arrGetString(a,0) } a = newArray("ok",2) writeln get(a)' 'ok'
+     Test-Program 'mixed-array-function' 'function get(a) { return arrGetArray(a,0) } a = newArray(newArray(8,9),0) b = get(a) writeln b[1]' '9'
+     Test-Program 'matrix-zero' 'm = newMatrix(2,3) writeln matrixRows(m) writeln matrixCols(m) writeln matrixGet(m,1,2)' "2`n3`n0"
+diff --git a/tests/RunNativeValidation.ps1 b/tests/RunNativeValidation.ps1
+index 974757b..6fce820 100644
+--- a/tests/RunNativeValidation.ps1
++++ b/tests/RunNativeValidation.ps1
+@@ -62,6 +62,7 @@ try {
+     $results += Invoke-Suite 'no-emulated-lowlevel' (Join-Path $PSScriptRoot 'NoEmulatedLowLevelSmoke.ps1') '' 'Exe'
+     $results += Invoke-Suite 'typed-bitwise' (Join-Path $PSScriptRoot 'TypedBitwiseSmoke.ps1') ''
+     $results += Invoke-Suite 'sizeof' (Join-Path $PSScriptRoot 'SizeOfSmoke.ps1') ''
++    $results += Invoke-Suite 'text-arrays' (Join-Path $PSScriptRoot 'TextArraysSmoke.ps1') ''
+     $results += Invoke-Suite 'ternary' (Join-Path $PSScriptRoot 'TernarySmoke.ps1') ''
+     $results += Invoke-Suite 'array-memory' (Join-Path $PSScriptRoot 'NativeArrayMemorySmoke.ps1') ''
+     $results += Invoke-Suite 'array-comprehension' (Join-Path $PSScriptRoot 'ArrayComprehensionSmoke.ps1') ''
+diff --git a/tests/TextArrays.expected.txt b/tests/TextArrays.expected.txt
+new file mode 100644
+index 0000000..bcb16e1
+--- /dev/null
++++ b/tests/TextArrays.expected.txt
+@@ -0,0 +1,42 @@
++Hel108o
++7
++7
++108
++1
++2
++Yel108o
++14
++7
++7
++5
++Україна
++211
++1
++7
++ї
++Україна!
++Україна
++2
++14
++Україна
++14
++3
++4
++28
++5
++1
++7
++4
++0
++Hi
++2
++72
++Bi
++A
++0
++Україна
++7
++123
++4
++8
++0
+diff --git a/tests/TextArrays.stl b/tests/TextArrays.stl
+new file mode 100644
+index 0000000..03313ae
+--- /dev/null
++++ b/tests/TextArrays.stl
+@@ -0,0 +1,60 @@
++// Implicit UTF-8; quoted digits remain digits.
++t = "Hel108o"
++writeln t
++writeln len(t)
++writeln sizeof(t)
++writeln t[2]
++writeln sizeof(t[2])
++writeln encoding(t)
++other = t
++other[0] = uint8 89
++writeln t
++
++// Same characters, differing byte counts.
++u = "Україна"
++c = cp1251 "Україна"
++writeln len(u)
++writeln len(c)
++writeln sizeof(c)
++writeln encoding(c)
++writeln c
++writeln c[0]
++writeln c == u
++writeln textLength(u)
++writeln textChar(u 4)
++writeln c + "!"
++v = encode(c "utf8")
++writeln v
++writeln encoding(v)
++writeln len(v)
++
++target = "utf16le"
++wide = encode(v target)
++writeln wide
++writeln len(wide)
++writeln encoding(wide)
++writeln wide[1]
++writeln len(utf32 "Україна")
++writeln len(ascii "Hello")
++writeln len(cp1252 "À")
++writeln len(koi8u "Україна")
++writeln sizeof(utf8 "🙂")
++
++// Interpret raw bytes without transcoding; copy, not alias.
++raw = { uint8 72 105 }
++writeln encoding(raw)
++view = utf8 raw
++writeln view
++writeln encoding(view)
++view[0] = uint8 66
++writeln raw[0]
++writeln view
++writeln ascii uint8 65
++untagged = textBytes(c)
++writeln encoding(untagged)
++writeln cp1251 untagged
++writeln len(untagged)
++writeln toNum(cp1251 "123")
++writeln textLength(utf16 "a🙂z")
++writeln len(utf16 "a🙂z")
++writeln len(encode("" uint8 4))
+diff --git a/tests/TextArraysSmoke.ps1 b/tests/TextArraysSmoke.ps1
+new file mode 100644
+index 0000000..ca26342
+--- /dev/null
++++ b/tests/TextArraysSmoke.ps1
+@@ -0,0 +1,85 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-text-arrays-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++
++function Normalize([string]$text) { return (($text -replace "`r`n","`n").Trim()) }
++
++function Test-Interpreter([string]$source, [string]$expected, [bool]$fail=$false) {
++    $result = Invoke-StlExecute -Service $service -Source $source -BaseDirectory $root -CurrentFile '<main>'
++    if ($fail) {
++        if ($null -eq $result.Error) { throw "Interpreter unexpectedly accepted: $source" }
++    } elseif ($null -ne $result.Error -or (Normalize $result.Output) -cne $expected) {
++        throw "Interpreter mismatch for $source : $($result.Output) $($result.Error)"
++    }
++}
++
++function Test-Native([string]$source, [string]$expected, [string]$mode='ok') {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    try {
++        Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
++    } catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($mode -ne 'compileError' -or $e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++        if (Test-Path -LiteralPath $exe) { throw 'Compilation failure left an executable.' }
++        return
++    }
++    if ($mode -eq 'compileError') { throw "Native unexpectedly compiled: $source" }
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(30000)) { throw 'Native test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = Normalize $out.Result
++        if ($mode -eq 'runtimeError') {
++            if ($p.ExitCode -ne 2 -or !$actual.Contains($expected)) {
++                throw "Expected Native runtime error: $expected; got exit=$($p.ExitCode), output=$actual"
++            }
++        } elseif ($p.ExitCode -ne 0 -or $actual -cne $expected) {
++            throw "Native mismatch: exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++try {
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'TextArrays.stl')
++    $expected = Normalize (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'TextArrays.expected.txt'))
++    Test-Interpreter $source $expected
++    Test-Native $source $expected
++    Write-Host 'PASS compact text, byte indexing and aliases, all encodings, transcoding, interpretation, legacy text helpers'
++
++    $bad = 'a = { uint8 255 } writeln utf8 a'
++    Test-Interpreter $bad '' $true
++    Test-Native $bad 'invalid text' 'runtimeError'
++
++    $bad = 'writeln encode("Ukraine" uint8 0)'
++    Test-Interpreter $bad '' $true
++    Test-Native $bad 'invalid text' 'runtimeError'
++
++    $bad = 's = "A" s[0] = uint16 256'
++    Test-Interpreter $bad '' $true
++    Test-Native $bad 'overflow' 'runtimeError'
++
++    Write-Host 'PASS encoding and range errors'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }

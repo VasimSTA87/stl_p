@@ -57,7 +57,7 @@ function stringTestSplit() {
     stlStringTestSplitSingle = stringSplit("abc" "")
     stlStringTestSplitFailures += stringCheck(len(stlStringTestSplitSingle) == 1 "empty delimiter")
     stlStringTestSplitFailures += stringCheck(arrGetString(stlStringTestSplitSingle 0) == "abc" "empty delimiter content")
-    stlStringTestSplitEmpty = newArray(0)
+    stlStringTestSplitEmpty = {}
     stlStringTestSplitFailures += stringCheck(stringJoin(stlStringTestSplitEmpty ",") == "" "empty join")
     return stlStringTestSplitFailures
 }
@@ -72,7 +72,7 @@ function stringTestTransform() {
     stlStringTestTransformFailures += stringCheck(stringTranslate("abcba" "ab" "XY") == "XYcYX" "translate")
     stlStringTestTransformFailures += stringCheck(stringTrim(" \t hello \n") == "hello" "trim")
     stlStringTestTransformFailures += stringCheck(stringTrim(" \t\n") == "" "all whitespace")
-    stlStringTestTransformFailures += stringCheck(stringTrim(utf16Decode(newArray(13 0) 1) + "ok") == "ok" "CR trim")
+    stlStringTestTransformFailures += stringCheck(stringTrim(utf16Decode({ 13 0 } 1) + "ok") == "ok" "CR trim")
     stlStringTestTransformFailures += stringCheck(stringPadLeft("7" 4 "0") == "0007" "pad left")
     stlStringTestTransformFailures += stringCheck(stringPadRight("7" 4 "-") == "7---" "pad right")
     stlStringTestTransformFailures += stringCheck(stringPadRight("abcdef" 3 "-") == "abcdef" "no truncation")

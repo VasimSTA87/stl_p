@@ -24,7 +24,7 @@ function bitX64WrappingTest() {
 // Test exact high-bit values and zero in both implementations.
 function bitX64ParityTest() {
     stlBitX64ParityFailures = 0
-    stlBitX64ParityWords = newArray(uint64 0 uint64 1 uint64 #FFFFFFFFFFFFFFFF uint64 #8000000000000000 uint64 #5555555555555555 uint64 #0123456789ABCDEF uint64 9007199254740993)
+    stlBitX64ParityWords = { uint64 0 uint64 1 uint64 #FFFFFFFFFFFFFFFF uint64 #8000000000000000 uint64 #5555555555555555 uint64 #0123456789ABCDEF uint64 9007199254740993 }
     stlBitX64ParityIndex = 0
     while stlBitX64ParityIndex < len(stlBitX64ParityWords) {
         stlBitX64ParityWord = stlBitX64ParityWords[stlBitX64ParityIndex]

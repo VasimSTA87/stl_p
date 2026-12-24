@@ -7,14 +7,14 @@ import stl stlmath
 
 // Zero-based in-place row exchange.
 public function matSwapRows(a first second) {
-    if first < 0 || first >= matrixRows(a) { return uint1 0 }
-    if second < 0 || second >= matrixRows(a) { return uint1 0 }
+    if first < 0 || first >= len(a) { return uint1 0 }
+    if second < 0 || second >= len(a) { return uint1 0 }
     if first == second { return uint1 1 }
     stlSwapJ = 0
-    while stlSwapJ < matrixCols(a) {
-        stlSwapValue = matrixGet(a first stlSwapJ)
-        matrixSet(a first stlSwapJ matrixGet(a second stlSwapJ))
-        matrixSet(a second stlSwapJ stlSwapValue)
+    while stlSwapJ < matColumnCount(a) {
+        stlSwapValue = arrGet(a first stlSwapJ)
+        arrSet(a first stlSwapJ arrGet(a second stlSwapJ))
+        arrSet(a second stlSwapJ stlSwapValue)
         stlSwapJ++
     }
     return uint1 1
@@ -24,19 +24,19 @@ public function matSwapRows(a first second) {
 // Reject a pivot if abs(pivot) / original row maximum <= tolerance.
 // Set tolerance to zero to test for exact zero only.
 public function matSolveTolInto(a b tolerance dest) {
-    stlLinN = matrixRows(a)
-    stlLinM = matrixCols(b)
-    if stlLinN != matrixCols(a) || stlLinN != matrixRows(b) { return uint1 0 }
+    stlLinN = len(a)
+    stlLinM = matColumnCount(b)
+    if stlLinN != matColumnCount(a) || stlLinN != len(b) { return uint1 0 }
     if !matSameShape(b dest) { return uint1 0 }
     if float64 tolerance < float64 0 { return uint1 0 }
     stlLinA = matCopy(a)
     stlLinB = matCopy(b)
-    stlLinScale = newNDArray(stlLinN float64 0)
+    stlLinScale = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlLinN) stlFillIndex += uint64 1 float64 0
     stlLinI = 0
     while stlLinI < stlLinN {
         stlLinJ = 0
         while stlLinJ < stlLinN {
-            stlLinAbs = mathAbs(matrixGet(stlLinA stlLinI stlLinJ))
+            stlLinAbs = mathAbs(arrGet(stlLinA stlLinI stlLinJ))
             if stlLinAbs > stlLinScale[stlLinI] { stlLinScale[stlLinI] = stlLinAbs }
             stlLinJ++
         }
@@ -49,7 +49,7 @@ public function matSolveTolInto(a b tolerance dest) {
         stlLinRow = stlLinK
         stlLinI = stlLinK
         while stlLinI < stlLinN {
-            stlLinRatio = mathAbs(matrixGet(stlLinA stlLinI stlLinK)) / stlLinScale[stlLinI]
+            stlLinRatio = mathAbs(arrGet(stlLinA stlLinI stlLinK)) / stlLinScale[stlLinI]
             if stlLinRatio > stlLinBest {
                 stlLinBest = stlLinRatio
                 stlLinRow = stlLinI
@@ -64,33 +64,33 @@ public function matSolveTolInto(a b tolerance dest) {
             stlLinScale[stlLinK] = stlLinScale[stlLinRow]
             stlLinScale[stlLinRow] = stlLinTmp
         }
-        stlLinPivot = matrixGet(stlLinA stlLinK stlLinK)
+        stlLinPivot = arrGet(stlLinA stlLinK stlLinK)
         stlLinJ = stlLinK + 1
         while stlLinJ < stlLinN {
-            matrixSet(stlLinA stlLinK stlLinJ matrixGet(stlLinA stlLinK stlLinJ) / stlLinPivot)
+            arrSet(stlLinA stlLinK stlLinJ arrGet(stlLinA stlLinK stlLinJ) / stlLinPivot)
             stlLinJ++
         }
-        matrixSet(stlLinA stlLinK stlLinK float64 1)
+        arrSet(stlLinA stlLinK stlLinK float64 1)
         stlLinJ = 0
         while stlLinJ < stlLinM {
-            matrixSet(stlLinB stlLinK stlLinJ matrixGet(stlLinB stlLinK stlLinJ) / stlLinPivot)
+            arrSet(stlLinB stlLinK stlLinJ arrGet(stlLinB stlLinK stlLinJ) / stlLinPivot)
             stlLinJ++
         }
         stlLinI = 0
         while stlLinI < stlLinN {
-            stlLinFactor = matrixGet(stlLinA stlLinI stlLinK)
+            stlLinFactor = arrGet(stlLinA stlLinI stlLinK)
             if stlLinI != stlLinK && stlLinFactor != float64 0 {
-                matrixSet(stlLinA stlLinI stlLinK float64 0)
+                arrSet(stlLinA stlLinI stlLinK float64 0)
                 stlLinJ = stlLinK + 1
                 while stlLinJ < stlLinN {
-                    stlLinDA = stlLinFactor * matrixGet(stlLinA stlLinK stlLinJ)
-                    matrixSet(stlLinA stlLinI stlLinJ matrixGet(stlLinA stlLinI stlLinJ) - stlLinDA)
+                    stlLinDA = stlLinFactor * arrGet(stlLinA stlLinK stlLinJ)
+                    arrSet(stlLinA stlLinI stlLinJ arrGet(stlLinA stlLinI stlLinJ) - stlLinDA)
                     stlLinJ++
                 }
                 stlLinJ = 0
                 while stlLinJ < stlLinM {
-                    stlLinDB = stlLinFactor * matrixGet(stlLinB stlLinK stlLinJ)
-                    matrixSet(stlLinB stlLinI stlLinJ matrixGet(stlLinB stlLinI stlLinJ) - stlLinDB)
+                    stlLinDB = stlLinFactor * arrGet(stlLinB stlLinK stlLinJ)
+                    arrSet(stlLinB stlLinI stlLinJ arrGet(stlLinB stlLinI stlLinJ) - stlLinDB)
                     stlLinJ++
                 }
             }
@@ -106,7 +106,7 @@ public function matSolveInto(a b dest) {
 }
 
 public function matInverseInto(a dest) {
-    if matrixRows(a) != matrixCols(a) { return uint1 0 }
+    if len(a) != matColumnCount(a) { return uint1 0 }
     if !matSameShape(a dest) { return uint1 0 }
-    return matSolveInto(a matIdentity(matrixRows(a)) dest)
+    return matSolveInto(a matIdentity(len(a)) dest)
 }

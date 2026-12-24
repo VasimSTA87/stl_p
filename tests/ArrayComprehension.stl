@@ -54,3 +54,8 @@ function range(n) {
     return i = 0 i < n i++ i
 }
 writeln len(range(17))
+
+rowsTest = r = 0 r < 10 r++ (c = 0 c < 3 c++ uint16 5)
+rowsTest[9 2] = 123
+writeln rowsTest[9 2]
+writeln rowsTest[0 2]

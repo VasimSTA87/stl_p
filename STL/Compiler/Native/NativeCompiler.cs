@@ -244,6 +244,8 @@ namespace STL.Compiler.Native
         private static ValueKind ComprehensionArrayKind(ValueKind element)
         {
             if (IsSizedNumeric(element)) return TypedArrayKind(element);
+            // Nested comprehensions store row references, just like typed literals.
+            if (IsTypedArray(element)) return TypedArrayKind(ElementKind(element), TypedRank(element) + 1);
             if (element == ValueKind.String) return ValueKind.StringArray;
             if (element == ValueKind.Number || element == ValueKind.Array || element == ValueKind.StringArray)
                 return ValueKind.Array;
@@ -2138,6 +2140,8 @@ namespace STL.Compiler.Native
                 var bitwiseCall = BitwiseBuiltinExpression(call);
                 if (bitwiseCall != null) return InferExpression(bitwiseCall, locals);
                 var args = call.NativeArguments;
+                if (call.NativeName == "sizeof" && !functions.ContainsKey("sizeof"))
+                    return InferSizeOf(call, locals);
                 var types = new ValueKind[args.Count];
                 bool known = true;
                 for (int i = 0; i < args.Count; i++)
@@ -3968,6 +3972,119 @@ namespace STL.Compiler.Native
             return result;
         }
 
+        private static bool SupportsSizeOf(ValueKind kind)
+        {
+            return IsRuntimeNumericKind(kind) || kind == ValueKind.String || IsArrayKind(kind);
+        }
+
+        private static void ValidateSizeOf(ValueKind? kind)
+        {
+            if (kind.HasValue && !SupportsSizeOf(kind.Value))
+                throw new CompilerException("Native: sizeof requires a numeric value, text, array or named structure.", 0);
+        }
+
+        private ValueKind InferSizeOf(FunctionalExpression call, Dictionary<string, ValueKind?> locals)
+        {
+            if (call.NativeArguments.Count != 1) throw BuiltinArity("sizeof", 1);
+            Expression arg = call.NativeArguments[0];
+            var structure = arg as VariableExpression;
+            if (structure != null && !locals.ContainsKey(structure.NativeName))
+            {
+                string marker = StructureKey(structure.NativeName);
+                if (locals.ContainsKey(marker))
+                {
+                    foreach (var pair in locals)
+                        if (pair.Key != marker && pair.Key.StartsWith(marker, StringComparison.Ordinal))
+                            ValidateSizeOf(pair.Value);
+                    return ValueKind.uint64;
+                }
+                // Raw schema names refer to a compile-time layout, including alignment.
+                RawLayout layout;
+                if (rawDeclarations.ContainsKey(structure.NativeName) &&
+                    rawLayouts.TryGetValue(structure.NativeName, out layout)) return ValueKind.uint64;
+            }
+            ValidateSizeOf(InferExpression(arg, locals));
+            return ValueKind.uint64;
+        }
+
+        private void EmitSizeOfValue(ValueKind kind)
+        {
+            ValidateSizeOf(kind);
+            if (kind == ValueKind.Number) emitter.LoadInteger(8);
+            else if (IsSizedNumeric(kind))
+                emitter.LoadInteger((ulong)(((IsSizedInteger(kind) ? IntegerBits(kind) : FloatBits(kind)) + 7) / 8));
+            else if (kind == ValueKind.String) emitter.StringByteSize();
+            else if (IsTypedArray(kind))
+            {
+                int rank = TypedRank(kind);
+                if (rank == 1)
+                    emitter.ArrayPayloadSize(TypedArrayTag(ElementKind(kind)));
+                else
+                {
+                    // Typed multidimensional arrays are rectangular and have
+                    // fixed, positive dimensions. Each uint1 row is separately packed.
+                    int current = emitter.NewSlot(); emitter.StoreSlot(current);
+                    int rows = emitter.NewSlot(); emitter.LoadInteger(1); emitter.StoreSlot(rows);
+                    for (int i = 1; i < rank; i++)
+                    {
+                        emitter.LoadSlot(current); emitter.ArrayLength();
+                        emitter.DoubleToSizedInteger(true, 64, false, "sizeof array dimension");
+                        emitter.SizedBinary("*", rows, true); emitter.StoreSlot(rows);
+                        emitter.LoadNumber(0); emitter.ArrayGet(current, 3); emitter.StoreSlot(current);
+                    }
+                    emitter.LoadSlot(current); emitter.ArrayPayloadSize(TypedArrayTag(ElementKind(kind)));
+                    emitter.SizedBinary("*", rows, true);
+                }
+            }
+            else if (IsArrayKind(kind)) emitter.ArrayPayloadSize(0);
+            else throw new CompilerException("Native: sizeof requires a known storage type.", 0);
+        }
+
+        private void EmitSizeOfExpression(Expression arg)
+        {
+            var register = arg as FunctionalExpression;
+            if (register != null && register.NativeName.StartsWith(":", StringComparison.Ordinal) &&
+                register.NativeArguments.Count == 0)
+            {
+                EmitSizeOfValue(MachineResultKind(register.NativeName, 0));
+                return;
+            }
+            if (!EmitRuntimeRead(arg, EmitSizeOfValue))
+                EmitSizeOfValue(EmitExpression(arg));
+        }
+
+        private ValueKind EmitSizeOf(FunctionalExpression call)
+        {
+            if (call.NativeArguments.Count != 1) throw BuiltinArity("sizeof", 1);
+            Expression arg = call.NativeArguments[0];
+            var structure = arg as VariableExpression;
+            if (structure != null && !assigned.Contains(structure.NativeName))
+            {
+                string marker = StructureKey(structure.NativeName);
+                if (assigned.Contains(marker))
+                {
+                    int size = emitter.NewSlot(); emitter.LoadInteger(0); emitter.StoreSlot(size);
+                    foreach (string key in assigned)
+                    {
+                        if (key == marker || !key.StartsWith(marker, StringComparison.Ordinal)) continue;
+                        EmitSizeOfExpression(new StructureExpression(structure.NativeName, key.Substring(marker.Length)));
+                        emitter.SizedBinary("+", size, true); emitter.StoreSlot(size);
+                    }
+                    emitter.LoadSlot(size);
+                    return ValueKind.uint64;
+                }
+                RawLayout layout;
+                if (rawDeclarations.ContainsKey(structure.NativeName) &&
+                    rawLayouts.TryGetValue(structure.NativeName, out layout))
+                {
+                    emitter.LoadInteger((ulong)layout.Size);
+                    return ValueKind.uint64;
+                }
+            }
+            EmitSizeOfExpression(arg);
+            return ValueKind.uint64;
+        }
+
         private void EmitAlignmentArgument(Expression expression)
         {
             if (EmitRuntimeRead(expression, kind =>
@@ -4007,6 +4124,7 @@ namespace STL.Compiler.Native
             }
             switch (call.NativeName)
             {
+                case "sizeof": return EmitSizeOf(call);
                 case "parallelMap":
                     if (args.Count != 3) throw BuiltinArity(call.NativeName, 3);
                     string mapWorker = ForeignSignature.CallbackName(args[0]);
@@ -4337,7 +4455,7 @@ namespace STL.Compiler.Native
                 ValueKind elementKind = EmitExpression(expression.Selector);
                 ValueKind arrayKind = ComprehensionArrayKind(elementKind);
                 int packedTag = IsSizedNumeric(elementKind) ? TypedArrayTag(elementKind) : 0;
-                int elementTag = packedTag == 0 ? ArrayTag(elementKind) : packedTag;
+                int elementTag = IsTypedArray(elementKind) ? 3 : packedTag == 0 ? ArrayTag(elementKind) : packedTag;
                 int element = emitter.NewSlot(); emitter.StoreSlot(element);
 
                 // Grow geometrically. The selected value and old array stay
@@ -5891,7 +6009,7 @@ namespace STL.Compiler.Native
 
         private static readonly HashSet<string> Reserved = new HashSet<string>(
             ("extern write writeln if else while for foreach do break continue function return import struct enum public private null true false " +
-             "sin cos tan len dims shape stringToArray arrGet arrSet arrGetString arrGetArray " +
+             "sin cos tan len sizeof dims shape stringToArray arrGet arrSet arrGetString arrGetArray " +
              "readf writef move copy del " +
              "existsFile appendText input toNum " +
              "band bor bxor bnot bshl bshr ptrAlignDown ptrAlignUp addToArr gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep").Split(' '),

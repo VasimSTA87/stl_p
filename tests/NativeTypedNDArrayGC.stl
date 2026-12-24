@@ -1,15 +1,15 @@
 // Native: force several collections, preserving nested numeric arrays.
-cube = newNDArray(4 8 12 uint64 9007199254740993)
+cube = a = 0 a < 4 a++ (b = 0 b < 8 b++ (c = 0 c < 12 c++ uint64 9007199254740993))
 arrSet(cube 3 7 11 uint64 18446744073709551615)
 i = 0
 while i < 100 {
-    scratch = newMatrix(2 10 int8 3)
+    scratch = a = 0 a < 2 a++ (b = 0 b < 10 b++ int8 3)
     i += 1
 }
 gcCollect()
 writeln arrGet(cube 0 0 0)
 writeln arrGet(cube 3 7 11)
 row = arrGet(cube 3 7)
-cube = newNDArray(1 1 1 uint64 0)
+cube = { { { uint64 0 } } }
 gcCollect()
 writeln row[11]

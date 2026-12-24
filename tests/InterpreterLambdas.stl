@@ -52,6 +52,13 @@ doubleIt = (x) => x * 3
 writeln doubleIt(4)
 writeln alias(4)
 
-functions = newArray(alias doubleIt)
+functions = { alias doubleIt }
 selected = arrGet(functions 1)
 writeln selected(3)
+
+// A lambda inside a condition's argument list is not its body separator.
+if apply((x) => x > 0 5) => writeln 17
+
+// Restore lambda expression syntax when entering an arrow statement body.
+if true => triple = x => x * 3
+writeln triple(6)

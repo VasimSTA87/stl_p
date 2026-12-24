@@ -24,7 +24,7 @@ function testRandomStreams() {
         if stlTestFraction >= float64 1 { return 11 }
         stlTestDrawIndex++
     }
-    stlTestDeck = newArray(uint8 1 2 3 4 5)
+    stlTestDeck = { uint8 1 2 3 4 5 }
     randomShuffle(stlTestDeck stlTestStream)
     collectionsSort(stlTestDeck)
     stlTestCard = 0
@@ -36,20 +36,20 @@ function testRandomStreams() {
 }
 
 function testStatsValues() {
-    stlTestValues = newArray(5 1 4 2 3)
+    stlTestValues = { 5 1 4 2 3 }
     if statsMean(stlTestValues) != float64 3 { return 20 }
     if statsMedian(stlTestValues) != float64 3 { return 21 }
     if stlTestValues[0] != 5 { return 22 }
     if statsRange(stlTestValues) != float64 4 { return 23 }
     if mathAbs(statsVariance(stlTestValues) - float64 2) > float64 0.000001 { return 24 }
     if mathAbs(statsSampleVariance(stlTestValues) - float64 2.5) > float64 0.000001 { return 25 }
-    stlTestEven = newArray(int16 2 4 6 8)
+    stlTestEven = { int16 2 4 6 8 }
     if statsMedianSorted(stlTestEven) != float64 5 { return 26 }
     if statsQuantileSorted(stlTestEven 0.25) != float64 3.5 { return 27 }
     if statsQuantile(stlTestEven 2) != float64 8 { return 28 }
-    if statsMedian(newArray(0)) != float64 0 { return 29 }
-    if mathAbs(statsStdDev(newArray(2 4 4 4 5 5 7 9)) - float64 2) > float64 0.000001 { return 30 }
-    if statsSampleStdDev(newArray(1 2 3)) != float64 1 { return 31 }
+    if statsMedian({}) != float64 0 { return 29 }
+    if mathAbs(statsStdDev({ 2 4 4 4 5 5 7 9 }) - float64 2) > float64 0.000001 { return 30 }
+    if statsSampleStdDev({ 1 2 3 }) != float64 1 { return 31 }
     return 0
 }
 

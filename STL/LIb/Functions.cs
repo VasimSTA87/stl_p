@@ -15,6 +15,7 @@ namespace STL.LIb
             {"cos", new CosFunction()},
             {"tan", new TanFunction()},
             {"len", new Length()},
+            {"sizeof", new SizeOfFunction()},
             {"dims", new DimensionsFunction()},
             {"shape", new DimensionsFunction()},
             {"stringToArray", new StringToArray()},
@@ -316,6 +317,47 @@ namespace STL.LIb
             {
                 return new DoubleValue(args.Length);
             }
+        }
+    }
+
+    // Language-level payload size, not the size of CLR wrapper objects.
+    internal sealed class SizeOfFunction : Function
+    {
+        internal static ulong Size(Value value)
+        {
+            var number = value as SizedNumber;
+            if (number != null) return (ulong)SizedTypes.ByteWidth(number.Kind);
+            if (value is DoubleValue) return 8;
+            var text = value as StringValue;
+            if (text != null)
+                return (ulong)new System.Text.UTF8Encoding(false, true).GetByteCount(text.ToString());
+            var array = value as ArrayValue;
+            if (array != null)
+            {
+                ulong count = (ulong)array.Length();
+                if (array.TypedRank == 0) return count * 16; // native legacy cell (payload + tag)
+                if (array.TypedRank > 1)
+                {
+                    ulong bytes = 0;
+                    for (int i = 0; i < array.Length(); i++)
+                        bytes = checked(bytes + Size(array.GetValue(i)));
+                    return bytes;
+                }
+                if (array.ElementKind == "uint1") return (count + 7) / 8;
+                return checked(count * (ulong)SizedTypes.ByteWidth(array.ElementKind));
+            }
+            throw SizedTypes.Error("sizeof requires a numeric value, text, array or named structure.");
+        }
+
+        internal static Value Result(ulong bytes)
+        {
+            return new SizedNumber("uint64", (decimal)bytes);
+        }
+
+        public Value Execute(Value[] args)
+        {
+            BuiltinArgs.Require(args, 1, "sizeof");
+            return Result(Size(args[0]));
         }
     }
 

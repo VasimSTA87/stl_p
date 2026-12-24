@@ -4,7 +4,7 @@
 public function minHeapCreate(capacity) {
     stlHeapCap = int64 capacity
     if stlHeapCap < int64 0 { stlHeapCap = int64 0 }
-    return newNDArray(stlHeapCap + int64 1 int64 0)
+    return stlFillIndex = uint64 0 stlFillIndex < uint64 (stlHeapCap + int64 1) stlFillIndex += uint64 1 int64 0
 }
 
 public function minHeapSize(items) {

@@ -5,7 +5,7 @@
 public function dequeCreate(capacity) {
     stlDQCapacity = int64 capacity
     if stlDQCapacity < int64 0 { stlDQCapacity = int64 0 }
-    return newNDArray(stlDQCapacity + int64 2 int64 0)
+    return stlFillIndex = uint64 0 stlFillIndex < uint64 (stlDQCapacity + int64 2) stlFillIndex += uint64 1 int64 0
 }
 
 public function dequeSize(items) {

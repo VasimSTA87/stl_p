@@ -9,7 +9,7 @@ public function weightedCreate(vertices capacity) {
     stlWCap = int64 capacity
     if stlWN < int64 0 { stlWN = int64 0 }
     if stlWCap < int64 0 { stlWCap = int64 0 }
-    stlWNew = newNDArray(int64 3 + stlWN + int64 3 * stlWCap int64 0)
+    stlWNew = stlFillIndex = uint64 0 stlFillIndex < uint64 (int64 3 + stlWN + int64 3 * stlWCap) stlFillIndex += uint64 1 int64 0
     stlWNew[0] = stlWN
     stlWNew[2] = stlWCap
     return stlWNew

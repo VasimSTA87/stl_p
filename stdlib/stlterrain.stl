@@ -6,7 +6,7 @@ import stl stlcostroute
 
 // All cells initially cost one. First two slots preserve grid dimensions.
 public function terrainCreate(grid) {
-    stlTerrainNew = newNDArray(int64 len(grid) int64 1)
+    stlTerrainNew = stlFillIndex = uint64 0 stlFillIndex < uint64 (int64 len(grid)) stlFillIndex += uint64 1 int64 1
     stlTerrainNew[0] = grid[0]
     stlTerrainNew[1] = grid[1]
     return stlTerrainNew

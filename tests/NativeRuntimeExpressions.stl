@@ -23,7 +23,7 @@ writeln !(a < b)
 writeln -b
 writeln "value=" + (a + b)
 // Typed arrays accept runtime values and indices without an explicit cast.
-values = newArray(int64 0 a b)
+values = { int64 0 a b }
 values[0] = a + b
 idx = int8 0
 if flag {

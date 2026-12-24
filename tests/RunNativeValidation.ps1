@@ -61,6 +61,7 @@ try {
     $results += Invoke-Suite 'editor-worker' (Join-Path $PSScriptRoot 'EditorWorkerSmoke.ps1') '' 'Exe'
     $results += Invoke-Suite 'no-emulated-lowlevel' (Join-Path $PSScriptRoot 'NoEmulatedLowLevelSmoke.ps1') '' 'Exe'
     $results += Invoke-Suite 'typed-bitwise' (Join-Path $PSScriptRoot 'TypedBitwiseSmoke.ps1') ''
+    $results += Invoke-Suite 'sizeof' (Join-Path $PSScriptRoot 'SizeOfSmoke.ps1') ''
     $results += Invoke-Suite 'ternary' (Join-Path $PSScriptRoot 'TernarySmoke.ps1') ''
     $results += Invoke-Suite 'array-memory' (Join-Path $PSScriptRoot 'NativeArrayMemorySmoke.ps1') ''
     $results += Invoke-Suite 'array-comprehension' (Join-Path $PSScriptRoot 'ArrayComprehensionSmoke.ps1') ''

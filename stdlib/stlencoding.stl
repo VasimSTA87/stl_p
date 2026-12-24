@@ -45,9 +45,9 @@ public function encodingIsHex(text) {
 
 // Empty array for invalid input. Use encodingIsHex to distinguish empty text.
 public function encodingFromHex(text) {
-    if !encodingIsHex(text) { return newArray(0) }
+    if !encodingIsHex(text) { return {} }
     stlEncPairs = len(text) / 2
-    stlEncBytes = newArray(stlEncPairs)
+    stlEncBytes = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlEncPairs) stlFillIndex += uint64 1 0
     stlEncPair = 0
     while stlEncPair < stlEncPairs {
         stlEncHigh = encodingHexDigit(text[stlEncPair * 2])
@@ -159,14 +159,14 @@ public function encodingUtf8Decode(data) {
         if stlEncScalar >= 128 { stlEncDecodeIndex++ }
         if stlEncScalar >= 2048 { stlEncDecodeIndex++ }
         if stlEncScalar < 65536 {
-            stlEncBmp = newArray((stlEncScalar & 255) (stlEncScalar >> 8))
+            stlEncBmp = { (stlEncScalar & 255) (stlEncScalar >> 8) }
             stlEncDecodeOut = stlEncDecodeOut + utf16Decode(stlEncBmp 1)
         } else {
             stlEncDecodeIndex++
             stlEncExtra = stlEncScalar - 65536
             stlEncFirst = 55296 + (stlEncExtra >> 10)
             stlEncSecond = 56320 + (stlEncExtra & 1023)
-            stlEncPairBytes = newArray((stlEncFirst & 255) (stlEncFirst >> 8) (stlEncSecond & 255) (stlEncSecond >> 8))
+            stlEncPairBytes = { (stlEncFirst & 255) (stlEncFirst >> 8) (stlEncSecond & 255) (stlEncSecond >> 8) }
             stlEncDecodeOut = stlEncDecodeOut + utf16Decode(stlEncPairBytes 2)
         }
     }
@@ -183,9 +183,9 @@ public function encodingUtf8FromScalars(points) {
     stlEncByteCount = 0
     while stlEncPointIndex < stlEncPointCount {
         stlEncPoint = points[stlEncPointIndex]
-        if stlEncPoint > uint32 1114111 { return newArray(0) }
+        if stlEncPoint > uint32 1114111 { return {} }
         if stlEncPoint >= uint32 55296 {
-            if stlEncPoint <= uint32 57343 { return newArray(0) }
+            if stlEncPoint <= uint32 57343 { return {} }
         }
         stlEncByteCount++
         if stlEncPoint >= uint32 128 { stlEncByteCount++ }
@@ -193,7 +193,7 @@ public function encodingUtf8FromScalars(points) {
         if stlEncPoint >= uint32 65536 { stlEncByteCount++ }
         stlEncPointIndex++
     }
-    stlEncOutput = newArray(stlEncByteCount)
+    stlEncOutput = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlEncByteCount) stlFillIndex += uint64 1 0
     stlEncPointIndex = 0
     stlEncWrite = 0
     while stlEncPointIndex < stlEncPointCount {

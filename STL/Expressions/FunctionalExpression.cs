@@ -39,6 +39,32 @@ namespace STL.Expressions
         {
             if (STL.Compiler.Native.NativeCompiler.IsMachineIntrinsic(name))
                 throw new StlException(StlErrorKind.Runtime, "'" + name + "' requires the STL Native x64 compiler; no interpreter emulation is available.");
+            // Size queries on register names do not read or emulate the register.
+            // Named structures are field tables, not first-class Value objects.
+            if (name == "sizeof" && Variables.FindLambda(name) == null &&
+                Functions.Get(name) is SizeOfFunction)
+            {
+                if (arguments.Count != 1)
+                    throw SizedTypes.Error("sizeof expects one argument.");
+                var register = arguments[0] as FunctionalExpression;
+                if (register != null && register.NativeName.StartsWith(":", System.StringComparison.Ordinal)
+                    && register.NativeArguments.Count == 0)
+                {
+                    int index;
+                    int width = STL.Compiler.Native.X64Emitter.RegisterWidth(register.NativeName, out index);
+                    if (width == 0) throw SizedTypes.Error("Unsupported register " + register.NativeName + ".");
+                    return SizeOfFunction.Result((ulong)(width / 8));
+                }
+                var structure = arguments[0] as VariableExpression;
+                if (!Variables.InNumericWorker && structure != null &&
+                    !Variables.IsExists(structure.NativeName) && Structures.IsExistsStructure(structure.NativeName))
+                {
+                    ulong bytes = 0;
+                    foreach (Value field in Structures.GetStructure(structure.NativeName).Values)
+                        bytes = checked(bytes + SizeOfFunction.Size(field));
+                    return SizeOfFunction.Result(bytes);
+                }
+            }
             Value[] values = new Value[arguments.Count];
             int size = arguments.Count;
             for (int i = 0; i < size; i++)

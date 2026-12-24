@@ -71,6 +71,16 @@ namespace STL.Expressions
                 }
                 if (compatible) return ArrayValue.FromTypedInitializers(result);
             }
+            if (result.Length > 0 && result[0] is ArrayValue row && row.TypedRank > 0)
+            {
+                foreach (Value item in result)
+                {
+                    var child = item as ArrayValue;
+                    if (child == null || child.ElementKind != row.ElementKind || child.TypedRank != row.TypedRank)
+                        return new ArrayValue(result);
+                }
+                return ArrayValue.FromLiteral(result, row.ElementKind, row.TypedRank + 1);
+            }
             return new ArrayValue(result);
         }
     }

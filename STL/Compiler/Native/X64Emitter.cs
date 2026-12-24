@@ -5393,6 +5393,40 @@ namespace STL.Compiler.Native
             RaxToValue();
         }
 
+        // Query the existing array's payload without the transfer API's
+        // integer-only restriction or 64 MiB serialization limit.
+        public void ArrayPayloadSize(int tag)
+        {
+            ValueToRax();
+            Emit(0x48, 0x89, 0xC1); // mov rcx,rax
+            CheckRcxNonzero("sizeof: null array");
+            Emit(0x83, 0x79, 0xFC, (byte)(tag == 0 ? 2 : 4));
+            RuntimeCheck(0x84, "sizeof: array storage kind mismatch");
+            if (tag != 0)
+            {
+                Emit(0x48, 0x83, 0x79, 0x08, (byte)tag);
+                RuntimeCheck(0x84, "sizeof: array element type mismatch");
+            }
+            Emit(0x48, 0x8B, 0x01); // element count
+            int width = tag == 0 ? 16 : PackedWidth(tag);
+            if (width == 0)
+            {
+                Emit(0x48, 0x83, 0xC0, 0x07); // ceil(count/8)
+                Emit(0x48, 0xC1, 0xE8, 0x03);
+            }
+            else if (width > 1)
+                Emit(0x48, 0xC1, 0xE0, (byte)(width == 16 ? 4 : width == 8 ? 3 : width == 4 ? 2 : 1));
+            RaxToValue();
+        }
+
+        public void StringByteSize()
+        {
+            ValueToRax();
+            Emit(0x48, 0x89, 0xC1); // strlen argument
+            CallImport(PeWriter.StrlenIat);
+            RaxToValue();
+        }
+
         private void CheckPackedCapacity(int bytes, int capacity)
         {
             LoadSlot(bytes); ValueToRax();

@@ -14,7 +14,7 @@ function onTestDialog(testWnd testMsg testW testL) {
     return 0
 }
 
-testTemplate = newArray(128, 8, 200, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 170, 0,
-    70, 0, 0, 0, 0, 0, 83, 0, 84, 0, 76, 0, 32, 0, 84, 0,
-    101, 0, 115, 0, 116, 0, 0, 0)
+testTemplate = { 128 8 200 128 0 0 0 0 0 0 0 0 0 0 170 0
+    70 0 0 0 0 0 83 0 84 0 76 0 32 0 84 0
+    101 0 115 0 116 0 0 0 }
 writeln dialogBox(dialogModule(0), testTemplate, 0, "onTestDialog", 42)

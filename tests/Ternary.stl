@@ -11,7 +11,7 @@ writeln len(10 > 4 ? "abc" ; "x")
 writeln true ? uint64 9007199254740993 ; uint64 9007199254740994
 writeln false ? uint64 9007199254740993 ; uint64 9007199254740994
 
-array = true ? newArray(1 2) ; newArray(3 4)
+array = true ? { 1 2 } ; { 3 4 }
 writeln array[1]
 
 function predicate() {

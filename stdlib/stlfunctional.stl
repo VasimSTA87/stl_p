@@ -9,7 +9,7 @@
 // One callback invocation per element, in index order.
 public function map(array callback) {
     stlFnMapEnd = uint64 len(array)
-    stlFnMapResult = newArray(stlFnMapEnd)
+    stlFnMapResult = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlFnMapEnd) stlFillIndex += uint64 1 0
     stlFnMapIndex = uint64 0
     while stlFnMapIndex < stlFnMapEnd {
         stlFnMapResult[stlFnMapIndex] = callback(array[stlFnMapIndex])
@@ -22,7 +22,7 @@ public function map(array callback) {
 // their order. Uses a temporary array of at most the input length.
 public function filter(array callback) {
     stlFnFilterEnd = uint64 len(array)
-    stlFnFilterBuffer = newArray(stlFnFilterEnd)
+    stlFnFilterBuffer = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlFnFilterEnd) stlFillIndex += uint64 1 0
     stlFnFilterIndex = uint64 0
     stlFnFilterCount = uint64 0
     while stlFnFilterIndex < stlFnFilterEnd {
@@ -33,7 +33,7 @@ public function filter(array callback) {
         }
         stlFnFilterIndex += uint64 1
     }
-    stlFnFilterResult = newArray(stlFnFilterCount)
+    stlFnFilterResult = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlFnFilterCount) stlFillIndex += uint64 1 0
     stlFnFilterIndex = uint64 0
     while stlFnFilterIndex < stlFnFilterCount {
         stlFnFilterResult[stlFnFilterIndex] = stlFnFilterBuffer[stlFnFilterIndex]

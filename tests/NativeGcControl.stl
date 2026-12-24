@@ -8,8 +8,8 @@ function requestBatch(n) {
     return uint64 18446744073709551615
 }
 
-a = newArray("keep" + " me" "other")
-b = newArray(uint16 21 42)
+a = { ("keep" + " me") "other" }
+b = { uint16 21 42 }
 baseline = gcCollections()
 first = threadStart("requestBatch" 1000)
 second = threadStart("requestBatch" 1000)

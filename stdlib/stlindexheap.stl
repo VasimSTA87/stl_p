@@ -4,7 +4,7 @@
 public function indexHeapCreate(capacity) {
     stlIHCap = int64 capacity
     if stlIHCap < int64 0 { stlIHCap = int64 0 }
-    stlIHNew = newNDArray(int64 2 + stlIHCap * int64 3 int64 0)
+    stlIHNew = stlFillIndex = uint64 0 stlFillIndex < uint64 (int64 2 + stlIHCap * int64 3) stlFillIndex += uint64 1 int64 0
     stlIHNew[0] = stlIHCap
     return stlIHNew
 }

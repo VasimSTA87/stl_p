@@ -33,9 +33,9 @@ memoryBlock = memoryResizeZeroed(memoryBlock 8)
 if memSize(memoryBlock) != uint64 8 { memoryFailures++ }
 memFree(memoryBlock)
 if memLiveCount() != memoryBefore { memoryFailures++ }
-memoryBytes = newArray(uint8 0 1 127 128 255)
+memoryBytes = { uint8 0 1 127 128 255 }
 if hashX64Fnv1a32(memoryBytes) != hashFnv1a32(memoryBytes) { memoryFailures++ }
-if hashX64Fnv1a32(newArray(0)) != uint32 #811C9DC5 { memoryFailures++ }
+if hashX64Fnv1a32({}) != uint32 #811C9DC5 { memoryFailures++ }
 if memoryFailures == 0 {
     writeln "PASS STL memory"
 } else {

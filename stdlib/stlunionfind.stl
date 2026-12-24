@@ -4,7 +4,7 @@
 public function ufCreate(size) {
     stlUfN = int64 size
     if stlUfN < int64 0 { stlUfN = int64 0 }
-    stlUfNew = newNDArray(stlUfN + int64 1 int64 0)
+    stlUfNew = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlUfN + int64 1) stlFillIndex += uint64 1 int64 0
     stlUfNew[0] = stlUfN
     while stlUfN > int64 0 {
         stlUfNew[stlUfN] = int64 -1

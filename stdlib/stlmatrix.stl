@@ -1,17 +1,27 @@
-// Dense nonempty float64 matrices. Use newMatrix(rows cols float64 0).
+// Allocate a separate typed row for each iteration.
+public function matFilled(rowCount colCount fillValue) {
+    return stlRow = 0 stlRow < rowCount stlRow++ (stlCol = 0 stlCol < colCount stlCol++ float64 fillValue)
+}
+
+public function matColumnCount(values) {
+    if len(values) == 0 { return 0 }
+    return len(arrGetArray(values 0))
+}
+
+// Dense nonempty float64 arrays.
 // Into functions accept an existing float64 destination, including an input.
 // They return 0 on a dimension mismatch without modifying the destination.
 public function matSameShape(a b) {
-    if matrixRows(a) != matrixRows(b) { return uint1 0 }
-    if matrixCols(a) != matrixCols(b) { return uint1 0 }
+    if len(a) != len(b) { return uint1 0 }
+    if matColumnCount(a) != matColumnCount(b) { return uint1 0 }
     return uint1 1
 }
 
 public function matIdentity(size) {
-    stlIdMatrix = newMatrix(size size float64 0)
+    stlIdMatrix = matFilled(size size float64 0)
     stlIdI = 0
-    while stlIdI < matrixRows(stlIdMatrix) {
-        matrixSet(stlIdMatrix stlIdI stlIdI float64 1)
+    while stlIdI < len(stlIdMatrix) {
+        arrSet(stlIdMatrix stlIdI stlIdI float64 1)
         stlIdI++
     }
     return stlIdMatrix
@@ -20,10 +30,10 @@ public function matIdentity(size) {
 public function matCopyInto(a dest) {
     if !matSameShape(a dest) { return uint1 0 }
     stlCopyR = 0
-    while stlCopyR < matrixRows(a) {
+    while stlCopyR < len(a) {
         stlCopyC = 0
-        while stlCopyC < matrixCols(a) {
-            matrixSet(dest stlCopyR stlCopyC matrixGet(a stlCopyR stlCopyC))
+        while stlCopyC < matColumnCount(a) {
+            arrSet(dest stlCopyR stlCopyC arrGet(a stlCopyR stlCopyC))
             stlCopyC++
         }
         stlCopyR++
@@ -32,18 +42,18 @@ public function matCopyInto(a dest) {
 }
 
 public function matCopy(a) {
-    stlCopyNew = newMatrix(matrixRows(a) matrixCols(a) float64 0)
+    stlCopyNew = matFilled(len(a) matColumnCount(a) float64 0)
     matCopyInto(a stlCopyNew)
     return stlCopyNew
 }
 
 public function matTranspose(a) {
-    stlTrans = newMatrix(matrixCols(a) matrixRows(a) float64 0)
+    stlTrans = matFilled(matColumnCount(a) len(a) float64 0)
     stlTransR = 0
-    while stlTransR < matrixRows(a) {
+    while stlTransR < len(a) {
         stlTransC = 0
-        while stlTransC < matrixCols(a) {
-            matrixSet(stlTrans stlTransC stlTransR matrixGet(a stlTransR stlTransC))
+        while stlTransC < matColumnCount(a) {
+            arrSet(stlTrans stlTransC stlTransR arrGet(a stlTransR stlTransC))
             stlTransC++
         }
         stlTransR++
@@ -56,11 +66,11 @@ public function matAddScaledInto(a b factor dest) {
     if !matSameShape(a b) { return uint1 0 }
     if !matSameShape(a dest) { return uint1 0 }
     stlAddR = 0
-    while stlAddR < matrixRows(a) {
+    while stlAddR < len(a) {
         stlAddC = 0
-        while stlAddC < matrixCols(a) {
-            stlAddValue = matrixGet(a stlAddR stlAddC) + float64 factor * matrixGet(b stlAddR stlAddC)
-            matrixSet(dest stlAddR stlAddC stlAddValue)
+        while stlAddC < matColumnCount(a) {
+            stlAddValue = arrGet(a stlAddR stlAddC) + float64 factor * arrGet(b stlAddR stlAddC)
+            arrSet(dest stlAddR stlAddC stlAddValue)
             stlAddC++
         }
         stlAddR++
@@ -77,7 +87,7 @@ public function matSubInto(a b dest) {
 }
 
 public function matScale(a factor) {
-    stlScaleNew = newMatrix(matrixRows(a) matrixCols(a) float64 0)
+    stlScaleNew = matFilled(len(a) matColumnCount(a) float64 0)
     matAddScaledInto(stlScaleNew a factor stlScaleNew)
     return stlScaleNew
 }
@@ -85,13 +95,13 @@ public function matScale(a factor) {
 // Transpose once to read both operands row by row. A temporary result
 // permits matMulInto(a a a) without overwriting unread elements.
 public function matMulInto(a b dest) {
-    stlMulM = matrixRows(a)
-    stlMulN = matrixCols(b)
-    stlMulK = matrixCols(a)
-    if stlMulK != matrixRows(b) { return uint1 0 }
-    if matrixRows(dest) != stlMulM || matrixCols(dest) != stlMulN { return uint1 0 }
+    stlMulM = len(a)
+    stlMulN = matColumnCount(b)
+    stlMulK = matColumnCount(a)
+    if stlMulK != len(b) { return uint1 0 }
+    if len(dest) != stlMulM || matColumnCount(dest) != stlMulN { return uint1 0 }
     stlMulBT = matTranspose(b)
-    stlMulTmp = newMatrix(stlMulM stlMulN float64 0)
+    stlMulTmp = matFilled(stlMulM stlMulN float64 0)
     stlMulI = 0
     while stlMulI < stlMulM {
         stlMulJ = 0
@@ -99,10 +109,10 @@ public function matMulInto(a b dest) {
             stlMulSum = float64 0
             stlMulP = 0
             while stlMulP < stlMulK {
-                stlMulSum += matrixGet(a stlMulI stlMulP) * matrixGet(stlMulBT stlMulJ stlMulP)
+                stlMulSum += arrGet(a stlMulI stlMulP) * arrGet(stlMulBT stlMulJ stlMulP)
                 stlMulP++
             }
-            matrixSet(stlMulTmp stlMulI stlMulJ stlMulSum)
+            arrSet(stlMulTmp stlMulI stlMulJ stlMulSum)
             stlMulJ++
         }
         stlMulI++
@@ -111,14 +121,14 @@ public function matMulInto(a b dest) {
 }
 
 public function matVecInto(a vector dest) {
-    if matrixCols(a) != len(vector) || matrixRows(a) != len(dest) { return uint1 0 }
-    stlMVTemp = newNDArray(len(dest) float64 0)
+    if matColumnCount(a) != len(vector) || len(a) != len(dest) { return uint1 0 }
+    stlMVTemp = stlFillIndex = uint64 0 stlFillIndex < uint64 (len(dest)) stlFillIndex += uint64 1 float64 0
     stlMVR = 0
     while stlMVR < len(dest) {
         stlMVSum = float64 0
         stlMVC = 0
         while stlMVC < len(vector) {
-            stlMVSum += matrixGet(a stlMVR stlMVC) * vector[stlMVC]
+            stlMVSum += arrGet(a stlMVR stlMVC) * vector[stlMVC]
             stlMVC++
         }
         stlMVTemp[stlMVR] = stlMVSum

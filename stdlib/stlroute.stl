@@ -6,7 +6,7 @@ import stl stldeque
 public function routeTree(size) {
     stlRtN = int64 size
     if stlRtN < int64 0 { stlRtN = int64 0 }
-    stlRtTree = newNDArray(int64 1 + stlRtN * int64 2 int64 0)
+    stlRtTree = stlFillIndex = uint64 0 stlFillIndex < uint64 (int64 1 + stlRtN * int64 2) stlFillIndex += uint64 1 int64 0
     stlRtTree[0] = stlRtN
     return stlRtTree
 }
@@ -46,7 +46,7 @@ public function routeParent(tree vertex) {
 public function routePath(tree target) {
     stlPathV = int64 target
     stlPathCount = routeDistance(tree stlPathV) + int64 1
-    stlPathResult = newNDArray(stlPathCount + int64 1 int64 0)
+    stlPathResult = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlPathCount + int64 1) stlFillIndex += uint64 1 int64 0
     stlPathResult[0] = stlPathCount
     while stlPathCount > int64 0 {
         stlPathResult[stlPathCount] = stlPathV

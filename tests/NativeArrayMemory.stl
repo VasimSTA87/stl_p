@@ -1,5 +1,5 @@
 // Exact integer bytes, independent copies, and function result inference.
-a = newArray(uint64 18446744073709551615 uint64 #FEDCBA9876543210)
+a = { uint64 18446744073709551615 uint64 #FEDCBA9876543210 }
 writeln arrayByteSize(a)
 p = arrayToMem(a)
 writeln memLoad64(p)
@@ -36,26 +36,26 @@ memFree(q)
 memFree(p)
 
 // Signed, unsigned, and bit-packed integer representations.
-s8 = newArray(int8 -128 int8 127)
+s8 = { int8 -128 int8 127 }
 p = arrayToMem(s8)
 writeln arrayByteSize(s8)
 r8 = memToArray(p 2 2 int8 0)
 writeln r8[0]
 writeln r8[1]
 memFree(p)
-s16 = newArray(int16 -32768 int16 32767)
+s16 = { int16 -32768 int16 32767 }
 p = arrayToMem(s16)
 writeln arrayByteSize(s16)
 r16 = memToArray(p 4 2 int16 0)
 writeln r16[0]
 memFree(p)
-s32 = newArray(int32 -2147483648 int32 2147483647)
+s32 = { int32 -2147483648 int32 2147483647 }
 p = arrayToMem(s32)
 writeln arrayByteSize(s32)
 r32 = memToArray(p 8 2 int32 0)
 writeln r32[0]
 memFree(p)
-s64 = newArray(int64 -9223372036854775808 int64 9223372036854775807)
+s64 = { int64 -9223372036854775808 int64 9223372036854775807 }
 p = arrayToMem(s64)
 writeln arrayByteSize(s64)
 r64 = memToArray(p 16 2 int64 0)
@@ -63,23 +63,23 @@ writeln r64[0]
 writeln r64[1]
 memFree(p)
 
-u8 = newArray(uint8 0 uint8 255)
+u8 = { uint8 0 uint8 255 }
 p = arrayToMem(u8)
 u8copy = memToArray(p 2 2 uint8 0)
 writeln u8copy[1]
 memFree(p)
-u16 = newArray(uint16 0 uint16 65535)
+u16 = { uint16 0 uint16 65535 }
 p = arrayToMem(u16)
 u16copy = memToArray(p 4 2 uint16 0)
 writeln u16copy[1]
 memFree(p)
-u32 = newArray(uint32 0 uint32 4294967295)
+u32 = { uint32 0 uint32 4294967295 }
 p = arrayToMem(u32)
 u32copy = memToArray(p 8 2 uint32 0)
 writeln u32copy[1]
 memFree(p)
 
-bits = newArray(uint1 1 0 1 0 1 0 1 0 1 1)
+bits = { uint1 1 0 1 0 1 0 1 0 1 1 }
 writeln arrayByteSize(bits)
 p = arrayToMem(bits)
 writeln memLoad8(p)
@@ -93,7 +93,7 @@ writeln memLoad8(ptrIndex(p 1 1))
 memFree(p)
 
 // A rank-one row can be serialized, but a noncontiguous matrix cannot.
-m = newNDArray(2 3 uint8 7)
+m = { uint8 7 7 7; 7 7 7; }
 row = arrGetArray(m 1)
 writeln arrayByteSize(row)
 p = arrayToMem(row)

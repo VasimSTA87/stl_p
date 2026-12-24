@@ -97,7 +97,7 @@ public function statsMedianSorted(data) {
 public function statsQuantile(data probability) {
     stlQuantCopySize = len(data)
     if stlQuantCopySize == 0 { return float64 0 }
-    stlQuantCopy = newNDArray(stlQuantCopySize float64 0)
+    stlQuantCopy = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlQuantCopySize) stlFillIndex += uint64 1 float64 0
     stlQuantCopyIndex = 0
     while stlQuantCopyIndex < stlQuantCopySize {
         stlQuantCopy[stlQuantCopyIndex] = float64 data[stlQuantCopyIndex]

@@ -61,13 +61,13 @@ try {
     $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeGcControl.expected.txt')).Trim() -replace "`r`n","`n"
     Test-Run $source $expected
     Test-Run 'writeln gcThreshold() writeln gcSetThreshold(262144) writeln gcThreshold() writeln gcSetThreshold(8388608)' "8388608`n8388608`n262144`n262144"
-    Test-Run 'writeln gcRequest() a=newArray(uint8 1 2) writeln gcCompleted() writeln gcBudgetBytes() writeln a[1]' "1`n1`n131072`n2"
+    Test-Run 'writeln gcRequest() a={ uint8 1 2 } writeln gcCompleted() writeln gcBudgetBytes() writeln a[1]' "1`n1`n131072`n2"
     Test-Run 'gcRequest() gcCollect() writeln gcCompleted() writeln gcPoll() writeln gcBudgetBytes()' "1`n0`n0"
     Test-Run 'function issue() { t=gcRequest() if gcPending() { return gcRequested() } return gcCompleted() } a=threadStart("issue") writeln threadJoin(a) writeln gcCompleted()' "1`n1"
-    Test-Run 'function dropArray() { a=newArray(uint8 1 2) return 0 } dropArray() gcCollect() writeln gcLastFreedBytes()>uint64 0 writeln gcFreedBytes()>=gcLastFreedBytes()' "1`n1"
+    Test-Run 'function dropArray() { a={ uint8 1 2 } return 0 } dropArray() gcCollect() writeln gcLastFreedBytes()>uint64 0 writeln gcFreedBytes()>=gcLastFreedBytes()' "1`n1"
     Test-Run 'writeln gcEnabled() writeln gcDisable() writeln gcDisable() writeln gcEnabled() writeln gcEnable() writeln gcEnable() writeln gcEnabled()' "1`n1`n0`n0`n0`n1`n1"
-    Test-Run 'gcDisable() gcSetThreshold(131072) a=newArray(uint8 1 2) gcRequest() b=newArray(uint8 3 4) writeln gcCollections() writeln gcPending() writeln gcPoll() gcCollect() writeln gcCollections() writeln gcEnabled() writeln a[1] writeln b[1]' "0`n1`n1`n2`n0`n2`n4"
-    Test-Run 'function ask() { if gcEnabled() { return uint64 0 } return gcRequest() } function job() { return ask() } gcDisable() t=threadStart("job") writeln threadJoin(t) writeln gcPending() gcEnable() writeln gcPending() a=newArray(uint8 1 2) writeln gcCompleted()' "1`n1`n1`n1"
+    Test-Run 'gcDisable() gcSetThreshold(131072) a={ uint8 1 2 } gcRequest() b={ uint8 3 4 } writeln gcCollections() writeln gcPending() writeln gcPoll() gcCollect() writeln gcCollections() writeln gcEnabled() writeln a[1] writeln b[1]' "0`n1`n1`n2`n0`n2`n4"
+    Test-Run 'function ask() { if gcEnabled() { return uint64 0 } return gcRequest() } function job() { return ask() } gcDisable() t=threadStart("job") writeln threadJoin(t) writeln gcPending() gcEnable() writeln gcPending() a={ uint8 1 2 } writeln gcCompleted()' "1`n1`n1`n1"
     Test-Run 'function twice(x) { return x+x } function plusOne(x) { return twice(x)+uint64 1 } function job(x) { return plusOne(x) } writeln twice(uint64 21) writeln threadJoin(threadStart("job" 20))' "42`n41"
     Test-Run 'function localRead(x) { p=memAlloc(8) memStore64(p x) return memLoad64(p) } function job(x) { return localRead(x) } writeln threadJoin(threadStart("job" 42)) writeln memLiveCount()' "42`n0"
     Test-Run 'gcSetThreshold(131071)' 'threshold below 128 KiB' 2
@@ -174,7 +174,7 @@ try {
         'function worker(x) { threadCount() return x } threadStart("worker" 1)',
         'function worker(x) { threadStart("worker" x) return x } threadStart("worker" 1)',
         'function inner(x) { writeln x return x } function worker(x) { return inner(x) } threadStart("worker" 1)',
-        'function worker(x) { a = newArray(1 2) return x } threadStart("worker" 1)',
+        'function worker(x) { a = { 1 2 } return x } threadStart("worker" 1)',
         'function worker(x) { return uint64 "text" } threadStart("worker" 1)',
         'function worker(x) { threadSleep(0) return x } writeln parallelPair("worker" 1 2)',
         'function threadStart(x) { return x }',

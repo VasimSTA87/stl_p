@@ -14,3 +14,37 @@ writeln choose(8 3)
 writeln choose(2 9)
 writeln identity(uint64 9007199254740993)
 writeln (2 + 3) * 4
+
+flag = 1
+if flag => writeln 11
+if (flag) => writeln 12
+
+left = 3
+right = 5
+if left > right => writeln 0
+else => writeln 13
+
+if left > right => writeln 0
+else if right > left => writeln 14
+else => writeln 0
+
+isPositive = value => value > 0
+if isPositive(left) => writeln 15
+
+for i = 0 i < 3 i++ => writeln i
+
+step = 2
+total = 0
+for j = 0 j < 5 j += step => total += j
+writeln total
+
+for k = 0 k < 5 k++ => {
+    if k == 1 => continue
+    if k == 3 => break
+    write k
+}
+writeln ""
+
+if flag { writeln 16 }
+for m = 0 m < 2 m++ { write m }
+writeln ""

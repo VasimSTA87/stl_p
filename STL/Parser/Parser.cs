@@ -12,6 +12,7 @@ namespace STL.Parser
         private int pos;
         private readonly int size;
         private readonly string sourceFile;
+        private bool recognizeLambda = true;
 
         private readonly Token EOF = new Token(TokenType.EOF);
 
@@ -249,7 +250,7 @@ namespace STL.Parser
                 if (Check(TokenType.EOF) || Check(TokenType.RBracket) || Check(TokenType.Comma))
                     throw new StlException(StlErrorKind.Syntax,
                         "Expected an array index. Separate indices with spaces.", sourceFile, pos);
-                indices.Add(Expression());
+                indices.Add(NestedExpression());
             } while (!Match(TokenType.RBracket));
             return indices;
         }
@@ -310,14 +311,35 @@ namespace STL.Parser
             return new ArrayComprehensionExpression(variable, initial, condition, increment, selector);
         }
 
+        // At the outer level of an if condition or for update, => marks
+        // the body. Within explicit delimiters, actual lambdas remain valid.
+        private T ParseWithLambdaRecognition<T>(bool enabled, Func<T> parse)
+        {
+            bool previous = recognizeLambda;
+            recognizeLambda = enabled;
+            try { return parse(); }
+            finally { recognizeLambda = previous; }
+        }
+
+        private Expression NestedExpression()
+        {
+            return ParseWithLambdaRecognition<Expression>(true, Expression);
+        }
+
+        private Statement ControlBody()
+        {
+            Match(TokenType.Arrow);
+            return StatementOrBlock();
+        }
+
         private Statement IfElse()
         {
-            Expression conditional = Expression();
-            Statement ifStatement = StatementOrBlock();
+            Expression conditional = ParseWithLambdaRecognition<Expression>(false, Expression);
+            Statement ifStatement = ControlBody();
             Statement elseStatement = null;
 
             if (Match(TokenType.Else))
-                elseStatement = StatementOrBlock();
+                elseStatement = ControlBody();
 
             return new IfStatement(conditional, ifStatement, elseStatement);
         }
@@ -341,8 +363,8 @@ namespace STL.Parser
         {
             Statement initialization = AssigmentStatement();
             Expression termination = Expression();
-            Statement increment = AssigmentStatement();
-            Statement statement = StatementOrBlock();
+            Statement increment = ParseWithLambdaRecognition<Statement>(false, AssigmentStatement);
+            Statement statement = ControlBody();
             return new ForStatement(initialization, termination, increment, statement);
         }
 
@@ -619,7 +641,7 @@ namespace STL.Parser
             {
                 if (Match(TokenType.Comma))
                     continue;
-                function.AddArguments(Expression());
+                function.AddArguments(NestedExpression());
                 Match(TokenType.Comma);
             }
             Consume(TokenType.RParen);
@@ -825,7 +847,7 @@ namespace STL.Parser
 
         private Expression Unary()
         {
-            if (IsLambdaStart()) return ParseLambda();
+            if (recognizeLambda && IsLambdaStart()) return ParseLambda();
             if (LookMatch(0, TokenType.Word) && SizedTypes.IsTypeName(Get(0).GetText()))
             {
                 string type = Consume(TokenType.Word).GetText();
@@ -974,7 +996,7 @@ namespace STL.Parser
 
         private Expression Primary()
         {
-            if (Match(TokenType.LBrace)) return ArrayLiteral();
+            if (Match(TokenType.LBrace)) return ParseWithLambdaRecognition<Expression>(true, () => ArrayLiteral());
             if (LookMatch(0, TokenType.Word) && LookMatch(1, TokenType.EQ))
                 return ParseArrayComprehension();
             if (Check(TokenType.Colon)) return new FunctionalExpression(DirectRegisterName());
@@ -995,7 +1017,7 @@ namespace STL.Parser
             }
             else if (Match(TokenType.LParen))
             {
-                Expression expression = Expression();
+                Expression expression = NestedExpression();
                 Consume(TokenType.RParen);
                 return expression;
             }

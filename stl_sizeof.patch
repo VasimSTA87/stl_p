@@ -1,0 +1,634 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index b80865e..b07ed37 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -2138,6 +2138,8 @@ namespace STL.Compiler.Native
+                 var bitwiseCall = BitwiseBuiltinExpression(call);
+                 if (bitwiseCall != null) return InferExpression(bitwiseCall, locals);
+                 var args = call.NativeArguments;
++                if (call.NativeName == "sizeof" && !functions.ContainsKey("sizeof"))
++                    return InferSizeOf(call, locals);
+                 var types = new ValueKind[args.Count];
+                 bool known = true;
+                 for (int i = 0; i < args.Count; i++)
+@@ -3968,6 +3970,119 @@ namespace STL.Compiler.Native
+             return result;
+         }
+ 
++        private static bool SupportsSizeOf(ValueKind kind)
++        {
++            return IsRuntimeNumericKind(kind) || kind == ValueKind.String || IsArrayKind(kind);
++        }
++
++        private static void ValidateSizeOf(ValueKind? kind)
++        {
++            if (kind.HasValue && !SupportsSizeOf(kind.Value))
++                throw new CompilerException("Native: sizeof requires a numeric value, text, array or named structure.", 0);
++        }
++
++        private ValueKind InferSizeOf(FunctionalExpression call, Dictionary<string, ValueKind?> locals)
++        {
++            if (call.NativeArguments.Count != 1) throw BuiltinArity("sizeof", 1);
++            Expression arg = call.NativeArguments[0];
++            var structure = arg as VariableExpression;
++            if (structure != null && !locals.ContainsKey(structure.NativeName))
++            {
++                string marker = StructureKey(structure.NativeName);
++                if (locals.ContainsKey(marker))
++                {
++                    foreach (var pair in locals)
++                        if (pair.Key != marker && pair.Key.StartsWith(marker, StringComparison.Ordinal))
++                            ValidateSizeOf(pair.Value);
++                    return ValueKind.uint64;
++                }
++                // Raw schema names refer to a compile-time layout, including alignment.
++                RawLayout layout;
++                if (rawDeclarations.ContainsKey(structure.NativeName) &&
++                    rawLayouts.TryGetValue(structure.NativeName, out layout)) return ValueKind.uint64;
++            }
++            ValidateSizeOf(InferExpression(arg, locals));
++            return ValueKind.uint64;
++        }
++
++        private void EmitSizeOfValue(ValueKind kind)
++        {
++            ValidateSizeOf(kind);
++            if (kind == ValueKind.Number) emitter.LoadInteger(8);
++            else if (IsSizedNumeric(kind))
++                emitter.LoadInteger((ulong)(((IsSizedInteger(kind) ? IntegerBits(kind) : FloatBits(kind)) + 7) / 8));
++            else if (kind == ValueKind.String) emitter.StringByteSize();
++            else if (IsTypedArray(kind))
++            {
++                int rank = TypedRank(kind);
++                if (rank == 1)
++                    emitter.ArrayPayloadSize(TypedArrayTag(ElementKind(kind)));
++                else
++                {
++                    // Typed multidimensional arrays are rectangular and have
++                    // fixed, positive dimensions. Each uint1 row is separately packed.
++                    int current = emitter.NewSlot(); emitter.StoreSlot(current);
++                    int rows = emitter.NewSlot(); emitter.LoadInteger(1); emitter.StoreSlot(rows);
++                    for (int i = 1; i < rank; i++)
++                    {
++                        emitter.LoadSlot(current); emitter.ArrayLength();
++                        emitter.DoubleToSizedInteger(true, 64, false, "sizeof array dimension");
++                        emitter.SizedBinary("*", rows, true); emitter.StoreSlot(rows);
++                        emitter.LoadNumber(0); emitter.ArrayGet(current, 3); emitter.StoreSlot(current);
++                    }
++                    emitter.LoadSlot(current); emitter.ArrayPayloadSize(TypedArrayTag(ElementKind(kind)));
++                    emitter.SizedBinary("*", rows, true);
++                }
++            }
++            else if (IsArrayKind(kind)) emitter.ArrayPayloadSize(0);
++            else throw new CompilerException("Native: sizeof requires a known storage type.", 0);
++        }
++
++        private void EmitSizeOfExpression(Expression arg)
++        {
++            var register = arg as FunctionalExpression;
++            if (register != null && register.NativeName.StartsWith(":", StringComparison.Ordinal) &&
++                register.NativeArguments.Count == 0)
++            {
++                EmitSizeOfValue(MachineResultKind(register.NativeName, 0));
++                return;
++            }
++            if (!EmitRuntimeRead(arg, EmitSizeOfValue))
++                EmitSizeOfValue(EmitExpression(arg));
++        }
++
++        private ValueKind EmitSizeOf(FunctionalExpression call)
++        {
++            if (call.NativeArguments.Count != 1) throw BuiltinArity("sizeof", 1);
++            Expression arg = call.NativeArguments[0];
++            var structure = arg as VariableExpression;
++            if (structure != null && !assigned.Contains(structure.NativeName))
++            {
++                string marker = StructureKey(structure.NativeName);
++                if (assigned.Contains(marker))
++                {
++                    int size = emitter.NewSlot(); emitter.LoadInteger(0); emitter.StoreSlot(size);
++                    foreach (string key in assigned)
++                    {
++                        if (key == marker || !key.StartsWith(marker, StringComparison.Ordinal)) continue;
++                        EmitSizeOfExpression(new StructureExpression(structure.NativeName, key.Substring(marker.Length)));
++                        emitter.SizedBinary("+", size, true); emitter.StoreSlot(size);
++                    }
++                    emitter.LoadSlot(size);
++                    return ValueKind.uint64;
++                }
++                RawLayout layout;
++                if (rawDeclarations.ContainsKey(structure.NativeName) &&
++                    rawLayouts.TryGetValue(structure.NativeName, out layout))
++                {
++                    emitter.LoadInteger((ulong)layout.Size);
++                    return ValueKind.uint64;
++                }
++            }
++            EmitSizeOfExpression(arg);
++            return ValueKind.uint64;
++        }
++
+         private void EmitAlignmentArgument(Expression expression)
+         {
+             if (EmitRuntimeRead(expression, kind =>
+@@ -4007,6 +4122,7 @@ namespace STL.Compiler.Native
+             }
+             switch (call.NativeName)
+             {
++                case "sizeof": return EmitSizeOf(call);
+                 case "parallelMap":
+                     if (args.Count != 3) throw BuiltinArity(call.NativeName, 3);
+                     string mapWorker = ForeignSignature.CallbackName(args[0]);
+@@ -5891,7 +6007,7 @@ namespace STL.Compiler.Native
+ 
+         private static readonly HashSet<string> Reserved = new HashSet<string>(
+             ("extern write writeln if else while for foreach do break continue function return import struct enum public private null true false " +
+-             "sin cos tan len dims shape stringToArray arrGet arrSet arrGetString arrGetArray " +
++             "sin cos tan len sizeof dims shape stringToArray arrGet arrSet arrGetString arrGetArray " +
+              "readf writef move copy del " +
+              "existsFile appendText input toNum " +
+              "band bor bxor bnot bshl bshr ptrAlignDown ptrAlignUp addToArr gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep").Split(' '),
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index f54e70c..4f0d44a 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -5393,6 +5393,40 @@ namespace STL.Compiler.Native
+             RaxToValue();
+         }
+ 
++        // Query the existing array's payload without the transfer API's
++        // integer-only restriction or 64 MiB serialization limit.
++        public void ArrayPayloadSize(int tag)
++        {
++            ValueToRax();
++            Emit(0x48, 0x89, 0xC1); // mov rcx,rax
++            CheckRcxNonzero("sizeof: null array");
++            Emit(0x83, 0x79, 0xFC, (byte)(tag == 0 ? 2 : 4));
++            RuntimeCheck(0x84, "sizeof: array storage kind mismatch");
++            if (tag != 0)
++            {
++                Emit(0x48, 0x83, 0x79, 0x08, (byte)tag);
++                RuntimeCheck(0x84, "sizeof: array element type mismatch");
++            }
++            Emit(0x48, 0x8B, 0x01); // element count
++            int width = tag == 0 ? 16 : PackedWidth(tag);
++            if (width == 0)
++            {
++                Emit(0x48, 0x83, 0xC0, 0x07); // ceil(count/8)
++                Emit(0x48, 0xC1, 0xE8, 0x03);
++            }
++            else if (width > 1)
++                Emit(0x48, 0xC1, 0xE0, (byte)(width == 16 ? 4 : width == 8 ? 3 : width == 4 ? 2 : 1));
++            RaxToValue();
++        }
++
++        public void StringByteSize()
++        {
++            ValueToRax();
++            Emit(0x48, 0x89, 0xC1); // strlen argument
++            CallImport(PeWriter.StrlenIat);
++            RaxToValue();
++        }
++
+         private void CheckPackedCapacity(int bytes, int capacity)
+         {
+             LoadSlot(bytes); ValueToRax();
+diff --git a/STL/Editor/Editor.cs b/STL/Editor/Editor.cs
+index 6a153a3..dd3fcd3 100644
+--- a/STL/Editor/Editor.cs
++++ b/STL/Editor/Editor.cs
+@@ -70,7 +70,7 @@ namespace STL.Editor
+         private static readonly string[] Languages = { "uk", "en", "ru", "de", "es", "fr" };
+         private static readonly string Keywords = "write writeln if else while for foreach do break continue function return import struct enum public private null true false";
+         private static readonly string Types = "uint1 int8 uint8 int16 uint16 int32 uint32 int64 uint64 float8 ufloat8 float16 ufloat16 float32 ufloat32 float64 ufloat64";
+-        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount threadStart threadWait threadReady threadJoin threadJoinAll threadCount threadId threadSleep eventCreate eventSet eventReset semaphoreCreate semaphoreRelease mutexCreate mutexRelease syncWait syncPoll syncClose syncCount syncCloseAll clockTicks clockFrequency ipv4 tcpOpen tcpBind tcpConnect tcpListen tcpAccept tcpSend tcpReceive tcpShutdown tcpSetReceiveTimeout tcpSetSendTimeout tcpLocalPort tcpPeerPort tcpLocalAddress tcpPeerAddress tcpClose tcpCount tcpCloseAll tcpError tcpSetBlocking tcpPendingBytes tcpSocketError tcpPoll tcpPollMany tcpSetNoDelay tcpSetKeepAlive tcpResolve4 tcpResolveAll4 udpOpen udpBind udpConnect udpSend udpReceive udpSendTo udpReceiveFrom udpSenderAddress udpSenderPort udpLocalAddress udpLocalPort udpPeerAddress udpPeerPort udpSetBlocking udpSetReceiveTimeout udpSetSendTimeout udpSetBroadcast udpPendingBytes udpSocketError udpPoll udpPollMany netPollMany udpCount udpClose udpCloseAll udpError ipv6Endpoint ipv6Text netResolve6 tcpOpen6 udpOpen6 tcpBind6 tcpConnect6 udpBind6 udpConnect6 udpSendTo6 udpReceiveFrom6 tcpLocalEndpoint6 tcpPeerEndpoint6 udpLocalEndpoint6 udpPeerEndpoint6 udpSenderEndpoint6 netFamily netSetV6Only httpsOpen httpsSetTimeouts httpsAddHeader httpsSend httpsStatus httpsRead httpsAvailable httpsHeadersSize httpsHeaderSize httpsHeaders httpsHeader httpsClose httpsCount httpsCloseAll httpsError atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
++        private static readonly string Builtins = "sin cos tan newArray newNDArray newMatrix len sizeof dims shape stringToArray arrGet arrGetString arrGetArray arrSet matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del existsFile appendText input toNum band bor bxor bnot bshl bshr memAlloc memFree memRealloc memClone memBase memSize memRemaining memContains memCheck memSlice ptrCheckedIndex memLiveBytes memLiveCount threadStart threadWait threadReady threadJoin threadJoinAll threadCount threadId threadSleep eventCreate eventSet eventReset semaphoreCreate semaphoreRelease mutexCreate mutexRelease syncWait syncPoll syncClose syncCount syncCloseAll clockTicks clockFrequency ipv4 tcpOpen tcpBind tcpConnect tcpListen tcpAccept tcpSend tcpReceive tcpShutdown tcpSetReceiveTimeout tcpSetSendTimeout tcpLocalPort tcpPeerPort tcpLocalAddress tcpPeerAddress tcpClose tcpCount tcpCloseAll tcpError tcpSetBlocking tcpPendingBytes tcpSocketError tcpPoll tcpPollMany tcpSetNoDelay tcpSetKeepAlive tcpResolve4 tcpResolveAll4 udpOpen udpBind udpConnect udpSend udpReceive udpSendTo udpReceiveFrom udpSenderAddress udpSenderPort udpLocalAddress udpLocalPort udpPeerAddress udpPeerPort udpSetBlocking udpSetReceiveTimeout udpSetSendTimeout udpSetBroadcast udpPendingBytes udpSocketError udpPoll udpPollMany netPollMany udpCount udpClose udpCloseAll udpError ipv6Endpoint ipv6Text netResolve6 tcpOpen6 udpOpen6 tcpBind6 tcpConnect6 udpBind6 udpConnect6 udpSendTo6 udpReceiveFrom6 tcpLocalEndpoint6 tcpPeerEndpoint6 udpLocalEndpoint6 udpPeerEndpoint6 udpSenderEndpoint6 netFamily netSetV6Only httpsOpen httpsSetTimeouts httpsAddHeader httpsSend httpsStatus httpsRead httpsAvailable httpsHeadersSize httpsHeaderSize httpsHeaders httpsHeader httpsClose httpsCount httpsCloseAll httpsError atomicFence cpuPause atomicLoad8 atomicLoad16 atomicLoad32 atomicLoad64 atomicStore8 atomicStore16 atomicStore32 atomicStore64 atomicExchange8 atomicExchange16 atomicExchange32 atomicExchange64 atomicCompareExchange8 atomicCompareExchange16 atomicCompareExchange32 atomicCompareExchange64 atomicFetchAdd8 atomicFetchAdd16 atomicFetchAdd32 atomicFetchAdd64 atomicFetchSub8 atomicFetchSub16 atomicFetchSub32 atomicFetchSub64 atomicFetchAnd8 atomicFetchAnd16 atomicFetchAnd32 atomicFetchAnd64 atomicFetchOr8 atomicFetchOr16 atomicFetchOr32 atomicFetchOr64 atomicFetchXor8 atomicFetchXor16 atomicFetchXor32 atomicFetchXor64 bitPopCount8 bitPopCount16 bitPopCount32 bitPopCount64 bitClz8 bitClz16 bitClz32 bitClz64 bitCtz8 bitCtz16 bitCtz32 bitCtz64 bitRotl8 bitRotl16 bitRotl32 bitRotl64 bitRotr8 bitRotr16 bitRotr32 bitRotr64 bitByteSwap8 bitByteSwap16 bitByteSwap32 bitByteSwap64 arrayByteSize arrayToMem arrayWriteMem memToArray ptrIndex rawStruct rawUnion structSize structAlign structOffset structFieldSize structFieldCount structFieldStride structAlloc structAt structCheckedAt structCheck structAddr structRead structWrite structBitsRead structBitsWrite structElemAddr structElemRead structElemWrite binOpen binClose binRead binWrite binSeek binTell binSize binFlush memCopy memLoad8 memLoad16 memLoad32 memLoad64 memStore8 memStore16 memStore32 memStore64 memFill memCompare memEqual memFind memFindLast memCount memReverse ptrAlignDown ptrAlignUp memLoad16BE memLoad32BE memLoad64BE memLoadI8 memLoadI16 memLoadI16BE memLoadI32 memLoadI32BE memLoadI64 memLoadI64BE memStore16BE memStore32BE memStore64BE memStoreI8 memStoreI16 memStoreI16BE memStoreI32 memStoreI32BE memStoreI64 memStoreI64BE asm64 nativeRdtsc addToArr extern gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep";
+         private const string MulticastBuiltins = "udpJoin4 udpJoin6 udpLeave4 udpLeave6 udpJoinSource4 udpLeaveSource4 udpBlockSource4 udpUnblockSource4 udpBlockSource6 udpUnblockSource6 udpJoinSource6 udpLeaveSource6 udpSetMulticastInterface4 udpMulticastInterface4 udpSetMulticastInterface6 udpMulticastInterface6 udpSetMulticastTtl4 udpMulticastTtl4 udpSetMulticastHops6 udpMulticastHops6 udpSetMulticastLoop4 udpMulticastLoop4 udpSetMulticastLoop6 udpMulticastLoop6 udpSetReuseAddress udpReuseAddress udpSetExclusiveAddressUse udpExclusiveAddressUse";
+         private const string TlsBuiltins = "tlsUpgrade tlsRead tlsWrite tlsSetTimeouts tlsClose tlsCount tlsError tlsErrorDomain tlsCloseAll tlsProtocol tlsPending";
+         private const string AsyncBuiltins = "netAsyncAttach netAsyncSend netAsyncRecv netAsyncWait netAsyncStatus netAsyncBytes netAsyncOpError netAsyncCopy netAsyncCancel netAsyncRelease netAsyncClose netAsyncCount netAsyncOpCount netAsyncError netAsyncErrorDomain netAsyncCloseAll netAsyncSocket netAsyncKind netAsyncPending netAsyncResolve4 netAsyncConnect4 netAsyncListen4 netAsyncAccept netAsyncPort netAsyncTake netAsyncAddress4 netAsyncResolve6 netAsyncAddress6 netAsyncConnect6 netAsyncListen6 netAsyncUdp4 netAsyncUdp6 netAsyncSendTo4 netAsyncSendTo6 netAsyncRecvFrom netAsyncSender4 netAsyncSenderPort netAsyncSender6 netAsyncTlsUpgrade netAsyncTlsUpgrade13 netAsyncTlsShutdown netAsyncTlsProtocol netAsyncTlsPending netAsyncTlsErrorDomain netAsyncTlsSetTimeouts netAsyncTlsWrite netAsyncTlsRead tlsUpgrade13 netAsyncWaitMany tlsAccept tlsAccept13 tlsServerReady tlsServerReady13 tlsIsServer netAsyncTlsAccept netAsyncTlsAccept13 threadNetBuffer threadNetCapacity";
+diff --git a/STL/Expressions/ExplicitTypeExpression.cs b/STL/Expressions/ExplicitTypeExpression.cs
+index 5f2a94c..f515e84 100644
+--- a/STL/Expressions/ExplicitTypeExpression.cs
++++ b/STL/Expressions/ExplicitTypeExpression.cs
+@@ -118,6 +118,11 @@ namespace STL.LIb
+             while (i < kind.Length && !char.IsDigit(kind[i])) i++;
+             return int.Parse(kind.Substring(i), Invariant);
+         }
++        internal static int ByteWidth(string kind)
++        {
++            return (Bits(kind) + 7) / 8;
++        }
++
+         private static decimal Pow2(int bits)
+         {
+             decimal result = 1;
+diff --git a/STL/Expressions/FunctionalExpression.cs b/STL/Expressions/FunctionalExpression.cs
+index 7ef3518..1814abc 100644
+--- a/STL/Expressions/FunctionalExpression.cs
++++ b/STL/Expressions/FunctionalExpression.cs
+@@ -39,6 +39,32 @@ namespace STL.Expressions
+         {
+             if (STL.Compiler.Native.NativeCompiler.IsMachineIntrinsic(name))
+                 throw new StlException(StlErrorKind.Runtime, "'" + name + "' requires the STL Native x64 compiler; no interpreter emulation is available.");
++            // Size queries on register names do not read or emulate the register.
++            // Named structures are field tables, not first-class Value objects.
++            if (name == "sizeof" && Variables.FindLambda(name) == null &&
++                Functions.Get(name) is SizeOfFunction)
++            {
++                if (arguments.Count != 1)
++                    throw SizedTypes.Error("sizeof expects one argument.");
++                var register = arguments[0] as FunctionalExpression;
++                if (register != null && register.NativeName.StartsWith(":", System.StringComparison.Ordinal)
++                    && register.NativeArguments.Count == 0)
++                {
++                    int index;
++                    int width = STL.Compiler.Native.X64Emitter.RegisterWidth(register.NativeName, out index);
++                    if (width == 0) throw SizedTypes.Error("Unsupported register " + register.NativeName + ".");
++                    return SizeOfFunction.Result((ulong)(width / 8));
++                }
++                var structure = arguments[0] as VariableExpression;
++                if (!Variables.InNumericWorker && structure != null &&
++                    !Variables.IsExists(structure.NativeName) && Structures.IsExistsStructure(structure.NativeName))
++                {
++                    ulong bytes = 0;
++                    foreach (Value field in Structures.GetStructure(structure.NativeName).Values)
++                        bytes = checked(bytes + SizeOfFunction.Size(field));
++                    return SizeOfFunction.Result(bytes);
++                }
++            }
+             Value[] values = new Value[arguments.Count];
+             int size = arguments.Count;
+             for (int i = 0; i < size; i++)
+diff --git a/STL/LIb/Functions.cs b/STL/LIb/Functions.cs
+index c8913cd..1a5a00d 100644
+--- a/STL/LIb/Functions.cs
++++ b/STL/LIb/Functions.cs
+@@ -15,6 +15,7 @@ namespace STL.LIb
+             {"cos", new CosFunction()},
+             {"tan", new TanFunction()},
+             {"len", new Length()},
++            {"sizeof", new SizeOfFunction()},
+             {"dims", new DimensionsFunction()},
+             {"shape", new DimensionsFunction()},
+             {"stringToArray", new StringToArray()},
+@@ -319,6 +320,47 @@ namespace STL.LIb
+         }
+     }
+ 
++    // Language-level payload size, not the size of CLR wrapper objects.
++    internal sealed class SizeOfFunction : Function
++    {
++        internal static ulong Size(Value value)
++        {
++            var number = value as SizedNumber;
++            if (number != null) return (ulong)SizedTypes.ByteWidth(number.Kind);
++            if (value is DoubleValue) return 8;
++            var text = value as StringValue;
++            if (text != null)
++                return (ulong)new System.Text.UTF8Encoding(false, true).GetByteCount(text.ToString());
++            var array = value as ArrayValue;
++            if (array != null)
++            {
++                ulong count = (ulong)array.Length();
++                if (array.TypedRank == 0) return count * 16; // native legacy cell (payload + tag)
++                if (array.TypedRank > 1)
++                {
++                    ulong bytes = 0;
++                    for (int i = 0; i < array.Length(); i++)
++                        bytes = checked(bytes + Size(array.GetValue(i)));
++                    return bytes;
++                }
++                if (array.ElementKind == "uint1") return (count + 7) / 8;
++                return checked(count * (ulong)SizedTypes.ByteWidth(array.ElementKind));
++            }
++            throw SizedTypes.Error("sizeof requires a numeric value, text, array or named structure.");
++        }
++
++        internal static Value Result(ulong bytes)
++        {
++            return new SizedNumber("uint64", (decimal)bytes);
++        }
++
++        public Value Execute(Value[] args)
++        {
++            BuiltinArgs.Require(args, 1, "sizeof");
++            return Result(Size(args[0]));
++        }
++    }
++
+     class DimensionsFunction : Function
+     {
+         public Value Execute(Value[] args)
+diff --git a/docs/STL-SIZEOF.md b/docs/STL-SIZEOF.md
+new file mode 100644
+index 0000000..faf2b6f
+--- /dev/null
++++ b/docs/STL-SIZEOF.md
+@@ -0,0 +1,56 @@
++# sizeof(value)
++
++`sizeof(value)` is a built-in in both the interpreter and Native x64.
++It returns an exact `uint64` byte count. The count describes STL's
++native data representation, not CLR objects, executable size, padding
++in a managed heap allocation, stack allocation overhead or retained memory.
++
++| Operand | Result |
++| --- | --- |
++| Unsized number | 8 (binary64) |
++| Sized integer or float | Declared width in bytes, rounded up |
++| Scalar uint1 | 1 |
++| Rank-one typed array | Element count times packed element width |
++| uint1 array | ceil(element count / 8) |
++| Multidimensional typed array | Sum of packed leaf rows, with each uint1 row rounded separately |
++| Ordinary/legacy or string array | 16 per immediate cell (8-byte payload and 8-byte tag) |
++| Text | UTF-8 byte length, without the terminator |
++| Named ordinary structure | Sum of field sizes, without ABI alignment |
++| Native rawStruct/rawUnion schema name | Raw layout size including ABI padding |
++| Direct register name | Its supported x64 register width in bytes; no register read |
++
++The query is shallow for ordinary arrays: child allocations are not
++followed and references do not count as the data they refer to. Typed
++multidimensional arrays count numeric leaf data, not intermediate
++reference cells. Array headers and GC metadata are excluded.
++Use `structSize("Name")` when the aligned raw layout of an ordinary
++structure is needed, and `memSize(address)` for a tracked raw allocation.
++
++A raw address stored as uint64 has size 8; sizeof does not dereference
++it. Null, callable values, unsupported registers and wrong arities are
++errors. Raw schema declarations are Native-only. Interpreter register
++size queries need no machine-instruction emulation.
++
++```stl
++a = uint8 100
++writeln sizeof(a)
++a = int32 100
++writeln sizeof(a)
++nums = { uint16 10 20 30 }
++writeln len(nums)
++writeln sizeof(nums)
++writeln sizeof(:rax)
++```
++
++Output: 1, 4, 3, 6, 8 (one per line).
++
++Native scalar/register widths are constant results where statically
++known; control-flow-dependent numeric types are resolved using their
++runtime tags. Except for register names and named structures/schemas,
++the operand expression is evaluated exactly once (including side effects).
++
++Regression test on Windows after the normal development build:
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/SizeOfSmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++```
+diff --git a/tests/RunNativeValidation.ps1 b/tests/RunNativeValidation.ps1
+index 7169e0b..974757b 100644
+--- a/tests/RunNativeValidation.ps1
++++ b/tests/RunNativeValidation.ps1
+@@ -61,6 +61,7 @@ try {
+     $results += Invoke-Suite 'editor-worker' (Join-Path $PSScriptRoot 'EditorWorkerSmoke.ps1') '' 'Exe'
+     $results += Invoke-Suite 'no-emulated-lowlevel' (Join-Path $PSScriptRoot 'NoEmulatedLowLevelSmoke.ps1') '' 'Exe'
+     $results += Invoke-Suite 'typed-bitwise' (Join-Path $PSScriptRoot 'TypedBitwiseSmoke.ps1') ''
++    $results += Invoke-Suite 'sizeof' (Join-Path $PSScriptRoot 'SizeOfSmoke.ps1') ''
+     $results += Invoke-Suite 'ternary' (Join-Path $PSScriptRoot 'TernarySmoke.ps1') ''
+     $results += Invoke-Suite 'array-memory' (Join-Path $PSScriptRoot 'NativeArrayMemorySmoke.ps1') ''
+     $results += Invoke-Suite 'array-comprehension' (Join-Path $PSScriptRoot 'ArrayComprehensionSmoke.ps1') ''
+diff --git a/tests/SizeOf.expected.txt b/tests/SizeOf.expected.txt
+new file mode 100644
+index 0000000..d2a1c0f
+--- /dev/null
++++ b/tests/SizeOf.expected.txt
+@@ -0,0 +1,43 @@
++1
++4
++8
++8
++1
++2
++1
++2
++4
++8
++1
++2
++4
++8
++8
++4
++2
++1
++3
++6
++2
++12
++2
++4
++2
++12
++48
++0
++14
++5
++0
++4
++13
++4
++17
++1
++6
++14
++1
++8
++once
++2
++8
+diff --git a/tests/SizeOf.stl b/tests/SizeOf.stl
+new file mode 100644
+index 0000000..ad13a11
+--- /dev/null
++++ b/tests/SizeOf.stl
+@@ -0,0 +1,91 @@
++// Scalar widths and explicit retyping.
++a = uint8 100
++writeln sizeof(a)
++a = int32 100
++writeln sizeof(a)
++a = int64 100
++writeln sizeof(a)
++writeln sizeof(42)
++writeln sizeof(uint1 1)
++writeln sizeof(int16 -3)
++writeln sizeof(float8 1)
++writeln sizeof(float16 1)
++writeln sizeof(float32 1)
++writeln sizeof(float64 1)
++writeln sizeof(ufloat8 1)
++writeln sizeof(ufloat16 1)
++writeln sizeof(ufloat32 1)
++writeln sizeof(ufloat64 1)
++
++// Size queries do not read or change the register.
++writeln sizeof(:rax)
++writeln sizeof(:eax)
++writeln sizeof(:ax)
++writeln sizeof(:al)
++
++// Typed, bit-packed, multidimensional and ordinary arrays.
++nums = { uint16 10 20 30 }
++writeln len(nums)
++writeln sizeof(nums)
++writeln sizeof(nums[0])
++floats = { float32 1 2 3 }
++writeln sizeof(floats)
++flags = { uint1 1 0 1 0 1 0 1 0 1 }
++writeln sizeof(flags)
++grid = { uint1 1 0 1 0 1 0 1 0 1; 0 1 0 1 0 1 0 1 0; }
++writeln sizeof(grid)
++writeln sizeof(grid[0])
++matrix = { int16 1 2 3; 4 5 6; }
++writeln sizeof(matrix)
++plain = { 1 2 3 }
++writeln sizeof(plain)
++writeln sizeof({})
++
++// UTF-8 bytes, not UTF-16 units; excludes NUL terminator.
++text = "Україна"
++writeln sizeof(text)
++writeln sizeof("Hello")
++writeln sizeof("")
++writeln sizeof("🙂")
++
++struct Sample {
++    code = uint8 10
++    count = int32 20
++    title = "AB"
++    data = { uint16 1 2 3 }
++}
++writeln sizeof(Sample)
++writeln sizeof(Sample.count)
++Sample.count = uint64 20
++writeln sizeof(Sample)
++
++// Same specialization works for different operand kinds.
++function bytes(value) {
++    return sizeof(value)
++}
++writeln bytes(uint8 7)
++writeln bytes(nums)
++writeln bytes(text)
++
++if 1 {
++    dynamic = uint8 128
++} else {
++    dynamic = uint16 128
++}
++writeln sizeof(dynamic)
++if 0 {
++    alternative = int32 10
++} else {
++    alternative = int64 10
++}
++writeln sizeof(alternative)
++
++// The expression is evaluated once.
++function once() {
++    writeln "once"
++    return uint16 10
++}
++writeln sizeof(once())
++
++// sizeof itself returns uint64.
++writeln sizeof(sizeof(a))
+diff --git a/tests/SizeOfSmoke.ps1 b/tests/SizeOfSmoke.ps1
+new file mode 100644
+index 0000000..7e03fb0
+--- /dev/null
++++ b/tests/SizeOfSmoke.ps1
+@@ -0,0 +1,87 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-sizeof-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++
++function Normalize([string]$text) { return (($text -replace "`r`n","`n").Trim()) }
++
++function Test-Interpreter([string]$source, [string]$expected, [bool]$fail=$false) {
++    $result = Invoke-StlExecute -Service $service -Source $source -BaseDirectory $root -CurrentFile '<main>'
++    if ($fail) {
++        if ($null -eq $result.Error) { throw "Interpreter unexpectedly accepted: $source" }
++    } elseif ($null -ne $result.Error -or (Normalize $result.Output) -cne $expected) {
++        throw "Interpreter mismatch for $source : $($result.Output) $($result.Error)"
++    }
++}
++
++function Test-Native([string]$source, [string]$expected, [string]$mode='ok') {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    try {
++        Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
++    } catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($mode -ne 'compileError' -or $e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++        if (Test-Path -LiteralPath $exe) { throw 'Compilation failure left an executable.' }
++        return
++    }
++    if ($mode -eq 'compileError') { throw "Native unexpectedly compiled: $source" }
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(30000)) { throw 'Native test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = Normalize $out.Result
++        if ($mode -eq 'runtimeError') {
++            if ($p.ExitCode -ne 2 -or !$actual.Contains($expected)) {
++                throw "Expected Native runtime error: $expected; got exit=$($p.ExitCode), output=$actual"
++            }
++        } elseif ($p.ExitCode -ne 0 -or $actual -cne $expected) {
++            throw "Native mismatch: exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++
++try {
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'SizeOf.stl')
++    $expected = Normalize (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'SizeOf.expected.txt'))
++    Test-Interpreter $source $expected
++    Test-Native $source $expected
++    Write-Host 'PASS sizeof scalar, typed/legacy array, text, structures, registers, specialization and runtime type'
++
++    $raw = @'
++rawStruct("Record" 0 "a" "uint8" 1 "b" "uint64" 1)
++writeln sizeof(Record)
++writeln structSize("Record")
++'@
++    Test-Native $raw "16`n16"
++    Write-Host 'PASS sizeof raw layout including alignment'
++
++    foreach ($bad in @('writeln sizeof()', 'writeln sizeof(1 2)',
++        'writeln sizeof(null)', 'writeln sizeof(missing)', 'writeln sizeof(:badreg)')) {
++        Test-Interpreter $bad '' $true
++        Test-Native $bad '' 'compileError'
++    }
++    Write-Host 'PASS sizeof invalid arguments'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }

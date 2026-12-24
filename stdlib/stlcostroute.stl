@@ -8,7 +8,7 @@ import stl stlindexheap
 public function costTree(size source) {
     stlCostN = int64 size
     if stlCostN < int64 0 { stlCostN = int64 0 }
-    stlCostNew = newNDArray(int64 1 + int64 3 * stlCostN int64 0)
+    stlCostNew = stlFillIndex = uint64 0 stlFillIndex < uint64 (int64 1 + int64 3 * stlCostN) stlFillIndex += uint64 1 int64 0
     stlCostNew[0] = stlCostN
     stlCostStart = int64 source
     if stlCostStart >= int64 0 && stlCostStart < stlCostN {

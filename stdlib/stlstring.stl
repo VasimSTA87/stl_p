@@ -151,12 +151,12 @@ public function stringSplit(text separator) {
     stlStrSplitWidth = uint64 len(separator)
     stlStrSplitLength = uint64 len(text)
     if stlStrSplitWidth == uint64 0 {
-        stlStrSplitSingle = newArray(1)
+        stlStrSplitSingle = { 0 }
         stlStrSplitSingle[0] = text
         return stlStrSplitSingle
     }
     stlStrSplitSize = stringCount(text separator) + uint64 1
-    stlStrSplitResult = newArray(stlStrSplitSize)
+    stlStrSplitResult = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlStrSplitSize) stlFillIndex += uint64 1 0
     stlStrSplitIndex = uint64 0
     stlStrSplitPos = uint64 0
     stlStrSplitMatch = stringFindFrom(text separator stlStrSplitPos)
@@ -244,7 +244,7 @@ public function stringIsWhitespace(character) {
     if character == " " { return uint1 1 }
     if character == "\t" { return uint1 1 }
     if character == "\n" { return uint1 1 }
-    if character == utf16Decode(newArray(13 0) 1) { return uint1 1 }
+    if character == utf16Decode({ 13 0 } 1) { return uint1 1 }
     return uint1 0
 }
 
