@@ -1,0 +1,144 @@
+diff --git a/STL/Expressions/ExplicitTypeExpression.cs b/STL/Expressions/ExplicitTypeExpression.cs
+index 5f2a94c..0740444 100644
+--- a/STL/Expressions/ExplicitTypeExpression.cs
++++ b/STL/Expressions/ExplicitTypeExpression.cs
+@@ -13,7 +13,15 @@ namespace STL.Expressions
+         private readonly string literal;
+         private readonly bool hexadecimal;
+         private readonly bool negative;
+-        internal bool NativeHasLiteral { get { return literal != null; } }
++        private readonly SizedNumber folded;
++
++        internal ExplicitTypeExpression(SizedNumber value)
++        {
++            TypeName = value.Kind;
++            folded = value;
++        }
++
++        internal bool NativeHasLiteral { get { return folded != null || literal != null; } }
+         internal Expression NativeOperand { get { return operand; } }
+ 
+         internal ExplicitTypeExpression(string typeName, Expression operand)
+@@ -32,6 +40,7 @@ namespace STL.Expressions
+ 
+         public Value Eval()
+         {
++            if (folded != null) return folded;
+             if (literal != null) return SizedTypes.FromLiteral(TypeName, literal, hexadecimal, negative);
+             return SizedTypes.ConvertValue(TypeName, operand.Eval(), true);
+         }
+diff --git a/STL/Parser/Parser.cs b/STL/Parser/Parser.cs
+index 203a910..ee69138 100644
+--- a/STL/Parser/Parser.cs
++++ b/STL/Parser/Parser.cs
+@@ -610,10 +610,65 @@ namespace STL.Parser
+             return call;
+         }
+ 
++        // Only evaluate operators on already reduced numeric literals. Never run
++        // an arbitrary subtree, a register read or a user function while parsing.
++        private static Value ConstantNumber(Expression node, int depth)
++        {
++            if (depth >= 256) throw new InvalidOperationException("Expression is too deep.");
++            Value result;
++            if (node is ValueExpression literal && literal.NativeValue is DoubleValue)
++                result = literal.Eval();
++            else if (node is ExplicitTypeExpression cast)
++                result = cast.NativeHasLiteral ? cast.Eval() :
++                    SizedTypes.ConvertValue(cast.TypeName, ConstantNumber(cast.NativeOperand, depth + 1), true);
++            else if (node is UnaryExpression unary)
++                result = new UnaryExpression(unary.NativeOperator,
++                    new ValueExpression(ConstantNumber(unary.NativeOperand, depth + 1))).Eval();
++            else if (node is BinaryExpression binary)
++                result = new BinaryExpression(binary.NativeOperator,
++                    new ValueExpression(ConstantNumber(binary.NativeLeft, depth + 1)),
++                    new ValueExpression(ConstantNumber(binary.NativeRight, depth + 1))).Eval();
++            else if (node is ConditionalExpression comparison)
++                result = new ConditionalExpression(comparison.NativeOperator,
++                    new ValueExpression(ConstantNumber(comparison.NativeLeft, depth + 1)),
++                    new ValueExpression(ConstantNumber(comparison.NativeRight, depth + 1))).Eval();
++            else
++                throw new InvalidOperationException("Expected a constant numeric expression.");
++
++            if (result is DoubleValue number)
++            {
++                double value = number.ToDouble();
++                if (double.IsNaN(value) || double.IsInfinity(value))
++                    throw new ArithmeticException("Non-finite result (division by zero or overflow).");
++            }
++            return result;
++        }
++
+         private Expression FunctionalExpression()
+         {
+             string name = Consume(TokenType.Word).GetText();
+             Consume(TokenType.LParen);
++            if (name == "comptime")
++            {
++                int start = pos - 2;
++                if (Check(TokenType.RParen))
++                    throw new StlException(StlErrorKind.Syntax, "comptime expects one expression.", sourceFile, start);
++                Expression argument = Expression();
++                if (!Match(TokenType.RParen))
++                    throw new StlException(StlErrorKind.Syntax, "comptime expects one expression followed by ')'.", sourceFile, start);
++                try
++                {
++                    Value result = ConstantNumber(argument, 0);
++                    var sized = result as SizedNumber;
++                    if (sized != null) return new ExplicitTypeExpression(sized);
++                    return new ValueExpression(result);
++                }
++                catch (Exception error) when (error is StlException || error is ArithmeticException ||
++                                              error is FormatException || error is InvalidOperationException)
++                {
++                    throw new StlException(StlErrorKind.Syntax, "comptime: " + error.Message, sourceFile, start, error);
++                }
++            }
+             FunctionalExpression function = new FunctionalExpression(name);
+             while (!Check(TokenType.RParen))
+             {
+diff --git a/tests/ComptimeSmoke.ps1 b/tests/ComptimeSmoke.ps1
+new file mode 100644
+index 0000000..3aaed8d
+--- /dev/null
++++ b/tests/ComptimeSmoke.ps1
+@@ -0,0 +1,39 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++try {
++    $source = @'
++writeln comptime(6 * (2 + 5))
++writeln comptime(7 / 2) * 2
++writeln comptime(uint64 18446744073709551614 + uint64 1)
++writeln comptime((uint8 42 & uint8 15) == uint8 10)
++writeln comptime(comptime(4 + 4) * 8)
++'@
++    $expected = "42`n7`n18446744073709551615`n1`n64"
++    $result = Invoke-StlExecute -Service $service -Source $source -BaseDirectory $root -CurrentFile '<main>'
++    if ($result.Error -or ($result.Output.Trim() -replace "`r","") -cne $expected) {
++        throw "Interpreter mismatch $($result.Error) $($result.Output)"
++    }
++    $exe = Join-Path $root 'test.exe'
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
++    $actual = (& $exe) -join "`n"
++    if ($LASTEXITCODE -ne 0 -or $actual.Trim() -cne $expected) { throw "Native mismatch $actual" }
++    $bad = Join-Path $root 'invalid.exe'
++    foreach ($expr in 'x + 1','1 / 0','uint8 255 + uint8 1','sin(0)','1 2','') {
++        try {
++            Invoke-StlCompile -Method $compile -Source "x = 3`nwriteln comptime($expr)" -OutputPath $bad -BaseDirectory $root
++        } catch {
++            if ($_.Exception.ToString() -notmatch 'comptime' -or (Test-Path $bad)) { throw }
++            continue
++        }
++        throw "Invalid expression compiled successfully [$expr]"
++    }
++    Write-Output 'Comptime tests passed'
++} finally {
++    Remove-Item -LiteralPath $root -Recurse -Force
++}

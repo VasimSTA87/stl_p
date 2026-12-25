@@ -1,0 +1,44 @@
+// Both heaps stay live across a collection on the owner.
+function processBlock(ready gate owner value) {
+    p = memAlloc(16)
+    memStore64BE(p value)
+    memStoreI32(p + uint64 8 int32 -7)
+    semaphoreRelease(ready 1)
+    if syncWait(gate 10000) != uint8 1 { return uint64 0 }
+    if memContains(owner 1) { return uint64 0 }
+    if memLiveCount() != uint64 1 { return uint64 0 }
+    if memLoadI32(p + uint64 8) != int32 -7 { return uint64 0 }
+    p = memRealloc(p 64)
+    if memLoad64BE(p) != value { return uint64 0 }
+    q = memClone(p 16)
+    if memEqual(p q 16) == uint1 0 { return uint64 0 }
+    if memLiveBytes() != uint64 80 { return uint64 0 }
+    tail = memSlice(p 16 48)
+    if memBase(tail) != p { return uint64 0 }
+    if memRemaining(tail) != uint64 48 { return uint64 0 }
+    memFill(tail 42 48)
+    if memCount(tail 42 48) != uint64 48 { return uint64 0 }
+    if memFindLast(tail 42 48) != uint64 47 { return uint64 0 }
+    memCopy(ptrCheckedIndex(p 1 8) p 16)
+    if memCompare(p + uint64 8 q 16) != int64 0 { return uint64 0 }
+    memFree(q)
+    // Return a word. The worker automatically releases the remaining block.
+    return memLoad64BE(p + uint64 8)
+}
+
+ready = semaphoreCreate(0 2)
+gate = eventCreate(1 0)
+owner = memAlloc(8)
+a = threadStart("processBlock" ready gate owner 42)
+b = threadStart("processBlock" ready gate owner uint64 18446744073709551615)
+writeln syncWait(ready 5000)
+writeln syncWait(ready 5000)
+gcCollect()
+writeln memLiveCount()
+writeln memLiveBytes()
+eventSet(gate)
+writeln threadJoin(a)
+writeln threadJoin(b)
+memFree(owner)
+writeln memLiveCount()
+writeln syncCloseAll()

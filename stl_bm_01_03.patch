@@ -1,0 +1,724 @@
+diff --git a/STL/Compiler/Native/DirectCpu.cs b/STL/Compiler/Native/DirectCpu.cs
+index ece1657..b3f12f3 100644
+--- a/STL/Compiler/Native/DirectCpu.cs
++++ b/STL/Compiler/Native/DirectCpu.cs
+@@ -370,2 +370,8 @@ namespace STL.Compiler.Native
+             Emit(0x49, 0x81, 0xE3); Int32(0x8C1);
++            if (Target != NativeTarget.Windows)
++            {
++                // POPFQ at CPL0 can change IF. Merge only the four STL flags.
++                Emit(0x9C, 0x41, 0x5A, 0x49, 0x81, 0xE2); Int32(~0x8C1);
++                Emit(0x4D, 0x09, 0xD3);
++            }
+             Emit(0x41, 0x53, 0x9D);
+diff --git a/STL/Compiler/Native/Freestanding.cs b/STL/Compiler/Native/Freestanding.cs
+new file mode 100644
+index 0000000..fa963b8
+--- /dev/null
++++ b/STL/Compiler/Native/Freestanding.cs
+@@ -0,0 +1,222 @@
++using System;
++using System.Collections.Generic;
++using System.IO;
++using System.Text;
++using STL.Expressions;
++using STL.LIb;
++
++namespace STL.Compiler.Native
++{
++    internal enum NativeTarget { Windows, Raw, Uefi }
++
++    internal static class TargetBuild
++    {
++        internal static int Run(string[] args)
++        {
++            try
++            {
++                if (args.Length < 2) throw Usage();
++                string source = Path.GetFullPath(args[1]);
++                string targetName = "windows", output = null;
++                for (int i = 2; i < args.Length; i += 2)
++                {
++                    if (i + 1 >= args.Length) throw Usage();
++                    if (args[i] == "--target") targetName = args[i + 1].ToLowerInvariant();
++                    else if (args[i] == "--out") output = args[i + 1];
++                    else throw Usage();
++                }
++                NativeTarget target;
++                string extension;
++                switch (targetName)
++                {
++                    case "windows": target = NativeTarget.Windows; extension = ".exe"; break;
++                    case "raw": target = NativeTarget.Raw; extension = ".bin"; break;
++                    case "uefi": target = NativeTarget.Uefi; extension = ".efi"; break;
++                    default: throw Usage();
++                }
++                output = Path.GetFullPath(output ?? Path.ChangeExtension(source, extension));
++                if (string.Equals(output, source, StringComparison.OrdinalIgnoreCase) ||
++                    !string.Equals(Path.GetExtension(output), extension, StringComparison.OrdinalIgnoreCase))
++                    throw new ArgumentException("Choose a separate " + extension + " output file.");
++                byte[] image = NativeCompiler.CompileProject(File.ReadAllText(source, new UTF8Encoding(false, true)),
++                    Path.GetDirectoryName(source), source, target);
++                Directory.CreateDirectory(Path.GetDirectoryName(output));
++                File.WriteAllBytes(output, image);
++                Console.WriteLine(output + " (" + image.Length + " bytes)");
++                return 0;
++            }
++            catch (Exception ex) { Console.Error.WriteLine(ex.Message); return 1; }
++        }
++
++        private static ArgumentException Usage()
++        {
++            return new ArgumentException("STL.exe build source.stl [--target windows|raw|uefi] [--out path]");
++        }
++    }
++
++    internal sealed partial class NativeCompiler
++    {
++        private void EmitFirmwareWrite(Expression expression, bool newline)
++        {
++            if (emitter.Target != NativeTarget.Uefi)
++                throw new CompilerException("Raw has no console. Leave the result in :rax or use --target uefi.", 0);
++            var literal = expression as ValueExpression;
++            var text = literal == null ? null : literal.NativeValue as StringValue;
++            if (text != null)
++            {
++                emitter.FirmwareString(text.ToString(), newline);
++                return;
++            }
++            ValueKind kind = EmitExpression(expression);
++            if (kind != ValueKind.Number && !IsSizedInteger(kind))
++                throw new CompilerException("UEFI output supports literal text and integer values.", 0);
++            emitter.FirmwareNumber(kind == ValueKind.Number ? 2 : UnsignedInteger(kind) ? 0 : 1, newline);
++        }
++    }
++
++    internal sealed partial class X64Emitter
++    {
++        internal NativeTarget Target;
++        private readonly Label consoleNumber = new Label();
++        private readonly Label consoleString = new Label();
++
++        internal void FirmwareString(string text, bool newline)
++        {
++            if (text.IndexOf('\0') >= 0) throw new CompilerException("NUL inside UEFI string.", 0);
++            foreach (char c in text)
++                if (char.IsSurrogate(c)) throw new CompilerException("UEFI console requires UCS-2 text.", 0);
++            text = text.Replace("\r\n", "\n").Replace("\n", "\r\n") + (newline ? "\r\n" : "");
++            int offset = ReserveData(Encoding.Unicode.GetBytes(text + "\0"), 2);
++            Emit(0x48, 0x8D, 0x15); DataReference(offset); // lea rdx, [rip+text]
++            CallRaw(consoleString);
++        }
++
++        internal void FirmwareNumber(int mode, bool newline)
++        {
++            ValueToRax();
++            Emit(0xB9); Int32(mode);
++            Emit(0x41, 0xB8); Int32(newline ? 1 : 0);
++            CallRaw(consoleNumber);
++        }
++
++        private void FinishFreestanding()
++        {
++            if (heapAllocate.Position >= 0 || heapCollect.Position >= 0 || rawTracker >= 0)
++                throw new CompilerException("This target has no heap or GC. Use numeric locals and registers.", 0);
++            if (frames.Exists(f => f.BlobBytes != 0))
++                throw new CompilerException("Hosted runtime module unavailable on this target.", 0);
++            if (Referenced(consoleNumber))
++            {
++                Mark(consoleNumber);
++                Emit(Freestanding.Number);
++            }
++            if (Referenced(consoleString) || Referenced(consoleNumber))
++            {
++                Mark(consoleString);
++                Emit(Freestanding.Output);
++            }
++        }
++    }
++
++    internal static class Freestanding
++    {
++        // Generated from native/firmware/start.S. No assembler is needed at compile time.
++        internal static readonly byte[] RawEntry = Convert.FromBase64String("U1ZXQVRBVUFWQVdVSInlSIPsOOgAAAAAyUFfQV5BXUFcX15bww==");
++        internal static readonly byte[] EfiEntry = Convert.FromBase64String("U1ZXQVRBVUFWQVdVSInlSIPsOEiF0nQbSItCQEiJRfj/FQAAAADJQV9BXkFdQVxfXlvDSLgVAAAAAAAAgMlBX0FeQV1BXF9eW8M=");
++        internal static readonly byte[] Abort = Convert.FromBase64String("SLgVAAAAAAAAgMlBX0FeQV1BXF9eW8M=");
++        internal static readonly byte[] Number = Convert.FromBase64String("SIPsWEGJyoP5AnUbZkgPbsDySA8swPJIDyrIZg8uwQ+KgAAAAHV+TI1MJFRmQccBAABFhcB0C0mD6QRBxwENAAoARYXSdA5FMdJIhcB5Bkj32EH/wrkKAAAAMdJI9/GAwjBJg+kCZkGJEUiFwHXrRYXSdApJg+kCZkHHAS0ATInK6wQ=");
++        internal static readonly byte[] Output = Convert.FromBase64String("SIPsWEiLTfhIhcl0FUiLQQhIhcB0DP/QSIXAeBxIg8RYw0i4FQAAAAAAAIDJQV9BXkFdQVxfXlvDyUFfQV5BXUFcX15bww==");
++
++        private const int Text = 0x1000;
++        private const ulong ImageBase = 0x400000;
++        private static int Align(int value, int unit)
++        {
++            return checked((value + unit - 1) & -unit);
++        }
++
++        private static void Patch(byte[] image, int pos, int value)
++        {
++            for (int i = 0; i < 4; i++) image[pos + i] = (byte)(value >> (8 * i));
++        }
++
++        internal static byte[] Link(NativeTarget target, byte[] code, byte[] data, IList<X64Emitter.Fixup> refs)
++        {
++            bool firmware = target == NativeTarget.Uefi;
++            byte[] start = firmware ? EfiEntry : RawEntry;
++            int length = checked(start.Length + code.Length);
++            int dataStart = firmware ? Align(length, 4096) : Align(length, 16);
++            int pool = checked(dataStart + (firmware ? 16 : 0));
++            byte[] text = new byte[firmware || data.Length == 0 ? length : checked(pool + data.Length)];
++            Buffer.BlockCopy(start, 0, text, 0, start.Length);
++            Buffer.BlockCopy(code, 0, text, start.Length, code.Length);
++            // In EFI the first data word is a relocated pointer to the STL entry.
++            if (firmware) Patch(text, 34, dataStart - 38);
++            else Patch(text, 20, start.Length - 24);
++            foreach (var reference in refs)
++            {
++                if (reference.DataOffset < PeWriter.DataSize)
++                    throw new CompilerException("Windows import or hosted data required. Use --target windows.", 0);
++                int index = reference.DataOffset - PeWriter.DataSize;
++                if (index >= data.Length) throw new InvalidOperationException("Invalid standalone data reference.");
++                int pos = checked(start.Length + reference.Position);
++                Patch(text, pos, checked(pool + index - (pos + 4)));
++            }
++            if (firmware) return BuildEfi(text, data, checked(Text + dataStart));
++            if (data.Length != 0) Buffer.BlockCopy(data, 0, text, pool, data.Length);
++            return text;
++        }
++
++        private static byte[] BuildEfi(byte[] text, byte[] data, int dataRva)
++        {
++            const int fileAlign = 512, page = 4096, relocSize = 12;
++            int textRaw = Align(text.Length, fileAlign);
++            int dataSize = checked(16 + data.Length);
++            int dataRaw = Align(dataSize, fileAlign);
++            int relocRva = checked(dataRva + Align(dataSize, page));
++            int dataFile = checked(fileAlign + textRaw);
++            int relocFile = checked(dataFile + dataRaw);
++            byte[] file = new byte[checked(relocFile + fileAlign)];
++            using (var w = new BinaryWriter(new MemoryStream(file)))
++            {
++                w.Write((ushort)0x5A4D);
++                w.BaseStream.Position = 0x3C; w.Write(0x80);
++                w.BaseStream.Position = 0x80;
++                w.Write(0x4550); w.Write((ushort)0x8664); w.Write((ushort)3);
++                w.Write(0); w.Write(0); w.Write(0);
++                w.Write((ushort)240); w.Write((ushort)0x22);
++                w.Write((ushort)0x20B); w.Write((ushort)1);
++                w.Write(textRaw); w.Write(dataRaw + fileAlign); w.Write(0);
++                w.Write(Text); w.Write(Text); w.Write(ImageBase);
++                w.Write(page); w.Write(fileAlign);
++                w.Write(0); w.Write(0); w.Write(0); w.Write(0);
++                w.Write(checked(relocRva + page)); w.Write(fileAlign); w.Write(0);
++                w.Write((ushort)10); w.Write((ushort)0x100); // EFI application, NX compatible
++                w.Write(0x100000UL); w.Write(0x1000UL); w.Write(0x100000UL); w.Write(0x1000UL);
++                w.Write(0); w.Write(16);
++                for (int i = 0; i < 16; i++)
++                {
++                    w.Write(i == 5 ? relocRva : 0);
++                    w.Write(i == 5 ? relocSize : 0);
++                }
++                Section(w, ".text", text.Length, Text, textRaw, fileAlign, 0x60000020u);
++                Section(w, ".data", dataSize, dataRva, dataRaw, dataFile, 0xC0000040u);
++                Section(w, ".reloc", relocSize, relocRva, fileAlign, relocFile, 0x42000040u);
++                if (w.BaseStream.Position != fileAlign) throw new InvalidOperationException("EFI header size mismatch.");
++                w.Write(text);
++                w.BaseStream.Position = dataFile;
++                w.Write(ImageBase + (ulong)(Text + EfiEntry.Length)); w.Write(0UL); w.Write(data);
++                w.BaseStream.Position = relocFile;
++                w.Write(dataRva); w.Write(relocSize);
++                w.Write((ushort)0xA000); w.Write((ushort)0); // DIR64 at offset zero and ABSOLUTE padding
++            }
++            return file;
++        }
++
++        private static void Section(BinaryWriter w, string name, int length, int address, int size, int pos, uint flags)
++        {
++            w.Write(Encoding.ASCII.GetBytes(name.PadRight(8, '\0')));
++            w.Write(length); w.Write(address); w.Write(size); w.Write(pos);
++            w.Write(0); w.Write(0); w.Write(0); w.Write(flags);
++        }
++    }
++}
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index cde157d..7fa0a87 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -1120,3 +1120,4 @@ namespace STL.Compiler.Native
+ 
+-        private static byte[] CompileProject(string source, string baseDirectory, string sourceFile)
++        internal static byte[] CompileProject(string source, string baseDirectory, string sourceFile,
++            NativeTarget target = NativeTarget.Windows)
+         {
+@@ -1127,2 +1128,3 @@ namespace STL.Compiler.Native
+             var compiler = new NativeCompiler();
++            compiler.emitter.Target = target;
+             compiler.ObserveBuiltins(tokens);
+@@ -1138,2 +1140,4 @@ namespace STL.Compiler.Native
+             byte[] code = compiler.emitter.Finish();
++            if (target != NativeTarget.Windows)
++                return Freestanding.Link(target, code, compiler.emitter.StringData, compiler.emitter.References);
+             return PeWriter.Build(code, compiler.emitter.Frames, compiler.emitter.StringData, foreignImports,
+@@ -4460,2 +4464,7 @@ namespace STL.Compiler.Native
+         {
++            if (emitter.Target != NativeTarget.Windows)
++            {
++                EmitFirmwareWrite(expression, newline);
++                return;
++            }
+             if (EmitRuntimeRead(expression, kind => EmitWriteKind(kind, newline))) return;
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index 3316c16..badd83a 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -302,2 +302,8 @@ namespace STL.Compiler.Native
+             FinishCpuFrame();
++            if (entryPoint && Target != NativeTarget.Windows)
++            {
++                if (Target == NativeTarget.Raw && directWords.ContainsKey(0)) DirectWord(0, true);
++                else Emit(0x31, 0xC0); // EFI_SUCCESS or default raw result
++                entryPoint = false; // return through the host ABI adapter
++            }
+             int rootEnd = SlotBase + peakSlots * 8;
+@@ -5292,2 +5298,7 @@ namespace STL.Compiler.Native
+         {
++            if (Target != NativeTarget.Windows)
++            {
++                Emit(Freestanding.Abort);
++                return;
++            }
+             if (nativeThreadFrame)
+@@ -6832,2 +6843,3 @@ namespace STL.Compiler.Native
+             StripUnusedRoots();
++            if (Target != NativeTarget.Windows) FinishFreestanding();
+             if (frameStart >= 0) throw new InvalidOperationException("Unclosed frame.");
+diff --git a/STL/Program.cs b/STL/Program.cs
+index 2831e8a..a7231f8 100644
+--- a/STL/Program.cs
++++ b/STL/Program.cs
+@@ -17,2 +17,4 @@ namespace STL
+         {
++            if (args.Length > 0 && args[0] == "build")
++                return Compiler.Native.TargetBuild.Run(args);
+             // Set DPI awareness before creating any WinForms handles.
+diff --git a/STL/STL.csproj b/STL/STL.csproj
+index b59a28c..3b08400 100644
+--- a/STL/STL.csproj
++++ b/STL/STL.csproj
+@@ -173,2 +173,3 @@
+     <Compile Include="Compiler\Native\PeWriter.cs" />
++    <Compile Include="Compiler\Native\Freestanding.cs" />
+     <Compile Include="Expressions\ExplicitTypeExpression.cs" />
+diff --git a/docs/STL-FIRMWARE.md b/docs/STL-FIRMWARE.md
+new file mode 100644
+index 0000000..a14200f
+--- /dev/null
++++ b/docs/STL-FIRMWARE.md
+@@ -0,0 +1,78 @@
++# STL без Windows на цільовому комп’ютері
++
++Перший етап BM.1–BM.3 для x86-64. Компілятор залишається програмою Windows.
++Потрібні попередні зміни Direct CPU та Native Link v2. Після застосування
++патча перебудуйте STL у Visual Studio. Вікно редактора, виклики Compile і
++CompileToFileInProject зберігають ціль Windows. Інші цілі доступні через CLI.
++
++## Команди з кореня проєкту у CMD
++
++```bat
++start "" /wait STL\bin\Debug\STL.exe build examples\firmware\hello.stl --target uefi --out BOOTX64.EFI
++start "" /wait STL\bin\Debug\STL.exe build examples\firmware\sum.stl --target raw --out sum.bin
++start "" /wait STL\bin\Debug\STL.exe build examples\firmware\hello.stl --target windows --out hello.exe
++```
++
++Для конфігурації x64 змініть шлях на STL\bin\x64\Debug\STL.exe.
++Без --out компілятор замінює розширення вихідної назви на .exe, .efi або .bin.
++За успіху він перезаписує відповідний вихідний файл. Код завершення компілятора
++0 означає успіх, 1 означає помилку. За помилки компіляції попередній файл може
++залишатися на диску. Для отримання діагностики графічної програми з командного
++рядка можна перенаправити стандартний потік помилок у файл.
++
++## UEFI
++
++Файл PE32+ має підсистему EFI Application, окремі секції коду, даних і
++переміщень, один запис DIR64 для адреси входу STL та порожні каталоги
++імпортів. Обгортка отримує EFI_SYSTEM_TABLE через RDX, викликає програму
++і повертає EFI_STATUS прошивці. Виведення працює через ConOut.OutputString.
++
++Доступні числові локальні змінні, арифметика, порівняння, умови, цикли,
++прості числові функції та прямі регістри. write і writeln підтримують
++текстові літерали UCS-2 без NUL та цілі числа. Набір видимих символів
++залежить від шрифту прошивки. Для чисел звичайного типу Number виведення
++перевіряє точне перетворення в int64. Дробові значення, NaN і переповнення
++дають EFI_ABORTED. Для всього діапазону uint64 використовуйте явний тип.
++На виході з writeln додається CRLF. Статус помилки консолі повертається
++без зміни. Динамічні рядки, масиви, GC, memAlloc, системні функції Windows
++та бібліотеки, які від них залежать, поки недоступні.
++
++UEFI залишається активною. Цей застосунок не викликає ExitBootServices,
++не встановлює завантажувач і не змінює порядок завантаження. Для першої
++перевірки використовуйте віртуальну машину. Образ не підписано.
++
++## Raw
++
++sum.bin містить позиційно незалежний машинний код із входом на нульовому
++зміщенні та можливими даними після коду. Його викликає підготовлений
++завантажувач як функцію без параметрів за Microsoft x64 ABI. Необхідні
++64-бітний режим, доступні SSE2 та стек з 16-байтовим вирівнюванням перед
++CALL, 32 байтами тіньового простору та достатнім місцем для вкладених
++викликів. Завантажуйте всі байти файлу разом. Ураховуйте потребу в записі
++для програм зі змінними статичними даними. Це не завантажувальний сектор.
++
++На виході RAX містить значення регістра :rax головної програми або нуль,
++якщо регістр не використовувався. Приклад sum.stl обчислює 55. За помилки
++виконання повертається 0x8000000000000015. Це значення збігається з одним
++можливим числовим результатом. Виведення і введення відсутні. Для обох
++цілей застосовуйте лише довірений код.
++
++## Перевірка
++
++```bat
++powershell -NoProfile -ExecutionPolicy Bypass -File tests\NativeFirmwareSmoke.ps1 -AssemblyPath STL\bin\Debug\STL.exe
++```
++
++Сценарій перевіряє три цілі, заголовки, переміщення, відсутність імпортів
++в EFI та відхилення непідтримуваних можливостей. Він не виконує BIN.
++Щоб додатково перевірити завантаження у QEMU, додайте параметр -Ovmf зі
++шляхом до сумісного монолітного образу OVMF для x86-64. За потреби вкажіть
++-Qemu зі шляхом до qemu-system-x86_64.exe. Для тесту використовується окрема
++тимчасова папка з EFI\BOOT\BOOTX64.EFI. Підтвердьте у вікні віртуальної
++машини рядок «6 * 7 = 42». Після повернення програми прошивка може продовжити
++завантаження. Закрийте QEMU, щоб завершити тест.
++
++На Linux x86-64 команда python3 tests/verify_firmware_x64.py за допомогою
++GNU binutils та GCC звіряє вбудовані байти з native/firmware/start.S і запускає
++обгортки з тестовою консоллю. Ця перевірка охоплює машинні процедури окремо
++від компіляції повного проєкту та завантаження образу прошивкою.
+diff --git a/examples/firmware/hello.stl b/examples/firmware/hello.stl
+new file mode 100644
+index 0000000..fb833e6
+--- /dev/null
++++ b/examples/firmware/hello.stl
+@@ -0,0 +1,5 @@
++writeln "STL / UEFI x64"
++:rax = 6
++:rax * 7
++write "6 * 7 = "
++writeln :rax
+diff --git a/examples/firmware/sum.stl b/examples/firmware/sum.stl
+new file mode 100644
+index 0000000..73a4b56
+--- /dev/null
++++ b/examples/firmware/sum.stl
+@@ -0,0 +1,6 @@
++:rax = 0
++:rcx = 10
++$again
++:rax + :rcx
++:rcx--
++jnz $again
+diff --git a/native/firmware/start.S b/native/firmware/start.S
+new file mode 100644
+index 0000000..32ebfe3
+--- /dev/null
++++ b/native/firmware/start.S
+@@ -0,0 +1,118 @@
++.intel_syntax noprefix
++# AMD64 Microsoft ABI. Save the caller's nonvolatile integer registers.
++# RBP anchors the outer frame, including for error returns from nested calls.
++.macro enter_host
++    push rbx
++    push rsi
++    push rdi
++    push r12
++    push r13
++    push r14
++    push r15
++    push rbp
++    mov rbp, rsp
++    sub rsp, 56
++.endm
++.macro leave_host
++    leave
++    pop r15
++    pop r14
++    pop r13
++    pop r12
++    pop rdi
++    pop rsi
++    pop rbx
++    ret
++.endm
++.macro fail
++    movabs rax, 0x8000000000000015 # EFI_ABORTED
++    leave_host
++.endm
++
++.section .raw,"ax"
++    enter_host
++    .byte 0xe8
++raw_disp:
++    .long 0
++    leave_host
++
++.section .efi,"ax"
++    enter_host
++    test rdx,rdx
++    jz invalid
++    mov rax,[rdx+64]  # EFI_SYSTEM_TABLE.ConOut
++    mov [rbp-8],rax
++    .byte 0xff,0x15    # call qword ptr [rip+disp32] through relocated slot
++efi_disp:
++    .long 0
++    leave_host
++invalid:
++    fail
++
++.section .abort,"ax"
++    fail
++
++.section .console,"ax"
++# RAX = integer bits or binary64, ECX = unsigned/signed/binary64, R8D = newline
++# Buffer is above the 32-byte outgoing home area. 20 digits, CRLF and NUL fit.
++number:
++    sub rsp,88
++    mov r10d,ecx
++    cmp ecx,2
++    jne integral
++    movq xmm0,rax
++    cvttsd2si rax,xmm0
++    cvtsi2sd xmm1,rax
++    ucomisd xmm0,xmm1
++    jp bad
++    jne bad
++integral:
++    lea r9,[rsp+84]
++    mov word ptr [r9],0
++    test r8d,r8d
++    jz sign
++    sub r9,4
++    mov dword ptr [r9],0x000a000d
++sign:
++    test r10d,r10d
++    jz digits
++    xor r10d,r10d
++    test rax,rax
++    jns digits
++    neg rax
++    inc r10d
++digits:
++    mov ecx,10
++digit:
++    xor edx,edx
++    div rcx
++    add dl,48
++    sub r9,2
++    mov [r9],dx
++    test rax,rax
++    jnz digit
++    test r10d,r10d
++    jz ready
++    sub r9,2
++    mov word ptr [r9],45
++ready:
++    mov rdx,r9
++    jmp output
++string:
++    sub rsp,88
++output:
++    mov rcx,[rbp-8]
++    test rcx,rcx
++    jz bad
++    mov rax,[rcx+8]  # EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL.OutputString
++    test rax,rax
++    jz bad
++    call rax
++    test rax,rax
++    js firmware_error
++    add rsp,88
++    ret
++bad:
++    fail
++firmware_error:
++    leave_host
+diff --git a/tests/NativeFirmwareSmoke.ps1 b/tests/NativeFirmwareSmoke.ps1
+new file mode 100644
+index 0000000..16d1897
+--- /dev/null
++++ b/tests/NativeFirmwareSmoke.ps1
+@@ -0,0 +1,81 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath,
++      [string]$Ovmf, [string]$Qemu='qemu-system-x86_64.exe')
++$ErrorActionPreference = 'Stop'
++$compiler = (Resolve-Path -LiteralPath $AssemblyPath).Path
++$examples = Join-Path $PSScriptRoot '..\examples\firmware'
++$temp = Join-Path ([IO.Path]::GetTempPath()) ('stl-bm-' + [Guid]::NewGuid().ToString('N'))
++$esp = Join-Path $temp 'esp'
++$boot = Join-Path $esp 'EFI\BOOT'
++[void][IO.Directory]::CreateDirectory($boot)
++
++function Build-Target([string]$source, [string]$target, [string]$dest, [switch]$reject) {
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $compiler
++    $info.Arguments = 'build "' + $source + '" --target ' + $target + ' --out "' + $dest + '"'
++    $info.UseShellExecute = $false
++    $info.RedirectStandardError = $true
++    $info.CreateNoWindow = $true
++    $proc = [Diagnostics.Process]::Start($info)
++    try {
++        $err = $proc.StandardError.ReadToEndAsync()
++        if (!$proc.WaitForExit(30000)) { $proc.Kill(); throw 'CLI timeout. Rebuild the patched compiler.' }
++        if ($reject) {
++            if ($proc.ExitCode -ne 1 -or (Test-Path -LiteralPath $dest)) { throw "Expected rejection of $source" }
++        } elseif ($proc.ExitCode -ne 0 -or !(Test-Path -LiteralPath $dest)) {
++            throw "Build failed ($target) $($err.Result)"
++        }
++    } finally { $proc.Dispose() }
++}
++function Word([int]$i) { [BitConverter]::ToUInt16($bytes,$i) }
++function Dword([int]$i) { [BitConverter]::ToUInt32($bytes,$i) }
++
++try {
++    $hello = Join-Path $examples 'hello.stl'
++    $efi = Join-Path $boot 'BOOTX64.EFI'
++    Build-Target $hello uefi $efi
++    $bytes = [IO.File]::ReadAllBytes($efi)
++    $pe = Dword 60
++    $opt = $pe + 24
++    $dirs = $opt + 112
++    $sections = $opt + 240
++    if ((Word 0) -ne 0x5A4D -or (Dword $pe) -ne 0x4550 -or (Word ($pe+4)) -ne 0x8664 -or
++        (Word ($pe+6)) -ne 3 -or (Word $opt) -ne 0x20b -or (Word ($opt+68)) -ne 10 -or
++        (Dword ($dirs+8)) -ne 0 -or (Dword ($dirs+96)) -ne 0) { throw 'Invalid EFI header or imports' }
++    $text = Dword ($sections+20)
++    $entry = Dword ($opt+16)
++    $data = Dword ($sections+60)
++    $dataRva = Dword ($sections+52)
++    $reloc = Dword ($sections+100)
++    if ((Dword ($dirs+40)) -ne (Dword ($sections+92)) -or (Dword ($dirs+44)) -ne 12 -or
++        (Dword $reloc) -ne $dataRva -or (Dword ($reloc+4)) -ne 12 -or (Word ($reloc+8)) -ne 0xA000 -or
++        ($entry+38+(Dword ($text+34))) -ne $dataRva -or
++        [BitConverter]::ToUInt64($bytes,$data) -ne ([BitConverter]::ToUInt64($bytes,($opt+24))+$entry+74)) {
++        throw 'Invalid EFI relocation or entry pointer'
++    }
++    Write-Host "PASS UEFI x64, no imports, DIR64, $($bytes.Length) bytes"
++    $bin = Join-Path $temp 'sum.bin'
++    Build-Target (Join-Path $examples 'sum.stl') raw $bin
++    $bytes = [IO.File]::ReadAllBytes($bin)
++    if ($bytes.Length -lt 40 -or (Word 0) -eq 0x5A4D -or $bytes[19] -ne 0xE8 -or (Dword 20) -ne 13) {
++        throw 'Invalid raw entry'
++    }
++    Write-Host "PASS raw x64 entry, $($bytes.Length) bytes"
++    $win = Join-Path $temp 'windows.exe'
++    Build-Target $hello windows $win
++    $bytes = [IO.File]::ReadAllBytes($win)
++    if ((Word ((Dword 60)+24+68)) -ne 3) { throw 'Windows backend regression' }
++    Build-Target $hello raw (Join-Path $temp 'io.bin') -reject
++    $unsupported = Join-Path $temp 'unsupported.stl'
++    [IO.File]::WriteAllText($unsupported,'p = memAlloc(32)')
++    Build-Target $unsupported uefi (Join-Path $temp 'heap.efi') -reject
++    [IO.File]::WriteAllText($unsupported,'import kernel32 dll Sleep(1)')
++    Build-Target $unsupported uefi (Join-Path $temp 'os.efi') -reject
++    Write-Host 'PASS Windows target and unsupported feature checks'
++    if ($Ovmf) {
++        $firmware = (Resolve-Path -LiteralPath $Ovmf).Path
++        if ($esp.Contains(',')) { throw 'QEMU drive path must not contain a comma' }
++        Write-Host 'Check the VM console for 6 * 7 = 42. Close QEMU to finish.'
++        & $Qemu -machine q35 -m 128 -bios $firmware -nic none -drive "format=raw,file=fat:$esp,readonly=on" -no-reboot
++        if ($LASTEXITCODE -ne 0) { throw "QEMU exited with $LASTEXITCODE" }
++    }
++} finally { Remove-Item -LiteralPath $temp -Recurse -Force }
+diff --git a/tests/verify_firmware_x64.py b/tests/verify_firmware_x64.py
+new file mode 100644
+index 0000000..1e48d87
+--- /dev/null
++++ b/tests/verify_firmware_x64.py
+@@ -0,0 +1,90 @@
++"""Linux x86-64 host test for the exact embedded start.S code, without a firmware VM."""
++from pathlib import Path
++import base64, ctypes as c, mmap, platform, re, struct, subprocess, tempfile
++
++root = Path(__file__).resolve().parents[1]
++assert platform.machine() == "x86_64"
++cs = (root / "STL/Compiler/Native/Freestanding.cs").read_text()
++blobs = {key: base64.b64decode(value) for key, value in
++         re.findall(r'byte\[\] (\w+) = Convert.FromBase64String\("([^"]+)"\)', cs)}
++host = r"""
++#include <stdint.h>
++#include <string.h>
++#define ABI __attribute__((ms_abi))
++typedef uint64_t (ABI *entry)(void *, void *);
++static uint64_t status;
++static uint64_t ABI output(void *self, uint16_t *text) {
++    uint16_t *out = ((uint16_t **)self)[2];
++    for (int i=0; i<127; ++i) {
++        out[i]=text[i];
++        if (!out[i]) return status;
++    }
++    return (1ULL<<63) | 1;
++}
++uint64_t run(void *code, uint16_t *out, uint64_t result, int mode) {
++    void *console[3] = {0, (void*)output, out};
++    void *system[9] = {0};
++    system[8] = mode == 1 ? 0 : console;
++    status = result;
++    return ((entry)code)(0, mode == 2 ? 0 : system);
++}
++"""
++with tempfile.TemporaryDirectory() as temp:
++    path = Path(temp)
++    obj = path / "start.o"
++    subprocess.run(["as", "--64", str(root / "native/firmware/start.S"), "-o", obj], check=True)
++    for section, parts in (("raw", ["RawEntry"]), ("efi", ["EfiEntry"]), ("abort", ["Abort"]),
++                           ("console", ["Number", "Output"])):
++        binary = path / section
++        subprocess.run(["objcopy", "-j", "."+section, "-O", "binary", obj, binary], check=True)
++        assert binary.read_bytes() == b"".join(blobs[p] for p in parts)
++    so = path / "host.so"
++    subprocess.run(["gcc", "-O2", "-shared", "-fPIC", "-x", "c", "-", "-o", so],
++                   input=host.encode(), check=True)
++    run = c.CDLL(str(so)).run
++    run.argtypes = (c.c_void_p, c.c_void_p, c.c_uint64, c.c_int)
++    run.restype = c.c_uint64
++
++def execute(body, efi=True, status=0, mode=0):
++    start = bytearray(blobs["EfiEntry" if efi else "RawEntry"])
++    with mmap.mmap(-1, 8192, prot=mmap.PROT_READ | mmap.PROT_WRITE) as area:
++        address = c.addressof(c.c_char.from_buffer(area))
++        if efi:
++            struct.pack_into("<i", start, 34, 4096-38)
++            struct.pack_into("<Q", area, 4096, address + len(start))
++        else:
++            struct.pack_into("<i", start, 20, len(start)-24)
++        area[:len(start)+len(body)] = start + body
++        assert c.CDLL(None).mprotect(c.c_void_p(address), 4096, mmap.PROT_READ | mmap.PROT_EXEC) == 0
++        out = c.create_string_buffer(256)
++        result = run(address, out, status, mode)
++        return result, out.raw.decode("utf-16-le").split("\0")[0]
++
++abort = 0x8000000000000015
++assert execute(bytes.fromhex("b82a000000c3"), False) == (42, "")
++assert execute(blobs["Abort"], False)[0] == abort
++assert execute(b"\xc3", mode=2)[0] == abort
++
++def number(n, kind, newline):
++    raw = struct.pack("<d", n) if kind == 2 else struct.pack("<Q", n % (1<<64))
++    return (bytes.fromhex("4883ec2848b8") + raw + b"\xb9" + struct.pack("<I", kind) +
++            b"\x41\xb8" + struct.pack("<I", newline) + bytes.fromhex("e80700000031c04883c428c3") +
++            blobs["Number"] + blobs["Output"])
++
++count = 0
++for kind, ns in enumerate(((0, 1, 10, 2**63, 2**64-1),
++                           (-2**63, -123, 0, 2**63-1), (-2**63, -17, -0.0, 0, 42, 2**52))):
++    for n in ns:
++        for newline in (0, 1):
++            expected = str(int(n)) + "\r\n"*newline
++            assert execute(number(n,kind,newline)) == (0,expected), (kind,n,newline,execute(number(n,kind,newline)))
++            count += 1
++for n in (0.5, float("inf"), float("nan"), 2**63):
++    assert execute(number(n,2,0))[0] == abort
++assert execute(number(99,0,0), mode=1)[0] == abort
++assert execute(number(99,0,0), status=2**63+7)[0] == 2**63+7
++message = "STL Україна 100%\r\n"
++body = (bytes.fromhex("4883ec28488d15") + struct.pack("<i",12+len(blobs["Output"])) +
++        bytes.fromhex("e80700000031c04883c428c3") + blobs["Output"] + (message+"\0").encode("utf-16-le"))
++assert execute(body) == (0,message)
++print("PASS firmware entry, raw return, UCS-2, %d numeric cases and error exits" % count)

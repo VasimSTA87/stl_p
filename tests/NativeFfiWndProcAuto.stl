@@ -8,7 +8,7 @@ extern("autoWndUnregister", "user32.dll", "UnregisterClassW", "i32", "utf16", "h
 
 function autoWndProc(hwnd message wParam lParam) {
     if message == 32769 {
-        local = newArray(10, 20)
+        local = { 10 20 }
         gcCollect()
         writeln hwnd > 0
         writeln wParam
@@ -25,7 +25,7 @@ if autoWndAtom != 0 {
     autoWnd = autoWndCreate(0, "STL_autoWndProc", "Hidden STL test", 0, 0, 0, 100, 100, 0, 0, autoWndInstance, 0)
     writeln autoWnd > 0
     if autoWnd != 0 {
-        outer = newArray(1, 2)
+        outer = { 1 2 }
         writeln autoWndSend(autoWnd, 0, 0, 0) // WM_NULL: default, no STL callback
         writeln autoWndSend(autoWnd, 32769, 42, 7)
         gcCollect()

@@ -1,6 +1,6 @@
 // Exercise both GC layouts. The heap string is reachable via the legacy array.
-a = newArray("keep" + " me" "other")
-b = newArray(int32 -2147483648 2147483647)
+a = { ("keep" + " me") "other" }
+b = { int32 -2147483648 2147483647 }
 gcCollect()
 writeln arrGetString(a 0)
 writeln b[0]

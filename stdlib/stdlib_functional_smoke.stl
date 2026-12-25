@@ -8,7 +8,7 @@ function stdlibPredicateFactory(limit) { return x => x > limit }
 
 function stdlibFunctionalTest() {
     stlFnTestFailures = 0
-    stlFnTestInput = newArray(1 2 3 4 5)
+    stlFnTestInput = { 1 2 3 4 5 }
     stlFnTestMap = map(stlFnTestInput stdlibSquare)
     if len(stlFnTestMap) != 5 { stlFnTestFailures++ }
     if stlFnTestMap[4] != 25 { stlFnTestFailures++ }
@@ -24,7 +24,7 @@ function stdlibFunctionalTest() {
 
     stlFnTestLambda = (accumulator item) => accumulator + item
     if reduce(stlFnTestInput stlFnTestLambda 10) != 25 { stlFnTestFailures++ }
-    stlFnTestEmpty = newArray(0)
+    stlFnTestEmpty = {}
     if len(map(stlFnTestEmpty stdlibSquare)) != 0 { stlFnTestFailures++ }
     if len(filter(stlFnTestEmpty stlFnTestLimit)) != 0 { stlFnTestFailures++ }
     if reduce(stlFnTestEmpty stdlibAdd 123) != 123 { stlFnTestFailures++ }

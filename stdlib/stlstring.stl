@@ -1,0 +1,292 @@
+// STL standard library: text operations, entirely in STL.
+// Import with: import stl stlstring
+// Indexes are zero-based UTF-16 code-unit indexes. On the current Native
+// x64 backend, indexed operations support BMP text (including Ukrainian)
+// but not supplementary characters such as emoji or embedded NUL.
+// Case conversion is ASCII-only; comparisons follow STL string semantics.
+// Nonnegative integral offsets/counts are checked; ranges are clamped.
+// stlStr* names are reserved for module working variables.
+
+// Convert an offset/count without silently truncating fractions.
+public function stringCheckedIndex(value) {
+    stlStrIndexChecked = uint64 0
+    stlStrIndexChecked = value
+    return stlStrIndexChecked
+}
+
+// Half-open interval [start,stop); reversed intervals produce empty text.
+public function stringSlice(text start stop) {
+    start = uint64 stringCheckedIndex(start)
+    stop = uint64 stringCheckedIndex(stop)
+    stlStrSliceLength = uint64 textLength(text)
+    if start > stlStrSliceLength { start = stlStrSliceLength }
+    if stop > stlStrSliceLength { stop = stlStrSliceLength }
+    stlStrSliceResult = ""
+    while start < stop {
+        stlStrSliceResult = stlStrSliceResult + textChar(text start)
+        start += uint64 1
+    }
+    return stlStrSliceResult
+}
+
+public function stringLeft(text count) {
+    count = uint64 stringCheckedIndex(count)
+    return stringSlice(text uint64 0 count)
+}
+
+public function stringRight(text count) {
+    count = uint64 stringCheckedIndex(count)
+    stlStrRightLength = uint64 textLength(text)
+    if count >= stlStrRightLength { return text }
+    return stringSlice(text stlStrRightLength - count stlStrRightLength)
+}
+
+// Check whether needle occurs exactly at offset, including empty needles.
+public function stringMatchAt(text needle offset) {
+    offset = uint64 stringCheckedIndex(offset)
+    stlStrMatchLength = uint64 textLength(text)
+    stlStrMatchNeedleLength = uint64 textLength(needle)
+    if offset > stlStrMatchLength { return uint1 0 }
+    if stlStrMatchNeedleLength > stlStrMatchLength - offset { return uint1 0 }
+    stlStrMatchIndex = uint64 0
+    while stlStrMatchIndex < stlStrMatchNeedleLength {
+        if textChar(text offset + stlStrMatchIndex) != textChar(needle stlStrMatchIndex) { return uint1 0 }
+        stlStrMatchIndex += uint64 1
+    }
+    return uint1 1
+}
+
+// First matching index at or after start; -1 means absent.
+// An empty needle matches at start provided start <= length.
+public function stringFindFrom(text needle start) {
+    start = uint64 stringCheckedIndex(start)
+    stlStrFindLength = uint64 textLength(text)
+    stlStrFindNeedleLength = uint64 textLength(needle)
+    if start > stlStrFindLength { return int64 -1 }
+    if stlStrFindNeedleLength > stlStrFindLength - start { return int64 -1 }
+    stlStrFindLast = stlStrFindLength - stlStrFindNeedleLength
+    stlStrFindIndex = uint64 0
+    while start <= stlStrFindLast {
+        stlStrFindIndex = uint64 0
+        while stlStrFindIndex < stlStrFindNeedleLength {
+            if textChar(text start + stlStrFindIndex) != textChar(needle stlStrFindIndex) { break }
+            stlStrFindIndex += uint64 1
+        }
+        if stlStrFindIndex == stlStrFindNeedleLength { return int64 start }
+        start += uint64 1
+    }
+    return int64 -1
+}
+
+public function stringFind(text needle) {
+    return stringFindFrom(text needle uint64 0)
+}
+
+public function stringLastIndexOf(text needle) {
+    stlStrLastLength = uint64 textLength(text)
+    stlStrLastNeedleLength = uint64 textLength(needle)
+    if stlStrLastNeedleLength > stlStrLastLength { return int64 -1 }
+    stlStrLastPos = stlStrLastLength - stlStrLastNeedleLength
+    while true {
+        if stringMatchAt(text needle stlStrLastPos) { return int64 stlStrLastPos }
+        if stlStrLastPos == uint64 0 { return int64 -1 }
+        stlStrLastPos -= uint64 1
+    }
+    return int64 -1
+}
+
+public function stringContains(text needle) {
+    if stringFind(text needle) >= int64 0 { return uint1 1 }
+    return uint1 0
+}
+
+public function stringStartsWith(text prefix) {
+    return stringMatchAt(text prefix uint64 0)
+}
+
+public function stringEndsWith(text suffix) {
+    stlStrEndsLength = uint64 textLength(text)
+    stlStrEndsSuffixLength = uint64 textLength(suffix)
+    if stlStrEndsSuffixLength > stlStrEndsLength { return uint1 0 }
+    return stringMatchAt(text suffix stlStrEndsLength - stlStrEndsSuffixLength)
+}
+
+// Count nonoverlapping matches. Empty needle counts as zero.
+public function stringCount(text needle) {
+    stlStrCountWidth = uint64 textLength(needle)
+    if stlStrCountWidth == uint64 0 { return uint64 0 }
+    stlStrCountResult = uint64 0
+    stlStrCountPos = uint64 0
+    stlStrCountMatch = stringFindFrom(text needle stlStrCountPos)
+    while stlStrCountMatch >= int64 0 {
+        stlStrCountResult += uint64 1
+        stlStrCountPos = uint64 stlStrCountMatch
+        stlStrCountPos += stlStrCountWidth
+        stlStrCountMatch = stringFindFrom(text needle stlStrCountPos)
+    }
+    return stlStrCountResult
+}
+
+// Replace nonoverlapping matches from left to right, without rescanning
+// replacements. An empty needle leaves text unchanged.
+public function stringReplaceAll(text needle replacement) {
+    stlStrReplaceWidth = uint64 textLength(needle)
+    if stlStrReplaceWidth == uint64 0 { return text }
+    stlStrReplaceResult = ""
+    stlStrReplacePos = uint64 0
+    stlStrReplaceMatch = stringFindFrom(text needle stlStrReplacePos)
+    while stlStrReplaceMatch >= int64 0 {
+        stlStrReplaceEnd = uint64 stlStrReplaceMatch
+        stlStrReplaceResult = stlStrReplaceResult + stringSlice(text stlStrReplacePos stlStrReplaceEnd) + replacement
+        stlStrReplacePos = stlStrReplaceEnd + stlStrReplaceWidth
+        stlStrReplaceMatch = stringFindFrom(text needle stlStrReplacePos)
+    }
+    return stlStrReplaceResult + stringSlice(text stlStrReplacePos uint64 textLength(text))
+}
+
+// Split by a literal separator, retaining empty parts. Empty separator
+// produces a singleton containing the original text. The result is a
+// legacy array of strings; use arrGetString(result index) in Native x64.
+public function stringSplit(text separator) {
+    stlStrSplitWidth = uint64 textLength(separator)
+    stlStrSplitLength = uint64 textLength(text)
+    if stlStrSplitWidth == uint64 0 {
+        stlStrSplitSingle = { 0 }
+        stlStrSplitSingle[0] = text
+        return stlStrSplitSingle
+    }
+    stlStrSplitSize = stringCount(text separator) + uint64 1
+    stlStrSplitResult = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlStrSplitSize) stlFillIndex += uint64 1 0
+    stlStrSplitIndex = uint64 0
+    stlStrSplitPos = uint64 0
+    stlStrSplitMatch = stringFindFrom(text separator stlStrSplitPos)
+    while stlStrSplitMatch >= int64 0 {
+        stlStrSplitEnd = uint64 stlStrSplitMatch
+        stlStrSplitResult[stlStrSplitIndex] = stringSlice(text stlStrSplitPos stlStrSplitEnd)
+        stlStrSplitIndex += uint64 1
+        stlStrSplitPos = stlStrSplitEnd + stlStrSplitWidth
+        stlStrSplitMatch = stringFindFrom(text separator stlStrSplitPos)
+    }
+    stlStrSplitResult[stlStrSplitIndex] = stringSlice(text stlStrSplitPos stlStrSplitLength)
+    return stlStrSplitResult
+}
+
+public function stringJoin(parts separator) {
+    stlStrJoinResult = ""
+    stlStrJoinEnd = uint64 len(parts)
+    stlStrJoinIndex = uint64 0
+    while stlStrJoinIndex < stlStrJoinEnd {
+        if stlStrJoinIndex > uint64 0 { stlStrJoinResult = stlStrJoinResult + separator }
+        stlStrJoinResult = stlStrJoinResult + arrGetString(parts stlStrJoinIndex)
+        stlStrJoinIndex += uint64 1
+    }
+    return stlStrJoinResult
+}
+
+// Repetition by doubling (logarithmic number of concatenation calls).
+public function stringRepeat(text count) {
+    count = uint64 stringCheckedIndex(count)
+    if textLength(text) == 0 { return "" }
+    stlStrRepeatResult = ""
+    while count > uint64 0 {
+        if (count & uint64 1) != uint64 0 {
+            stlStrRepeatResult = stlStrRepeatResult + text
+        }
+        count = count / uint64 2
+        if count > uint64 0 { text = text + text }
+    }
+    return stlStrRepeatResult
+}
+
+public function stringReverse(text) {
+    stlStrReverseIndex = uint64 textLength(text)
+    stlStrReverseResult = ""
+    while stlStrReverseIndex > uint64 0 {
+        stlStrReverseIndex -= uint64 1
+        stlStrReverseResult = stlStrReverseResult + textChar(text stlStrReverseIndex)
+    }
+    return stlStrReverseResult
+}
+
+// One-to-one character mapping. Unmatched characters and source entries
+// without a corresponding target character remain unchanged.
+public function stringTranslate(text source target) {
+    stlStrTransResult = ""
+    stlStrTransIndex = uint64 0
+    stlStrTransLength = uint64 textLength(text)
+    stlStrTransTargetLength = uint64 textLength(target)
+    while stlStrTransIndex < stlStrTransLength {
+        stlStrTransChar = textChar(text stlStrTransIndex)
+        stlStrTransMatch = stringFind(source stlStrTransChar)
+        if stlStrTransMatch >= int64 0 {
+            stlStrTransTargetIndex = uint64 stlStrTransMatch
+            if stlStrTransTargetIndex < stlStrTransTargetLength {
+                stlStrTransChar = textChar(target stlStrTransTargetIndex)
+            }
+        }
+        stlStrTransResult = stlStrTransResult + stlStrTransChar
+        stlStrTransIndex += uint64 1
+    }
+    return stlStrTransResult
+}
+
+public function stringUpperAscii(text) {
+    return stringTranslate(text "abcdefghijklmnopqrstuvwxyz" "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+}
+
+public function stringLowerAscii(text) {
+    return stringTranslate(text "ABCDEFGHIJKLMNOPQRSTUVWXYZ" "abcdefghijklmnopqrstuvwxyz")
+}
+
+// ASCII whitespace: space, TAB, LF and CR. CR is constructed explicitly
+// because the current STL lexer implements \n and \t but not \r.
+public function stringIsWhitespace(character) {
+    if character == " " { return uint1 1 }
+    if character == "\t" { return uint1 1 }
+    if character == "\n" { return uint1 1 }
+    if character == utf16Decode({ 13 0 } 1) { return uint1 1 }
+    return uint1 0
+}
+
+public function stringTrim(text) {
+    stlStrTrimLeft = uint64 0
+    stlStrTrimRight = uint64 textLength(text)
+    while stlStrTrimLeft < stlStrTrimRight {
+        if !stringIsWhitespace(textChar(text stlStrTrimLeft)) { break }
+        stlStrTrimLeft += uint64 1
+    }
+    while stlStrTrimRight > stlStrTrimLeft {
+        if !stringIsWhitespace(textChar(text stlStrTrimRight - uint64 1)) { break }
+        stlStrTrimRight -= uint64 1
+    }
+    return stringSlice(text stlStrTrimLeft stlStrTrimRight)
+}
+
+// Left/right padding repeats a single BMP character. Invalid padding
+// character lengths leave text unchanged. Existing text is never truncated.
+public function stringPadLeft(text width character) {
+    width = uint64 stringCheckedIndex(width)
+    stlStrPadLeftLength = uint64 textLength(text)
+    if width <= stlStrPadLeftLength { return text }
+    if textLength(character) != 1 { return text }
+    return stringRepeat(character width - stlStrPadLeftLength) + text
+}
+
+public function stringPadRight(text width character) {
+    width = uint64 stringCheckedIndex(width)
+    stlStrPadRightLength = uint64 textLength(text)
+    if width <= stlStrPadRightLength { return text }
+    if textLength(character) != 1 { return text }
+    return text + stringRepeat(character width - stlStrPadRightLength)
+}
+
+public function stringIsAsciiDigits(text) {
+    stlStrDigitsEnd = uint64 textLength(text)
+    if stlStrDigitsEnd == uint64 0 { return uint1 0 }
+    stlStrDigitsIndex = uint64 0
+    while stlStrDigitsIndex < stlStrDigitsEnd {
+        if stringFind("0123456789" textChar(text stlStrDigitsIndex)) < int64 0 { return uint1 0 }
+        stlStrDigitsIndex += uint64 1
+    }
+    return uint1 1
+}

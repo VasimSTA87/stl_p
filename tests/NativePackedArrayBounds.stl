@@ -1,2 +1,2 @@
-a = newArray(uint1 0 1)
+a = { uint1 0 1 }
 a[2] = 1

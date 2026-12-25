@@ -1,0 +1,71 @@
+// Bounded int64 minimum priority queue. Slot 0 stores the count.
+// Push returns 0 if full. Check size before peek/pop to distinguish
+// an empty heap from a stored zero. Negative capacities become zero.
+public function minHeapCreate(capacity) {
+    stlHeapCap = int64 capacity
+    if stlHeapCap < int64 0 { stlHeapCap = int64 0 }
+    return stlFillIndex = uint64 0 stlFillIndex < uint64 (stlHeapCap + int64 1) stlFillIndex += uint64 1 int64 0
+}
+
+public function minHeapSize(items) {
+    return items[0]
+}
+
+public function minHeapCapacity(items) {
+    return int64 len(items) - int64 1
+}
+
+public function minHeapClear(items) {
+    items[0] = int64 0
+    return items
+}
+
+public function minHeapPeek(items) {
+    if items[0] == int64 0 { return int64 0 }
+    return items[1]
+}
+
+public function minHeapPush(items value) {
+    if items[0] >= minHeapCapacity(items) { return uint1 0 }
+    stlHeapValue = int64 value
+    stlHeapHole = items[0] + int64 1
+    items[0] = stlHeapHole
+    while stlHeapHole > int64 1 {
+        stlHeapParent = stlHeapHole / int64 2
+        if items[stlHeapParent] <= stlHeapValue {
+            items[stlHeapHole] = stlHeapValue
+            return uint1 1
+        }
+        items[stlHeapHole] = items[stlHeapParent]
+        stlHeapHole = stlHeapParent
+    }
+    items[stlHeapHole] = stlHeapValue
+    return uint1 1
+}
+
+public function minHeapPop(items) {
+    stlHeapEnd = items[0]
+    if stlHeapEnd == int64 0 { return int64 0 }
+    stlHeapMin = items[1]
+    stlHeapLast = items[stlHeapEnd]
+    stlHeapEnd -= int64 1
+    items[0] = stlHeapEnd
+    if stlHeapEnd == int64 0 { return stlHeapMin }
+    stlHeapPos = int64 1
+    while stlHeapPos * int64 2 <= stlHeapEnd {
+        stlHeapChild = stlHeapPos * int64 2
+        if stlHeapChild < stlHeapEnd {
+            if items[stlHeapChild + int64 1] < items[stlHeapChild] {
+                stlHeapChild += int64 1
+            }
+        }
+        if items[stlHeapChild] >= stlHeapLast {
+            items[stlHeapPos] = stlHeapLast
+            return stlHeapMin
+        }
+        items[stlHeapPos] = items[stlHeapChild]
+        stlHeapPos = stlHeapChild
+    }
+    items[stlHeapPos] = stlHeapLast
+    return stlHeapMin
+}

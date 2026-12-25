@@ -73,6 +73,7 @@
         LTLTEQ,
         GTGTEQ,
         Arrow,
+        Dollar, Percent, RotateLeft, RotateRight,
         EOF
     }
 }

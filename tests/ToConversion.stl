@@ -1,0 +1,65 @@
+// Numeric prefixes create converted values, leaving the source alone.
+a = uint8 255
+b = int16 a
+writeln a
+writeln sizeof(a)
+writeln b
+writeln sizeof(b)
+to int16 a
+writeln a
+writeln sizeof(a)
+to float32 a
+writeln a == float32 255
+writeln sizeof(a)
+
+// Numeric conversion is not a bitcast.
+a = uint32 #3F800000
+b = float32 a
+writeln a
+writeln b == float32 1065353216
+to float32 a
+writeln a == float32 1065353216
+writeln sizeof(a)
+
+x = int32 (10.5 + 20.3)
+writeln x
+to int8 x
+writeln x
+writeln sizeof(x)
+
+// Interpret bytes without changing source; transcode and rebind with to.
+s = "Привіт"
+alias = s
+view = cp1251 s
+writeln encoding(view)
+writeln len(view)
+writeln encoding(s)
+writeln len(s)
+to cp1251 s
+writeln encoding(s)
+writeln len(s)
+writeln s
+writeln encoding(alias)
+writeln len(alias)
+writeln alias
+to utf16 s
+writeln encoding(s)
+writeln len(s)
+writeln s
+to utf8 s
+writeln encoding(s)
+writeln len(s)
+writeln s
+
+function changeLocal(v) {
+    to int16 v
+    writeln sizeof(v)
+    writeln v
+}
+changeLocal(uint8 12)
+
+// The contextual keyword does not reserve existing variable names.
+to = uint8 7
+writeln to
+to int16 to
+writeln sizeof(to)

@@ -1,0 +1,312 @@
+diff --git a/STL/Parser/Parser.cs b/STL/Parser/Parser.cs
+index 3e34ef5..1a848a5 100644
+--- a/STL/Parser/Parser.cs
++++ b/STL/Parser/Parser.cs
+@@ -982,21 +982,14 @@ namespace STL.Parser
+             };
+         }
+ 
+-        private Expression RegisterByteSlice()
++        private Expression RegisterByteView(string name)
+         {
+-            string name = DirectRegisterName();
+             int reg;
+             int width = STL.Compiler.Native.X64Emitter.CpuWidth(name, out reg);
+             int capacity = RegisterByteCapacity(name, width);
+-            int count;
+-            string token = Consume(TokenType.Number).GetText();
+-            if (!int.TryParse(token, System.Globalization.NumberStyles.None,
+-                    System.Globalization.CultureInfo.InvariantCulture, out count) ||
+-                count < 0 || count > capacity)
+-                throw new StlException(StlErrorKind.Syntax, "Byte count for " + name +
+-                    " must be a decimal integer from 0 to " + capacity + ".", sourceFile, pos);
+             var result = NewRawByteLiteral();
+-            for (int i = 0; i < count; i++)
++            // Read every byte in the selected register width, including zeros.
++            for (int i = 0; i < capacity; i++)
+             {
+                 Expression value = new ExplicitTypeExpression("uint64", new FunctionalExpression(name));
+                 if (i != 0)
+@@ -1007,6 +1000,35 @@ namespace STL.Parser
+             return result;
+         }
+ 
++        // Newlines are not tokens. Preserve a bare uint8[] followed by a
++        // direct-register statement instead of consuming the next statement.
++        private bool RegisterViewAfterEmptyArray()
++        {
++            if (!LookMatch(0, TokenType.Colon) || !LookMatch(1, TokenType.Word))
++                return false;
++            if (VectorName(":" + Get(1).GetText())) return false;
++            switch (Get(2).GetTokenType())
++            {
++                case TokenType.EQ:
++                case TokenType.Plus: case TokenType.PlusEQ: case TokenType.PlusPlus:
++                case TokenType.Minus: case TokenType.MinusEQ: case TokenType.MinusMinus:
++                case TokenType.Star: case TokenType.StarEQ:
++                case TokenType.AMP: case TokenType.AMPEQ:
++                case TokenType.BAR: case TokenType.BAREQ:
++                case TokenType.CARET: case TokenType.CARETEQ:
++                case TokenType.Slash: case TokenType.Percent:
++                case TokenType.LTLT: case TokenType.GTGT:
++                case TokenType.RotateLeft: case TokenType.RotateRight:
++                    return false;
++                case TokenType.Word:
++                    string op = Get(2).GetText();
++                    return !CpuOperator(op) && op != "inc" && op != "dec" &&
++                        op != "not" && op != "neg";
++                default:
++                    return true;
++            }
++        }
++
+         private Expression Unary()
+         {
+             if (recognizeLambda && IsLambdaStart()) return ParseLambda();
+@@ -1017,12 +1039,13 @@ namespace STL.Parser
+                     return new ValueExpression(new StringValue(Consume(TokenType.Text).GetText(), encoding));
+                 // Prefix interprets existing bytes, not transcodes them.
+                 var view = new FunctionalExpression("$textView");
+-                // An explicit decimal byte count selects the low bytes of a register.
+-                if (LookMatch(0, TokenType.Colon) && LookMatch(1, TokenType.Word) &&
+-                    LookMatch(2, TokenType.Number))
+-                    view.AddArguments(RegisterByteSlice());
+-                else
+-                    view.AddArguments(Unary());
++                // Register width selects the byte count, not a trailing argument.
++                Expression operand = Unary();
++                var register = operand as FunctionalExpression;
++                if (register != null && register.NativeName.StartsWith(":", StringComparison.Ordinal) &&
++                    register.NativeArguments.Count == 0)
++                    operand = RegisterByteView(register.NativeName);
++                view.AddArguments(operand);
+                 view.AddArguments(new ValueExpression(new DoubleValue(encoding)));
+                 return view;
+             }
+@@ -1042,10 +1065,9 @@ namespace STL.Parser
+                 {
+                     Consume(TokenType.LBracket);
+                     Consume(TokenType.RBracket);
+-                    // Untagged low-byte view of a register; no decoding.
+-                    if (type == "uint8" && LookMatch(0, TokenType.Colon) &&
+-                        LookMatch(1, TokenType.Word) && LookMatch(2, TokenType.Number))
+-                        return RegisterByteSlice();
++                    // Untagged view of all bytes in the selected register.
++                    if (type == "uint8" && RegisterViewAfterEmptyArray())
++                        return RegisterByteView(DirectRegisterName());
+                     return new FunctionalExpression(Expressions.FunctionalExpression.ArrayLiteral)
+                     {
+                         LiteralElementType = type,
+diff --git a/docs/register-text.md b/docs/register-text.md
+index 597921b..91cff45 100644
+--- a/docs/register-text.md
++++ b/docs/register-text.md
+@@ -10,8 +10,8 @@ writeln a[0]          // 72
+ writeln utf8 a       // Hi
+ :rax = uint8[] "Hi"
+ writeln :rax         // 26952 (0x6948)
+-writeln utf8 :rax 2  // Hi
+-raw = uint8[] :rax 2
++writeln utf8 :ax     // Hi
++raw = uint8[] :ax
+ writeln raw[1]       // 105
+ ```
+ 
+@@ -26,20 +26,25 @@ writeln raw[1]       // 105
+   selected register width are zero. Existing x86-64 subregister rules
+   apply: AL/AX writes preserve higher bits; EAX writes zero the high
+   half of RAX. Literal overflow is rejected, never truncated.
+-- `utf8 :rax 2` interprets a copy of the two low bytes as a UTF-8 text
+-  value. `uint8[] :rax 2` copies exactly those bytes into a raw array,
+-  without interpretation. The source register is unchanged.
+-- Byte counts in this syntax are unsigned decimal integer literals
+-  (zero through the register's capacity). A 64-bit register holds
+-  eight bytes, not necessarily eight characters. Longer text belongs
+-  in a normal array or memory. A count of zero creates an empty array.
++- `utf8 :ax` interprets a copy of both bytes of AX as UTF-8 text.
++  `uint8[] :ax` copies both bytes into a raw array, without
++  interpretation. The source register is unchanged.
++- The selected register width determines the byte count automatically:
++  AL = 1, AX = 2, EAX = 4, RAX = 8, likewise for supported general-purpose
++  register aliases. There is no trailing count argument. All bytes of
++  that width are copied in little-endian order, even zero bytes.
++  For example, after packing "Hi" into RAX, `uint8[] :rax` contains
++  72, 105, 0, 0, 0, 0, 0, 0. Use AX for just the two text bytes.
++  Arbitrary non-register-sized sequences still belong in arrays/memory.
+ - Supported encodings: ascii, utf8, utf16/utf16le, utf32/utf32le,
+-  cp1251, cp1252 and koi8u. Multi-byte encodings can contain zero
+-  bytes; an explicit count means these are not terminators.
+-- Existing `utf8 :al` (one byte) remains valid. In space-separated
+-  argument lists, an immediate decimal number after an encoding and
+-  register is the byte count. Use grouping, e.g. `f((utf8 :al) 2)`,
+-  when the number is intended as a separate function argument.
++  cp1251, cp1252 and koi8u. Explicit encoding applies to every byte
++  of the view. Zero bytes are never stripped from the stored view.
++  Console/file output still follows the existing text-output APIs.
++- In space-separated argument lists, a number following a register
++  view is a separate argument, e.g. `f(utf8 :ax 7)`. Use grouping
++  `f((uint8[]) :rax)` to pass an empty array and the numeric register
++  as two arguments. A bare `uint8[]` followed by an instruction
++  that modifies a register is still an empty-array declaration.
+ - Direct registers require the native compiler. Ordinary byte literals
+   work in both the interpreter and native compiler. This change
+   reuses the existing packed native arrays and text-view implementation;
+diff --git a/tests/RegisterText.expected.txt b/tests/RegisterText.expected.txt
+index 143aa02..1733c2c 100644
+--- a/tests/RegisterText.expected.txt
++++ b/tests/RegisterText.expected.txt
+@@ -11,18 +11,33 @@ Hi
+ Hi
+ Bi
+ Hi
++8
++0
++0
++8
++0
++0
++4
++1
+ 12345678
+ 4050765991979987505
+-Україна
++Україна!
+ 6881352
+ Hi
++Я
+ ZBCDEFGH
+ OK
+ OKCDEFGH
+ 875770417
+ 1234
+ 0
++8
++8
++A
+ 0
++5
+ 0
+-A
+-A
++6
++Hi
++7
++Hi
+diff --git a/tests/RegisterText.stl b/tests/RegisterText.stl
+index b6ff75f..c3878dc 100644
+--- a/tests/RegisterText.stl
++++ b/tests/RegisterText.stl
+@@ -1,14 +1,14 @@
+ // All data in a direct register stays numeric. Quoted bytes are little endian.
+ :rax = uint8[] "Hi"
+ writeln :rax
+-writeln utf8 :rax 2
++writeln utf8 :ax
+ writeln :rax
+-view = utf8 :rax 2
++view = utf8 :ax
+ writeln len(view)
+ writeln view[1]
+ writeln encoding(view)
+ 
+-raw = uint8[] :rax 2
++raw = uint8[] :ax
+ writeln len(raw)
+ writeln encoding(raw)
+ writeln raw[0]
+@@ -16,32 +16,64 @@ writeln raw[1]
+ writeln utf8 raw
+ raw[0] = uint8 66
+ writeln utf8 raw
+-writeln utf8 :rax 2
++writeln utf8 :ax
++
++// The selected width determines the entire view. Padding is data.
++full = uint8[] :rax
++writeln len(full)
++writeln full[2]
++writeln full[7]
++tagged = utf8 :rax
++writeln len(tagged)
++writeln tagged[2]
++writeln tagged[7]
++writeln len(utf8 :eax)
++writeln len(uint8[] :al)
+ 
+ // No implicit terminator; full-width byte strings fit exactly.
+ :rax = uint8[] "12345678"
+-writeln ascii :rax 8
++writeln ascii :rax
+ writeln :rax
+-:rax = uint8[] cp1251 "Україна"
+-writeln cp1251 :rax 7
++:rax = uint8[] cp1251 "Україна!"
++writeln cp1251 :rax
+ :rax = uint8[] utf16 "Hi"
+ writeln :rax
+-writeln utf16 :rax 4
++writeln utf16 :eax
++:ax = uint8[] "Я"
++writeln utf8 :ax
+ 
+ // The same alias/width behavior as ordinary integer writes.
+ :rax = uint8[] "ABCDEFGH"
+ :al = uint8[] "Z"
+-writeln utf8 :rax 8
++writeln utf8 :rax
+ :ax = uint8[] "OK"
+-writeln ascii :ax 2
+-writeln utf8 :rax 8
++writeln ascii :ax
++writeln utf8 :rax
+ :eax = uint8[] "1234"
+ writeln :rax
+-writeln ascii :eax 4
++writeln ascii :eax
+ :rax = uint8[] ""
+ writeln :rax
+-writeln len(utf8 :rax 0)
+-writeln len(uint8[] :rax 0)
++writeln len(utf8 :rax)
++writeln len(uint8[] :rax)
+ :al = 65
+-writeln ascii :al 1
+ writeln ascii :al
++
++// Empty array declarations followed by register instructions remain separate.
++a0 = uint8[]
++:rax = 5
++writeln len(a0)
++writeln :rax
++a1 = uint8[]
++:rax + 1
++writeln len(a1)
++writeln :rax
++
++// A following number in an argument list is a separate argument again.
++function show(t n) {
++    writeln t
++    writeln n
++}
++:ax = uint8[] "Hi"
++show(utf8 :ax 7)
++writeln utf8 (:ax)
+diff --git a/tests/RegisterTextSmoke.ps1 b/tests/RegisterTextSmoke.ps1
+index 3027b66..14ef9f2 100644
+--- a/tests/RegisterTextSmoke.ps1
++++ b/tests/RegisterTextSmoke.ps1
+@@ -74,9 +74,9 @@ try {
+     Test-Native $source $expected
+     Test-Native ':al = uint8[] "Hi"' '' 'compileError'
+     Test-Native ':rax = uint8[] "123456789"' '' 'compileError'
+-    Test-Native ':ax = 0 writeln utf8 :ax 3' '' 'compileError'
+-    Test-Native ':rax = 0 writeln utf8 :rax 1.5' '' 'compileError'
+-    Test-Native ':ax = 0 a = uint8[] :ax 3' '' 'compileError'
+-    Test-Native ':al = uint8[] "A" writeln utf8 :al 0' '' 'ok'
+-    Write-Host 'PASS raw byte literals, register packing, byte views, alias widths and compile-time range checks'
++    # The old trailing count is no longer a valid part of a standalone view.
++    Test-Native ':ax = 0 writeln utf8 :ax 2' '' 'compileError'
++    Test-Native ':ax = 0 a = uint8[] :ax 2' '' 'compileError'
++    Test-Native ':al = uint8[] "A" writeln utf8 :al' 'A'
++    Write-Host 'PASS raw byte literals, register-width views, zero padding, aliases and parser compatibility'
+ } finally { Remove-Item -LiteralPath $root -Recurse -Force }

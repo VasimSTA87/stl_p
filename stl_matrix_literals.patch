@@ -1,0 +1,213 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 4637fb8..2900858 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -1599,6 +1599,9 @@ namespace STL.Compiler.Native
+                 }
+                 switch (call.NativeName)
+                 {
++                    case FunctionalExpression.MatrixRow:
++                    case FunctionalExpression.MatrixRows:
++                        return known ? (ValueKind?)ValueKind.Array : null;
+                     case "newArray":
+                         if (args.Count > 1 && !known) return null;
+                         return args.Count > 1 && args[0] is ExplicitTypeExpression && IsSizedNumeric(types[0]) ? TypedArrayKind(types[0]) : ValueKind.Array;
+@@ -3093,8 +3096,10 @@ namespace STL.Compiler.Native
+                     if (args.Count != 0) throw BuiltinArity(call.NativeName, 0);
+                     emitter.GcLiveBytes();
+                     return ValueKind.Number;
++                case FunctionalExpression.MatrixRow:
++                case FunctionalExpression.MatrixRows:
+                 case "newArray":
+-                    if (args.Count == 1)
++                    if (call.NativeName == "newArray" && args.Count == 1)
+                     {
+                         RequireArrayIndex(args[0]);
+                         emitter.NewArray();
+@@ -3114,6 +3119,8 @@ namespace STL.Compiler.Native
+                         if (elementKind.HasValue && !IsStableRuntimeBoolean(arg) && TryEmitRuntimeValue(arg, out captured))
+                             argKind = ValueKind.RuntimeNumeric;
+                         else argKind = EmitExpression(arg);
++                        if (call.NativeName == FunctionalExpression.MatrixRow && argKind != ValueKind.Number)
++                            throw new CompilerException("Native: matrix literals require ordinary numbers.", 0);
+                         if (slots.Count == 0 && arg is ExplicitTypeExpression && IsSizedNumeric(argKind)) elementKind = argKind;
+                         int slot = emitter.NewSlot();
+                         if (captured == null) emitter.StoreSlot(slot);
+diff --git a/STL/Expressions/FunctionalExpression.cs b/STL/Expressions/FunctionalExpression.cs
+index b1e8911..3113d9b 100644
+--- a/STL/Expressions/FunctionalExpression.cs
++++ b/STL/Expressions/FunctionalExpression.cs
+@@ -7,6 +7,11 @@ namespace STL.Expressions
+ {
+     internal class FunctionalExpression : Expression
+     {
++        // Internal calls cannot collide with STL identifiers. Unlike newArray(n),
++        // a single argument is always an element, never a length.
++        internal const string MatrixRow = "$matrixRow";
++        internal const string MatrixRows = "$matrixRows";
++
+         private readonly string name;
+         private readonly List<Expression> arguments;
+ 
+@@ -40,6 +45,14 @@ namespace STL.Expressions
+             {
+                 values[i] = arguments[i].Eval();
+             }
++            if (name == MatrixRow || name == MatrixRows)
++            {
++                if (name == MatrixRow)
++                    foreach (Value cell in values)
++                        if (!(cell is DoubleValue))
++                            throw new StlException(StlErrorKind.Runtime, "Matrix literals require ordinary numbers.");
++                return new ArrayValue(values);
++            }
+             Value foreignValue;
+             if (STL.Compiler.Native.ForeignInterpreter.TryInvoke(name, values, out foreignValue, this)) return foreignValue;
+             Function function = Functions.Get(name);
+diff --git a/STL/Parser/Lexer.cs b/STL/Parser/Lexer.cs
+index 4c8d278..cd2ad12 100644
+--- a/STL/Parser/Lexer.cs
++++ b/STL/Parser/Lexer.cs
+@@ -6,7 +6,7 @@ namespace STL.Parser
+ {
+     internal class Lexer
+     {
+-        private static readonly string operatorChars = "+-*/()=<>!&|^~{},[]`.:";
++        private static readonly string operatorChars = "+-*/()=<>!&|^~{},[]`.:;";
+ 
+         private static Dictionary<string, TokenType> operators;
+         private readonly string input;
+@@ -23,6 +23,7 @@ namespace STL.Parser
+ 
+             operators = new Dictionary<string, TokenType>()
+             {
++                { ";", TokenType.Semicolon },
+                 { ":", TokenType.Colon },
+                 { "+", TokenType.Plus },
+                 {"++", TokenType.PlusPlus },
+diff --git a/STL/Parser/Parser.cs b/STL/Parser/Parser.cs
+index 2c1c0fe..e4cc227 100644
+--- a/STL/Parser/Parser.cs
++++ b/STL/Parser/Parser.cs
+@@ -28,7 +28,10 @@ namespace STL.Parser
+             {
+                 BlockStatement statements = new BlockStatement();
+                 while (!Check(TokenType.EOF))
++                {
++                    if (Match(TokenType.Semicolon)) continue;
+                     statements.Add(StatementOrBlock());
++                }
+                 return statements;
+             }
+             catch (Exception exception)
+@@ -56,6 +59,7 @@ namespace STL.Parser
+             Consume(TokenType.LBrace);
+             while (!Check(TokenType.RBrace) && !Check(TokenType.EOF))
+             {
++                if (Match(TokenType.Semicolon)) continue;
+                 blockStatement.Add(Statement());
+             }
+             Consume(TokenType.RBrace);
+@@ -827,8 +831,40 @@ namespace STL.Parser
+             return Primary();
+         }
+         
++        // A brace starts a literal only in expression position. Unary keeps
++        // adjacent signed cells separate. Parenthesize binary expressions.
++        private Expression MatrixLiteral()
++        {
++            var rows = new List<Expression>();
++            int width = 0;
++            if (Check(TokenType.RBrace))
++                throw new StlException(StlErrorKind.Syntax, "Empty matrix literal.", sourceFile, pos);
++
++            while (!Match(TokenType.RBrace))
++            {
++                var cells = new List<Expression>();
++                while (!Match(TokenType.Semicolon))
++                {
++                    if (Check(TokenType.RBrace) || Check(TokenType.EOF))
++                        throw new StlException(StlErrorKind.Syntax,
++                            "Expected ';' after each matrix row and '}' after the matrix.", sourceFile, pos);
++                    cells.Add(Unary());
++                }
++                if (cells.Count == 0)
++                    throw new StlException(StlErrorKind.Syntax, "Empty matrix row.", sourceFile, pos);
++                if (width != 0 && cells.Count != width)
++                    throw new StlException(StlErrorKind.Syntax,
++                        "Matrix row " + (rows.Count + 1) + " has " + cells.Count +
++                        " columns, expected " + width + ".", sourceFile, pos);
++                width = cells.Count;
++                rows.Add(new FunctionalExpression(Expressions.FunctionalExpression.MatrixRow, cells));
++            }
++            return new FunctionalExpression(Expressions.FunctionalExpression.MatrixRows, rows);
++        }
++
+         private Expression Primary()
+         {
++            if (Match(TokenType.LBrace)) return MatrixLiteral();
+             if (Check(TokenType.Colon)) return new FunctionalExpression(DirectRegisterName());
+             if (MachineBlockStart()) return MachineZeroBlock();
+             Token current = Get(0);
+diff --git a/STL/Parser/TokenType.cs b/STL/Parser/TokenType.cs
+index a6d3ea0..478ac9d 100644
+--- a/STL/Parser/TokenType.cs
++++ b/STL/Parser/TokenType.cs
+@@ -70,6 +70,7 @@
+         CARETEQ,
+         LTLTEQ,
+         GTGTEQ,
+-        EOF
++        EOF,
++        Semicolon
+     }
+ }
+diff --git a/tests/matrix_literals.expected b/tests/matrix_literals.expected
+new file mode 100644
+index 0000000..83dd919
+--- /dev/null
++++ b/tests/matrix_literals.expected
+@@ -0,0 +1,14 @@
++3
++3
++5
++42
++2
++1
++1
++7
++-5
++3
++-2
++7
++6
++7
+diff --git a/tests/matrix_literals.stl b/tests/matrix_literals.stl
+new file mode 100644
+index 0000000..26ec6c4
+--- /dev/null
++++ b/tests/matrix_literals.stl
+@@ -0,0 +1,23 @@
++m = { 1 2 3;
++      4 5 6;
++      7 8 9; }
++writeln matrixRows(m)
++writeln matrixCols(m)
++writeln matrixGet(m 1 1)
++matrixSet(m 1 1 42)
++writeln arrGet(m 1 1)
++writeln matrixGet(m 0 1)
++single = { 7; }
++writeln matrixRows(single)
++writeln matrixCols(single)
++writeln matrixGet(single 0 0)
++col = { -5; 4; }
++writeln matrixGet(col 0 0)
++row = { 1 -2 (3 + 4); }
++writeln matrixCols(row)
++writeln matrixGet(row 0 1)
++writeln matrixGet(row 0 2)
++if 1 {
++    writeln matrixGet({ 2 4; 6 8; } 1 0)
++}
++writeln len(newArray(7))

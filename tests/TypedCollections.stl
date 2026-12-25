@@ -5,7 +5,7 @@ string = int32 123
 writeln string
 string = "text"
 writeln string
-nums = newArray(int8 10 20 int16 30)
+nums = { int8 10 20 int16 30 }
 nums[0] = 100
 nums[1] += int8 5
 writeln nums[0]
@@ -20,10 +20,10 @@ function first(array) {
     return array[0]
 }
 writeln first(nums)
-wide = newArray(uint64 18446744073709551615 uint64 9007199254740993)
+wide = { uint64 18446744073709551615 uint64 9007199254740993 }
 writeln wide[0]
 writeln wide[1]
-real = newArray(float16 1.5 2.5)
+real = { float16 1.5 2.5 }
 real[0] += float32 0.25
 writeln real[0]
 struct Point {

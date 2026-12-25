@@ -1,0 +1,91 @@
+// Scalar widths and explicit retyping.
+a = uint8 100
+writeln sizeof(a)
+a = int32 100
+writeln sizeof(a)
+a = int64 100
+writeln sizeof(a)
+writeln sizeof(42)
+writeln sizeof(uint1 1)
+writeln sizeof(int16 -3)
+writeln sizeof(float8 1)
+writeln sizeof(float16 1)
+writeln sizeof(float32 1)
+writeln sizeof(float64 1)
+writeln sizeof(ufloat8 1)
+writeln sizeof(ufloat16 1)
+writeln sizeof(ufloat32 1)
+writeln sizeof(ufloat64 1)
+
+// Size queries do not read or change the register.
+writeln sizeof(:rax)
+writeln sizeof(:eax)
+writeln sizeof(:ax)
+writeln sizeof(:al)
+
+// Typed, bit-packed, multidimensional and ordinary arrays.
+nums = { uint16 10 20 30 }
+writeln len(nums)
+writeln sizeof(nums)
+writeln sizeof(nums[0])
+floats = { float32 1 2 3 }
+writeln sizeof(floats)
+flags = { uint1 1 0 1 0 1 0 1 0 1 }
+writeln sizeof(flags)
+grid = { uint1 1 0 1 0 1 0 1 0 1; 0 1 0 1 0 1 0 1 0; }
+writeln sizeof(grid)
+writeln sizeof(grid[0])
+matrix = { int16 1 2 3; 4 5 6; }
+writeln sizeof(matrix)
+plain = { 1 2 3 }
+writeln sizeof(plain)
+writeln sizeof({})
+
+// UTF-8 bytes, not UTF-16 units; excludes NUL terminator.
+text = "Україна"
+writeln sizeof(text)
+writeln sizeof("Hello")
+writeln sizeof("")
+writeln sizeof("🙂")
+
+struct Sample {
+    code = uint8 10
+    count = int32 20
+    title = "AB"
+    data = { uint16 1 2 3 }
+}
+writeln sizeof(Sample)
+writeln sizeof(Sample.count)
+Sample.count = uint64 20
+writeln sizeof(Sample)
+
+// Same specialization works for different operand kinds.
+function bytes(value) {
+    return sizeof(value)
+}
+writeln bytes(uint8 7)
+writeln bytes(nums)
+writeln bytes(text)
+
+if 1 {
+    dynamic = uint8 128
+} else {
+    dynamic = uint16 128
+}
+writeln sizeof(dynamic)
+if 0 {
+    alternative = int32 10
+} else {
+    alternative = int64 10
+}
+writeln sizeof(alternative)
+
+// The expression is evaluated once.
+function once() {
+    writeln "once"
+    return uint16 10
+}
+writeln sizeof(once())
+
+// sizeof itself returns uint64.
+writeln sizeof(sizeof(a))

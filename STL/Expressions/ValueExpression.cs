@@ -32,6 +32,8 @@ namespace STL.Expressions
 
         public Value Eval()
         {
+            var text = value as StringValue;
+            if (text != null) return new StringValue(text.Bytes, text.EncodingId);
             return booleanLiteral.HasValue ? SizedTypes.Boolean(booleanLiteral.Value) : value;
         }
     }

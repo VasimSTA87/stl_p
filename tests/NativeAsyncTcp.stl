@@ -1,0 +1,61 @@
+// Both connected endpoints share one completion port; no external services.
+ip = ipv4(127 0 0 1)
+l = tcpOpen()
+writeln tcpBind(l ip 0)
+writeln tcpListen(l 4)
+c = tcpOpen()
+writeln tcpConnect(c ip tcpLocalPort(l))
+p = tcpAccept(l)
+a = netAsyncAttach(c)
+b = netAsyncAttach(p)
+writeln a != uint64 0 && b != uint64 0
+writeln tcpCount()
+writeln netAsyncCount()
+r1 = netAsyncRecv(a 1)
+r2 = netAsyncRecv(b 1)
+writeln r1 != uint64 0 && r2 != uint64 0
+writeln netAsyncPending()
+writeln netAsyncWait(0) == uint64 0
+writeln netAsyncError() == uint32 258
+writeln netAsyncErrorDomain()
+writeln netAsyncClose(a)
+writeln netAsyncRelease(r1)
+writeln netAsyncRecv(a 1) == uint64 0
+m = memAlloc(1)
+memStore8(m uint8 42)
+s1 = netAsyncSend(a m 1)
+memStore8(m uint8 165)
+s2 = netAsyncSend(b m 1)
+memFree(m)
+writeln s1 != uint64 0 && s2 != uint64 0
+writeln netAsyncOpCount()
+i = 0
+while i < 4 {
+    t = netAsyncWait(5000)
+    writeln t != uint64 0
+    writeln netAsyncStatus(t) == uint8 1
+    writeln netAsyncBytes(t) == uint32 1
+    i++
+}
+writeln netAsyncPending()
+writeln netAsyncSocket(r1) == a
+writeln netAsyncSocket(r2) == b
+writeln netAsyncKind(s1)
+writeln netAsyncKind(r1)
+q = memAlloc(1)
+writeln netAsyncCopy(r1 q 1)
+writeln memLoad8(q)
+writeln netAsyncCopy(r2 q 1)
+writeln memLoad8(q)
+memFree(q)
+writeln netAsyncRelease(r1)
+writeln netAsyncRelease(r2)
+writeln netAsyncRelease(s1)
+writeln netAsyncRelease(s2)
+writeln netAsyncOpCount()
+writeln netAsyncClose(a)
+writeln netAsyncClose(b)
+writeln netAsyncCount()
+writeln tcpClose(l)
+writeln tcpCount()
+writeln memLiveCount()

@@ -1,0 +1,172 @@
+// Every numeric kind uses a zero-length typed array with an exact element kind.
+empty0 = uint1[]
+writeln len(empty0)
+writeln sizeof(empty0)
+empty0 = addToArr(empty0 1)
+writeln len(empty0)
+writeln sizeof(empty0)
+writeln empty0[0]
+empty1 = int8[]
+writeln len(empty1)
+writeln sizeof(empty1)
+empty1 = addToArr(empty1 1)
+writeln len(empty1)
+writeln sizeof(empty1)
+writeln empty1[0]
+empty2 = uint8[]
+writeln len(empty2)
+writeln sizeof(empty2)
+empty2 = addToArr(empty2 1)
+writeln len(empty2)
+writeln sizeof(empty2)
+writeln empty2[0]
+empty3 = int16[]
+writeln len(empty3)
+writeln sizeof(empty3)
+empty3 = addToArr(empty3 1)
+writeln len(empty3)
+writeln sizeof(empty3)
+writeln empty3[0]
+empty4 = uint16[]
+writeln len(empty4)
+writeln sizeof(empty4)
+empty4 = addToArr(empty4 1)
+writeln len(empty4)
+writeln sizeof(empty4)
+writeln empty4[0]
+empty5 = int32[]
+writeln len(empty5)
+writeln sizeof(empty5)
+empty5 = addToArr(empty5 1)
+writeln len(empty5)
+writeln sizeof(empty5)
+writeln empty5[0]
+empty6 = uint32[]
+writeln len(empty6)
+writeln sizeof(empty6)
+empty6 = addToArr(empty6 1)
+writeln len(empty6)
+writeln sizeof(empty6)
+writeln empty6[0]
+empty7 = int64[]
+writeln len(empty7)
+writeln sizeof(empty7)
+empty7 = addToArr(empty7 1)
+writeln len(empty7)
+writeln sizeof(empty7)
+writeln empty7[0]
+empty8 = uint64[]
+writeln len(empty8)
+writeln sizeof(empty8)
+empty8 = addToArr(empty8 1)
+writeln len(empty8)
+writeln sizeof(empty8)
+writeln empty8[0]
+empty9 = float8[]
+writeln len(empty9)
+writeln sizeof(empty9)
+empty9 = addToArr(empty9 1.5)
+writeln len(empty9)
+writeln sizeof(empty9)
+writeln empty9[0]
+empty10 = ufloat8[]
+writeln len(empty10)
+writeln sizeof(empty10)
+empty10 = addToArr(empty10 1.5)
+writeln len(empty10)
+writeln sizeof(empty10)
+writeln empty10[0]
+empty11 = float16[]
+writeln len(empty11)
+writeln sizeof(empty11)
+empty11 = addToArr(empty11 1.5)
+writeln len(empty11)
+writeln sizeof(empty11)
+writeln empty11[0]
+empty12 = ufloat16[]
+writeln len(empty12)
+writeln sizeof(empty12)
+empty12 = addToArr(empty12 1.5)
+writeln len(empty12)
+writeln sizeof(empty12)
+writeln empty12[0]
+empty13 = float32[]
+writeln len(empty13)
+writeln sizeof(empty13)
+empty13 = addToArr(empty13 1.5)
+writeln len(empty13)
+writeln sizeof(empty13)
+writeln empty13[0]
+empty14 = ufloat32[]
+writeln len(empty14)
+writeln sizeof(empty14)
+empty14 = addToArr(empty14 1.5)
+writeln len(empty14)
+writeln sizeof(empty14)
+writeln empty14[0]
+empty15 = float64[]
+writeln len(empty15)
+writeln sizeof(empty15)
+empty15 = addToArr(empty15 1.5)
+writeln len(empty15)
+writeln sizeof(empty15)
+writeln empty15[0]
+empty16 = ufloat64[]
+writeln len(empty16)
+writeln sizeof(empty16)
+empty16 = addToArr(empty16 1.5)
+writeln len(empty16)
+writeln sizeof(empty16)
+writeln empty16[0]
+
+// Typed append is copy-and-rebind; an alias still refers to the old array.
+a = int32[]
+alias = a
+negative = int32 -1
+a = addToArr(a negative)
+writeln len(alias)
+writeln a[0]
+a = addToArr(a int16 20)
+writeln len(a)
+writeln sizeof(a)
+writeln a[1]
+a[0] = 42
+writeln a[0]
+
+// A typed empty array is an explicit assignment and fresh on every evaluation.
+a = int32 5
+a = int32[]
+writeln len(a)
+function emptyArray() { return uint16[] }
+function push(array value) { return addToArr(array value) }
+first = emptyArray()
+second = emptyArray()
+first = push(first uint16 65535)
+writeln len(second)
+writeln first[0]
+writeln sizeof(first)
+
+// Packed uint1 must copy the partial last byte when crossing a byte boundary.
+bits = uint1[]
+for i = 0 i < 9 i++ {
+    bits = addToArr(bits uint1 1)
+}
+writeln len(bits)
+writeln sizeof(bits)
+writeln bits[0]
+writeln bits[8]
+
+// Preserve uint64 exactly through append and GC.
+wide = uint64[]
+wide = addToArr(wide uint64 18446744073709551615)
+wide = addToArr(wide uint64 9007199254740993)
+writeln wide[0]
+writeln wide[1]
+writeln sizeof(wide)
+
+// The text patch treats an empty uint8 array as numeric, encoding ID 0.
+bytes = uint8[]
+writeln encoding(bytes)
+text = utf8 bytes
+writeln encoding(text)
+writeln len(text)

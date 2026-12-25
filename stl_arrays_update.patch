@@ -1,0 +1,784 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index 2900858..5a5eaea 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -216,13 +216,9 @@ namespace STL.Compiler.Native
+                 throw new CompilerException("Native: incorrect number of typed array indices.", 0);
+             return indices == rank ? ElementKind(array) : TypedArrayKind(ElementKind(array), rank - indices);
+         }
+-        private static bool HasTypedFill(IList<Expression> args, bool matrix)
+-        { return args.Count >= 2 && (!matrix || args.Count == 3) && args[args.Count - 1] is ExplicitTypeExpression; }
+         private static ValueKind TypedAccessKind(ValueKind array, int indices, bool set, string name)
+         {
+             if (name == "arrGetString") throw new CompilerException("Native: a numeric typed array cannot return a string.", 0);
+-            if ((name == "matrixGet" || name == "matrixSet") && TypedRank(array) != 2)
+-                throw new CompilerException("Native: matrix access requires rank two.", 0);
+             ValueKind result = IndexedKind(array, indices);
+             if (set && IsTypedArray(result)) throw new CompilerException("Native: use a complete index to write a typed array element; replacing subarrays is not allowed.", 0);
+             if (name == "arrGetArray" && !IsTypedArray(result)) throw new CompilerException("Native: arrGetArray requires a subarray index.", 0);
+@@ -1599,29 +1595,27 @@ namespace STL.Compiler.Native
+                 }
+                 switch (call.NativeName)
+                 {
+-                    case FunctionalExpression.MatrixRow:
+-                    case FunctionalExpression.MatrixRows:
+-                        return known ? (ValueKind?)ValueKind.Array : null;
+-                    case "newArray":
+-                        if (args.Count > 1 && !known) return null;
+-                        return args.Count > 1 && args[0] is ExplicitTypeExpression && IsSizedNumeric(types[0]) ? TypedArrayKind(types[0]) : ValueKind.Array;
+-                    case "newNDArray": case "newMatrix":
+-                        if (!HasTypedFill(args, call.NativeName == "newMatrix")) return ValueKind.Array;
+-                        return known ? (ValueKind?)TypedArrayKind(types[args.Count - 1], args.Count - 1) : null;
++                    case FunctionalExpression.ArrayLiteral:
++                        if (!known) return null;
++                        return args.Count > 0 && args[0] is ExplicitTypeExpression && IsSizedNumeric(types[0])
++                            ? TypedArrayKind(types[0]) : ValueKind.Array;
++                    case "addToArr":
++                        if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
++                        return ValueKind.Array;
+                     case "dims": case "shape": return ValueKind.Array;
+                     case "stringToArray": return ValueKind.StringArray;
+                     case "input": case "readf": case "utf16Decode": return ValueKind.String;
+-                    case "arrSet": case "matrixSet":
++                    case "arrSet":
+                         if (args.Count < 3 || !known) return null;
+                         return IsTypedArray(types[0]) ? TypedAccessKind(types[0], args.Count - 2, true, call.NativeName) : types[args.Count - 1];
+-                    case "arrGet": case "arrGetArray": case "arrGetString": case "matrixGet":
++                    case "arrGet": case "arrGetArray": case "arrGetString":
+                         if (args.Count < 2 || !known) return null;
+                         return IsTypedArray(types[0]) ? TypedAccessKind(types[0], args.Count - 1, false, call.NativeName) :
+                             call.NativeName == "arrGetArray" ? ValueKind.Array : call.NativeName == "arrGetString" ? ValueKind.String : ValueKind.Number;
+                     case "ptrAlignDown": case "ptrAlignUp":
+                         if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
+                         return ValueKind.uint64;
+-                    case "len": case "matrixRows": case "matrixCols":
++                    case "len":
+                     case "gcCollect": case "gcLiveBytes":
+                     case "sin": case "cos": case "tan": case "toNum":
+                     case "existsFile": case "writef": case "appendText": case "copy": case "move": case "del":
+@@ -3096,17 +3090,11 @@ namespace STL.Compiler.Native
+                     if (args.Count != 0) throw BuiltinArity(call.NativeName, 0);
+                     emitter.GcLiveBytes();
+                     return ValueKind.Number;
+-                case FunctionalExpression.MatrixRow:
+-                case FunctionalExpression.MatrixRows:
+-                case "newArray":
+-                    if (call.NativeName == "newArray" && args.Count == 1)
+-                    {
+-                        RequireArrayIndex(args[0]);
+-                        emitter.NewArray();
+-                        return ValueKind.Array;
+-                    }
+-                    // STL newArray(a,b,...) creates an array of initial values.
+-                    // Evaluate arguments before allocating, as the interpreter does.
++                case "addToArr":
++                    if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
++                    if (discardResult) throw new CompilerException("Native: assign the result of addToArr to the array.", 0);
++                    return EmitArrayAppend(args);
++                case FunctionalExpression.ArrayLiteral:
+                     var slots = new List<int>();
+                     var tags = new List<int>();
+                     ValueKind? elementKind = null;
+@@ -3119,8 +3107,6 @@ namespace STL.Compiler.Native
+                         if (elementKind.HasValue && !IsStableRuntimeBoolean(arg) && TryEmitRuntimeValue(arg, out captured))
+                             argKind = ValueKind.RuntimeNumeric;
+                         else argKind = EmitExpression(arg);
+-                        if (call.NativeName == FunctionalExpression.MatrixRow && argKind != ValueKind.Number)
+-                            throw new CompilerException("Native: matrix literals require ordinary numbers.", 0);
+                         if (slots.Count == 0 && arg is ExplicitTypeExpression && IsSizedNumeric(argKind)) elementKind = argKind;
+                         int slot = emitter.NewSlot();
+                         if (captured == null) emitter.StoreSlot(slot);
+@@ -3176,23 +3162,14 @@ namespace STL.Compiler.Native
+                         emitter.StringLength();
+                     }
+                     return ValueKind.Number;
+-                case "newNDArray":
+-                    int rank = args.Count - (HasTypedFill(args, false) ? 1 : 0);
+-                    if (rank < 1 || rank > MaxTypedRank)
+-                        throw new CompilerException("Native: newNDArray expects 1..8 dimensions and an optional typed fill.", 0);
+-                    return EmitDimensions(args, false);
+-                case "newMatrix":
+-                    if (args.Count != 2 && args.Count != 3)
+-                        throw new CompilerException("Native: newMatrix expects 2 or 3 arguments.", 0);
+-                    return EmitDimensions(args, true);
+-                case "arrGet": case "arrGetString": case "arrGetArray": case "matrixGet":
+-                    if (args.Count < 2 || (call.NativeName == "matrixGet" && args.Count != 3))
++                case "arrGet": case "arrGetString": case "arrGetArray":
++                    if (args.Count < 2)
+                         throw new CompilerException("Native: array getter expects array and index(es).", 0);
+                     ValueKind result = call.NativeName == "arrGetString" ? ValueKind.String :
+                         call.NativeName == "arrGetArray" ? ValueKind.Array : ValueKind.Number;
+                     return EmitIndexedCall(args, false, result, call.NativeName);
+-                case "arrSet": case "matrixSet":
+-                    if (args.Count < 3 || (call.NativeName == "matrixSet" && args.Count != 4))
++                case "arrSet":
++                    if (args.Count < 3)
+                         throw new CompilerException("Native: array setter expects array, index(es), value.", 0);
+                     return EmitIndexedCall(args, true, ValueKind.Number, call.NativeName);
+                 case "dims": case "shape":
+@@ -3201,22 +3178,6 @@ namespace STL.Compiler.Native
+                     if (!IsTypedArray(shapeKind)) throw new CompilerException("Native: dims/shape currently require a typed array.", 0);
+                     EmitTypedShape(TypedRank(shapeKind));
+                     return ValueKind.Array;
+-                case "matrixRows": case "matrixCols":
+-                    if (args.Count != 1) throw BuiltinArity(call.NativeName, 1);
+-                    ValueKind matrixKind = EmitExpression(args[0]);
+-                    if (!IsArrayKind(matrixKind) || (IsTypedArray(matrixKind) && TypedRank(matrixKind) != 2))
+-                        throw new CompilerException("Native: matrixRows/matrixCols require a rank-two matrix.", 0);
+-                    if (call.NativeName == "matrixCols")
+-                    {
+-                        int matrix = emitter.NewSlot(); emitter.StoreSlot(matrix);
+-                        emitter.ArrayLength();
+-                        var empty = new X64Emitter.Label(); var end = new X64Emitter.Label();
+-                        emitter.JumpIfFalse(empty);
+-                        emitter.LoadNumber(0); emitter.ArrayGet(matrix, 3); emitter.ArrayLength();
+-                        emitter.Jump(end); emitter.Mark(empty); emitter.LoadNumber(0); emitter.Mark(end);
+-                    }
+-                    else emitter.ArrayLength();
+-                    return ValueKind.Number;
+                 default:
+                     throw new CompilerException("Native: unknown or unsupported function '" + call.NativeName + "'.", 0);
+             }
+@@ -3273,44 +3234,33 @@ namespace STL.Compiler.Native
+             return result;
+         }
+ 
+-        private ValueKind EmitDimensions(IList<Expression> args, bool matrix)
++        // The caller assigns the returned array. Keep both arrays rooted while
++        // copying and use the normal element tag checks for homogeneous arrays.
++        private ValueKind EmitArrayAppend(IList<Expression> args)
+         {
+-            bool typed = HasTypedFill(args, matrix);
+-            int count = matrix ? 2 : args.Count - (typed ? 1 : 0);
+-            var sizes = new List<int>();
+-            var sizeKinds = new List<ValueKind>();
+-            for (int i = 0; i < count; i++)
+-            {
+-                ValueKind sizeKind = EmitExpression(args[i]);
+-                if (!typed && !IsNumericKind(sizeKind)) throw new CompilerException("Native: a numeric dimension is required.", 0);
+-                int slot = emitter.NewSlot(); emitter.StoreSlot(slot); sizes.Add(slot); sizeKinds.Add(sizeKind);
+-            }
+-            int fill = -1, tag = 1;
+-            ValueKind leafKind = ValueKind.Number;
+-            if (typed || matrix)
+-            {
+-                if (args.Count > count)
+-                {
+-                    leafKind = EmitExpression(args[count]);
+-                    tag = typed ? TypedArrayTag(leafKind) : ArrayTag(leafKind);
+-                }
+-                else emitter.LoadNumber(0);
+-                fill = emitter.NewSlot(); emitter.StoreSlot(fill);
+-            }
+-            for (int i = 0; i < sizes.Count; i++)
+-            {
+-                emitter.LoadSlot(sizes[i]);
+-                if (typed)
+-                {
+-                    ConvertInteger(sizeKinds[i], ValueKind.uint32, false, "typed array dimension");
+-                    emitter.SizedIntegerToDouble(true, false, "typed array dimension");
+-                    emitter.StoreSlot(sizes[i]);
+-                    emitter.CheckPositiveArraySize();
+-                }
+-                else emitter.CheckArraySize();
+-            }
+-            EmitDimension(sizes, 0, fill, tag);
+-            return typed ? TypedArrayKind(leafKind, count) : ValueKind.Array;
++            if (EmitExpression(args[0]) != ValueKind.Array)
++                throw new CompilerException("Native: addToArr requires an ordinary array.", 0);
++            int source = emitter.NewSlot(); emitter.StoreSlot(source);
++            int tag = ArrayTag(EmitExpression(args[1]));
++            int item = emitter.NewSlot(); emitter.StoreSlot(item);
++            emitter.LoadSlot(source); emitter.ArrayLength();
++            int length = emitter.NewSlot(); emitter.StoreSlot(length);
++            emitter.LoadNumber(1); emitter.Binary("+", length); emitter.NewArray();
++            int result = emitter.NewSlot(); emitter.StoreSlot(result);
++            int index = emitter.NewSlot(); emitter.LoadNumber(0); emitter.StoreSlot(index);
++            int value = emitter.NewSlot();
++            var loop = new X64Emitter.Label();
++            var end = new X64Emitter.Label();
++            emitter.Mark(loop);
++            emitter.LoadSlot(length); emitter.Compare(ConditionalExpression.Operator.LT, index);
++            emitter.JumpIfFalse(end);
++            emitter.LoadSlot(index); emitter.ArrayGet(source, tag); emitter.StoreSlot(value);
++            emitter.ArraySet(result, index, value, tag);
++            emitter.LoadNumber(1); emitter.Binary("+", index); emitter.StoreSlot(index);
++            emitter.Jump(loop); emitter.Mark(end);
++            emitter.ArraySet(result, length, item, tag);
++            emitter.LoadSlot(result);
++            return ValueKind.Array;
+         }
+ 
+         // Typed dimensions are positive and rectangular. Read one child per
+@@ -3332,33 +3282,6 @@ namespace STL.Compiler.Native
+             emitter.LoadSlot(shape);
+         }
+ 
+-        // Emits one runtime loop per dimension. Each level roots its parent
+-        // before allocating children, including across automatic collection.
+-        private void EmitDimension(IList<int> sizes, int depth, int fill, int fillTag)
+-        {
+-            bool leaf = depth == sizes.Count - 1;
+-            emitter.LoadSlot(sizes[depth]); emitter.NewArray(leaf && fillTag >= 4 ? fillTag : 0);
+-            if (leaf && fill < 0) return;
+-            int parent = emitter.NewSlot(); emitter.StoreSlot(parent);
+-            int index = emitter.NewSlot(); emitter.LoadNumber(0); emitter.StoreSlot(index);
+-            var loop = new X64Emitter.Label(); var end = new X64Emitter.Label();
+-            emitter.Mark(loop);
+-            emitter.LoadSlot(parent); emitter.ArrayLength();
+-            emitter.Compare(ConditionalExpression.Operator.LT, index);
+-            emitter.JumpIfFalse(end);
+-            int first = emitter.SlotCount;
+-            int value = fill;
+-            if (!leaf)
+-            {
+-                EmitDimension(sizes, depth + 1, fill, fillTag);
+-                value = emitter.NewSlot(); emitter.StoreSlot(value);
+-            }
+-            emitter.ArraySet(parent, index, value, leaf ? fillTag : 3);
+-            emitter.ClearTemporariesSince(first);
+-            emitter.LoadNumber(1); emitter.Binary("+", index); emitter.StoreSlot(index);
+-            emitter.Jump(loop); emitter.Mark(end); emitter.LoadSlot(parent);
+-        }
+-
+         private static CompilerException BuiltinArity(string name, int count)
+         {
+             return new CompilerException("Native: '" + name + "' expects " + count + " argument(s).", 0);
+@@ -4796,8 +4719,8 @@ namespace STL.Compiler.Native
+ 
+         private static readonly HashSet<string> Reserved = new HashSet<string>(
+             ("extern write writeln if else while for foreach do break continue function return import struct enum public private null true false " +
+-             "sin cos tan newArray newNDArray newMatrix len dims shape stringToArray arrGet arrSet arrGetString arrGetArray " +
+-             "matrixGet matrixSet matrixRows matrixCols matrixAdd matrixSub matrixMul matrixTranspose readf writef move copy del " +
++             "sin cos tan len dims shape stringToArray arrGet arrSet arrGetString arrGetArray " +
++             "readf writef move copy del " +
+              "existsFile appendText input toNum " +
+              "band bor bxor bnot bshl bshr ptrAlignDown ptrAlignUp addToArr gcCollect gcLiveBytes utf16Decode parallelPair parallelMap GetTickCount64 GetCurrentProcessId GetCurrentThreadId Sleep").Split(' '),
+             StringComparer.Ordinal);
+diff --git a/STL/Expressions/FunctionalExpression.cs b/STL/Expressions/FunctionalExpression.cs
+index 3113d9b..9ca2be2 100644
+--- a/STL/Expressions/FunctionalExpression.cs
++++ b/STL/Expressions/FunctionalExpression.cs
+@@ -7,10 +7,8 @@ namespace STL.Expressions
+ {
+     internal class FunctionalExpression : Expression
+     {
+-        // Internal calls cannot collide with STL identifiers. Unlike newArray(n),
+-        // a single argument is always an element, never a length.
+-        internal const string MatrixRow = "$matrixRow";
+-        internal const string MatrixRows = "$matrixRows";
++        // Only the parser can produce this internal name.
++        internal const string ArrayLiteral = "$arrayLiteral";
+ 
+         private readonly string name;
+         private readonly List<Expression> arguments;
+@@ -45,32 +43,15 @@ namespace STL.Expressions
+             {
+                 values[i] = arguments[i].Eval();
+             }
+-            if (name == MatrixRow || name == MatrixRows)
++            if (name == ArrayLiteral)
+             {
+-                if (name == MatrixRow)
+-                    foreach (Value cell in values)
+-                        if (!(cell is DoubleValue))
+-                            throw new StlException(StlErrorKind.Runtime, "Matrix literals require ordinary numbers.");
++                if (size > 0 && arguments[0] is ExplicitTypeExpression)
++                    return ArrayValue.FromTypedInitializers(values);
+                 return new ArrayValue(values);
+             }
+             Value foreignValue;
+             if (STL.Compiler.Native.ForeignInterpreter.TryInvoke(name, values, out foreignValue, this)) return foreignValue;
+             Function function = Functions.Get(name);
+-            if (function is ArrayFunction && size > 1 && arguments[0] is ExplicitTypeExpression)
+-                return ArrayValue.FromTypedInitializers(values);
+-            if (((function is NewNdArrayFunction && size > 1) || (function is NewMatrixFunction && size == 3)) &&
+-                arguments[size - 1] is ExplicitTypeExpression)
+-                return ArrayValue.CreateTypedDimensions(values, size - 1);
+-            if (function is MatrixSetFunction && size == 4 && values[0] is ArrayValue typedMatrix && typedMatrix.TypedRank > 0)
+-            {
+-                if (typedMatrix.TypedRank != 2) throw SizedTypes.Error("matrixSet requires rank two.");
+-                var indices = new[] { values[1].ToInt(), values[2].ToInt() };
+-                typedMatrix.SetAt(indices, values[3]);
+-                return typedMatrix.GetAt(indices);
+-            }
+-            if ((function is MatrixGetFunction || function is MatrixRowsFunction || function is MatrixColsFunction) &&
+-                size > 0 && values[0] is ArrayValue matrix && matrix.TypedRank > 0 && matrix.TypedRank != 2)
+-                throw SizedTypes.Error("Matrix access requires rank two.");
+             if (function is UserDefineFunction userDefineFunction)
+             {
+                 if (size != userDefineFunction.GetArgsCount())
+diff --git a/STL/LIb/Functions.cs b/STL/LIb/Functions.cs
+index 23c62ab..bd4522c 100644
+--- a/STL/LIb/Functions.cs
++++ b/STL/LIb/Functions.cs
+@@ -13,9 +13,6 @@ namespace STL.LIb
+             {"sin", new SinFunction()},
+             {"cos", new CosFunction()},
+             {"tan", new TanFunction()},
+-            {"newArray", new ArrayFunction()},
+-            {"newNDArray", new NewNdArrayFunction()},
+-            {"newMatrix", new NewMatrixFunction()},
+             {"len", new Length()},
+             {"dims", new DimensionsFunction()},
+             {"shape", new DimensionsFunction()},
+@@ -24,14 +21,6 @@ namespace STL.LIb
+             {"arrGetString", new TypedArrayGetFunction(true)},
+             {"arrGetArray", new TypedArrayGetFunction(false)},
+             {"arrSet", new ArraySetFunction()},
+-            {"matrixGet", new MatrixGetFunction()},
+-            {"matrixSet", new MatrixSetFunction()},
+-            {"matrixRows", new MatrixRowsFunction()},
+-            {"matrixCols", new MatrixColsFunction()},
+-            {"matrixAdd", new MatrixAddFunction()},
+-            {"matrixSub", new MatrixSubFunction()},
+-            {"matrixMul", new MatrixMulFunction()},
+-            {"matrixTranspose", new MatrixTransposeFunction()},
+             {"readf", new ReadFile()},
+             {"writef", new WriteFile()},
+             {"move", new Move()},
+@@ -254,17 +243,6 @@ namespace STL.LIb
+         }
+     }
+ 
+-    class ArrayFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            if (args.Length == 1)
+-                return new ArrayValue(args[0].ToInt());
+-            
+-            return new ArrayValue(args);
+-        }
+-    }
+-
+     static class ArrayMath
+     {
+         public static ArrayValue RequireArray(Value value, string argumentName)
+@@ -310,76 +288,6 @@ namespace STL.LIb
+             return new ArrayValue(values);
+         }
+ 
+-        public static double[,] ToMatrix(ArrayValue matrix)
+-        {
+-            int[] shape = GetDimensions(matrix);
+-            if (shape.Length != 2)
+-                throw new Exception("Matrix must have exactly 2 dimensions.");
+-
+-            int rows = shape[0];
+-            int cols = shape[1];
+-            double[,] result = new double[rows, cols];
+-
+-            for (int r = 0; r < rows; r++)
+-            {
+-                ArrayValue row = RequireArray(matrix.GetValue(r), "matrix row");
+-                if (row.Length() != cols)
+-                    throw new Exception("Matrix rows must have equal length.");
+-
+-                for (int c = 0; c < cols; c++)
+-                    result[r, c] = row.GetValue(c).ToDouble();
+-            }
+-
+-            return result;
+-        }
+-
+-        public static ArrayValue FromMatrix(double[,] matrix)
+-        {
+-            int rows = matrix.GetLength(0);
+-            int cols = matrix.GetLength(1);
+-            ArrayValue result = ArrayValue.CreateDimensions(new[] { rows, cols });
+-            for (int r = 0; r < rows; r++)
+-            {
+-                for (int c = 0; c < cols; c++)
+-                    result.SetAt(new[] { r, c }, new DoubleValue(matrix[r, c]));
+-            }
+-            return result;
+-        }
+-    }
+-
+-    class NewNdArrayFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            if (args.Length == 0)
+-                throw new Exception("newNDArray expects at least one dimension.");
+-
+-            int[] dimensions = new int[args.Length];
+-            for (int i = 0; i < args.Length; i++)
+-                dimensions[i] = args[i].ToInt();
+-
+-            return ArrayValue.CreateDimensions(dimensions);
+-        }
+-    }
+-
+-    class NewMatrixFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            if (args.Length != 2 && args.Length != 3)
+-                throw new Exception("newMatrix expects 2 or 3 arguments.");
+-
+-            int rows = args[0].ToInt();
+-            int cols = args[1].ToInt();
+-            Value fill = args.Length == 3 ? args[2] : (Value)new DoubleValue(0);
+-
+-            ArrayValue matrix = ArrayValue.CreateDimensions(new[] { rows, cols });
+-            for (int r = 0; r < rows; r++)
+-                for (int c = 0; c < cols; c++)
+-                    matrix.SetAt(new[] { r, c }, fill);
+-
+-            return matrix;
+-        }
+     }
+ 
+     class Length : Function
+@@ -464,147 +372,6 @@ namespace STL.LIb
+         }
+     }
+ 
+-    class MatrixGetFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            BuiltinArgs.Require(args, 3, "matrixGet");
+-            ArrayValue matrix = ArrayMath.RequireArray(args[0], "matrix");
+-            return matrix.GetAt(new[] { args[1].ToInt(), args[2].ToInt() });
+-        }
+-    }
+-
+-    class MatrixSetFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            BuiltinArgs.Require(args, 4, "matrixSet");
+-            ArrayValue matrix = ArrayMath.RequireArray(args[0], "matrix");
+-            matrix.SetAt(new[] { args[1].ToInt(), args[2].ToInt() }, args[3]);
+-            return args[3];
+-        }
+-    }
+-
+-    class MatrixRowsFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            BuiltinArgs.Require(args, 1, "matrixRows");
+-            ArrayValue matrix = ArrayMath.RequireArray(args[0], "matrix");
+-            int[] shape = ArrayMath.GetDimensions(matrix);
+-            if (shape.Length != 2)
+-                throw new Exception("matrixRows expects a 2D matrix.");
+-            return new DoubleValue(shape[0]);
+-        }
+-    }
+-
+-    class MatrixColsFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            BuiltinArgs.Require(args, 1, "matrixCols");
+-            ArrayValue matrix = ArrayMath.RequireArray(args[0], "matrix");
+-            int[] shape = ArrayMath.GetDimensions(matrix);
+-            if (shape.Length != 2)
+-                throw new Exception("matrixCols expects a 2D matrix.");
+-            return new DoubleValue(shape[1]);
+-        }
+-    }
+-
+-    class MatrixAddFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            BuiltinArgs.Require(args, 2, "matrixAdd");
+-            double[,] left = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[0], "left"));
+-            double[,] right = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[1], "right"));
+-
+-            int rows = left.GetLength(0);
+-            int cols = left.GetLength(1);
+-            if (right.GetLength(0) != rows || right.GetLength(1) != cols)
+-                throw new Exception("matrixAdd requires equal matrix dimensions.");
+-
+-            double[,] result = new double[rows, cols];
+-            for (int r = 0; r < rows; r++)
+-                for (int c = 0; c < cols; c++)
+-                    result[r, c] = left[r, c] + right[r, c];
+-
+-            return ArrayMath.FromMatrix(result);
+-        }
+-    }
+-
+-    class MatrixSubFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            BuiltinArgs.Require(args, 2, "matrixSub");
+-            double[,] left = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[0], "left"));
+-            double[,] right = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[1], "right"));
+-
+-            int rows = left.GetLength(0);
+-            int cols = left.GetLength(1);
+-            if (right.GetLength(0) != rows || right.GetLength(1) != cols)
+-                throw new Exception("matrixSub requires equal matrix dimensions.");
+-
+-            double[,] result = new double[rows, cols];
+-            for (int r = 0; r < rows; r++)
+-                for (int c = 0; c < cols; c++)
+-                    result[r, c] = left[r, c] - right[r, c];
+-
+-            return ArrayMath.FromMatrix(result);
+-        }
+-    }
+-
+-    class MatrixMulFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            BuiltinArgs.Require(args, 2, "matrixMul");
+-            double[,] left = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[0], "left"));
+-            double[,] right = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[1], "right"));
+-
+-            int leftRows = left.GetLength(0);
+-            int leftCols = left.GetLength(1);
+-            int rightRows = right.GetLength(0);
+-            int rightCols = right.GetLength(1);
+-
+-            if (leftCols != rightRows)
+-                throw new Exception("matrixMul requires left.cols == right.rows.");
+-
+-            double[,] result = new double[leftRows, rightCols];
+-            for (int r = 0; r < leftRows; r++)
+-            {
+-                for (int c = 0; c < rightCols; c++)
+-                {
+-                    double sum = 0;
+-                    for (int k = 0; k < leftCols; k++)
+-                        sum += left[r, k] * right[k, c];
+-                    result[r, c] = sum;
+-                }
+-            }
+-
+-            return ArrayMath.FromMatrix(result);
+-        }
+-    }
+-
+-    class MatrixTransposeFunction : Function
+-    {
+-        public Value Execute(Value[] args)
+-        {
+-            BuiltinArgs.Require(args, 1, "matrixTranspose");
+-            double[,] source = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[0], "matrix"));
+-            int rows = source.GetLength(0);
+-            int cols = source.GetLength(1);
+-            double[,] result = new double[cols, rows];
+-
+-            for (int r = 0; r < rows; r++)
+-                for (int c = 0; c < cols; c++)
+-                    result[c, r] = source[r, c];
+-
+-            return ArrayMath.FromMatrix(result);
+-        }
+-    }
+-
+     class StringToArray : Function
+     {
+         public Value Execute(Value[] args)
+diff --git a/STL/Parser/Parser.cs b/STL/Parser/Parser.cs
+index e4cc227..5b3075a 100644
+--- a/STL/Parser/Parser.cs
++++ b/STL/Parser/Parser.cs
+@@ -831,40 +831,41 @@ namespace STL.Parser
+             return Primary();
+         }
+         
+-        // A brace starts a literal only in expression position. Unary keeps
+-        // adjacent signed cells separate. Parenthesize binary expressions.
+-        private Expression MatrixLiteral()
++        // Semicolons group cells into rows. Nested literals need no separator.
++        // Unary keeps negative cells distinct. Group binary expressions with ().
++        private Expression ArrayLiteral()
+         {
+             var rows = new List<Expression>();
++            var cells = new List<Expression>();
+             int width = 0;
+-            if (Check(TokenType.RBrace))
+-                throw new StlException(StlErrorKind.Syntax, "Empty matrix literal.", sourceFile, pos);
+-
+             while (!Match(TokenType.RBrace))
+             {
+-                var cells = new List<Expression>();
+-                while (!Match(TokenType.Semicolon))
++                if (Check(TokenType.EOF))
++                    throw new StlException(StlErrorKind.Syntax, "Expected '}' after array.", sourceFile, pos);
++                if (!Match(TokenType.Semicolon))
+                 {
+-                    if (Check(TokenType.RBrace) || Check(TokenType.EOF))
+-                        throw new StlException(StlErrorKind.Syntax,
+-                            "Expected ';' after each matrix row and '}' after the matrix.", sourceFile, pos);
+                     cells.Add(Unary());
++                    continue;
+                 }
+                 if (cells.Count == 0)
+-                    throw new StlException(StlErrorKind.Syntax, "Empty matrix row.", sourceFile, pos);
++                    throw new StlException(StlErrorKind.Syntax, "Empty array row.", sourceFile, pos);
+                 if (width != 0 && cells.Count != width)
+                     throw new StlException(StlErrorKind.Syntax,
+-                        "Matrix row " + (rows.Count + 1) + " has " + cells.Count +
++                        "Array row " + (rows.Count + 1) + " has " + cells.Count +
+                         " columns, expected " + width + ".", sourceFile, pos);
+                 width = cells.Count;
+-                rows.Add(new FunctionalExpression(Expressions.FunctionalExpression.MatrixRow, cells));
++                rows.Add(new FunctionalExpression(Expressions.FunctionalExpression.ArrayLiteral, cells));
++                cells = new List<Expression>();
+             }
+-            return new FunctionalExpression(Expressions.FunctionalExpression.MatrixRows, rows);
++            if (rows.Count != 0 && cells.Count != 0)
++                throw new StlException(StlErrorKind.Syntax, "Expected ';' after final row.", sourceFile, pos);
++            return new FunctionalExpression(Expressions.FunctionalExpression.ArrayLiteral,
++                rows.Count == 0 ? cells : rows);
+         }
+ 
+         private Expression Primary()
+         {
+-            if (Match(TokenType.LBrace)) return MatrixLiteral();
++            if (Match(TokenType.LBrace)) return ArrayLiteral();
+             if (Check(TokenType.Colon)) return new FunctionalExpression(DirectRegisterName());
+             if (MachineBlockStart()) return MachineZeroBlock();
+             Token current = Get(0);
+diff --git a/tests/array_literals.expected b/tests/array_literals.expected
+new file mode 100644
+index 0000000..fa207f4
+--- /dev/null
++++ b/tests/array_literals.expected
+@@ -0,0 +1,11 @@
++0
++1
++7
++7
++5
++7
++6
++-2
++7
++4
++9
+diff --git a/tests/array_literals.stl b/tests/array_literals.stl
+new file mode 100644
+index 0000000..4eee31a
+--- /dev/null
++++ b/tests/array_literals.stl
+@@ -0,0 +1,40 @@
++function newArray(n) {
++    items = {}
++    while len(items) < n {
++        items = addToArr(items 0)
++    }
++    return items
++}
++
++function newMatrix(x) {
++    return { x; }
++}
++
++function newNDArray(x) {
++    return { x }
++}
++
++empty = {}
++writeln len(empty)
++single = newNDArray(7)
++writeln len(single)
++writeln single[0]
++row = newMatrix(7)
++writeln row[0 0]
++grid = {
++    1 2 3;
++    4 5 6;
++    7 8 9;
++}
++writeln grid[1 1]
++grid[1 1] += 2
++writeln grid[1 1]
++cube = { { 1 2; 3 4; } { 5 6; 7 8; } }
++writeln cube[1 0 1]
++vector = { 1 -2 (3 + 4) }
++writeln vector[1]
++writeln vector[2]
++buffer = newArray(4)
++writeln len(buffer)
++buffer[3] = 9
++writeln buffer[3]
+diff --git a/tests/matrix_literals.expected b/tests/matrix_literals.expected
+deleted file mode 100644
+index 83dd919..0000000
+--- a/tests/matrix_literals.expected
++++ /dev/null
+@@ -1,14 +0,0 @@
+-3
+-3
+-5
+-42
+-2
+-1
+-1
+-7
+--5
+-3
+--2
+-7
+-6
+-7
+diff --git a/tests/matrix_literals.stl b/tests/matrix_literals.stl
+deleted file mode 100644
+index 26ec6c4..0000000
+--- a/tests/matrix_literals.stl
++++ /dev/null
+@@ -1,23 +0,0 @@
+-m = { 1 2 3;
+-      4 5 6;
+-      7 8 9; }
+-writeln matrixRows(m)
+-writeln matrixCols(m)
+-writeln matrixGet(m 1 1)
+-matrixSet(m 1 1 42)
+-writeln arrGet(m 1 1)
+-writeln matrixGet(m 0 1)
+-single = { 7; }
+-writeln matrixRows(single)
+-writeln matrixCols(single)
+-writeln matrixGet(single 0 0)
+-col = { -5; 4; }
+-writeln matrixGet(col 0 0)
+-row = { 1 -2 (3 + 4); }
+-writeln matrixCols(row)
+-writeln matrixGet(row 0 1)
+-writeln matrixGet(row 0 2)
+-if 1 {
+-    writeln matrixGet({ 2 4; 6 8; } 1 0)
+-}
+-writeln len(newArray(7))
+diff --git a/tests/multi_index_brackets.stl b/tests/multi_index_brackets.stl
+index 5ab0e8b..7cea3de 100644
+--- a/tests/multi_index_brackets.stl
++++ b/tests/multi_index_brackets.stl
+@@ -1,10 +1,10 @@
+-grid = newMatrix(3 4)
++grid = { 0 0 0 0; 0 0 0 0; 0 0 0 0; }
+ grid[1 2] = 40
+ grid[1 2] += 2
+-writeln matrixGet(grid 1 2)
+-matrixSet(grid 0 3 7)
++writeln arrGet(grid 1 2)
++arrSet(grid 0 3 7)
+ writeln grid[0 3]
+-cube = newNDArray(2 3 4)
++cube = { { 0 0 0 0; 0 0 0 0; 0 0 0 0; } { 0 0 0 0; 0 0 0 0; 0 0 0 0; } }
+ i = 1
+ j = 2
+ cube[i j 3] = grid[1 2] + grid[0 3]
+@@ -12,7 +12,7 @@ cube[i j 3]++
+ writeln arrGet(cube 1 2 3)
+ arrSet(cube 0 1 2 99)
+ writeln cube[i - 1 j - 1 2]
+-line = newArray(0 1 2)
++line = { 0 1 2 }
+ line[0] = cube[0 1 2]
+ writeln line[0]
+ writeln grid[line[1] line[2]]

@@ -1,0 +1,83 @@
+// Native x64. Operations borrow live STL allocations and check their ranges.
+// Offsets and lengths are in bytes. Only memoryResizeZeroed changes ownership.
+// Do not free, resize or concurrently modify a borrowed block during a call.
+
+public function memoryZero(address size) {
+    return memFill(memCheck(address size) 0 size)
+}
+
+// memCopy has memmove semantics, including overlapping regions.
+public function memoryMove(destination source size) {
+    return memCopy(memCheck(destination size) memCheck(source size) size)
+}
+
+public function memoryEqual(left right size) {
+    return memEqual(memCheck(left size) memCheck(right size) size)
+}
+
+public function memoryAllZero(address size) {
+    stlMemZeroSize = uint64 0
+    stlMemZeroSize = size
+    return memCount(memCheck(address stlMemZeroSize) 0 stlMemZeroSize) == stlMemZeroSize
+}
+
+// Pass a live base or zero. Replace the old address with the return value.
+// All old aliases become invalid. Release the new base with memFree.
+public function memoryResizeZeroed(address size) {
+    stlMemOldSize = memSize(address)
+    stlMemNewBase = memRealloc(address size)
+    stlMemNewSize = memSize(stlMemNewBase)
+    if stlMemNewSize > stlMemOldSize {
+        memoryZero(stlMemNewBase + stlMemOldSize stlMemNewSize - stlMemOldSize)
+    }
+    return stlMemNewBase
+}
+
+// Validate the whole range before the first access, including unaligned fields.
+public function memoryRead16LE(address offset) {
+    return memLoad16(memSlice(address offset 2))
+}
+
+public function memoryRead16BE(address offset) {
+    return memLoad16BE(memSlice(address offset 2))
+}
+
+public function memoryRead32LE(address offset) {
+    return memLoad32(memSlice(address offset 4))
+}
+
+public function memoryRead32BE(address offset) {
+    return memLoad32BE(memSlice(address offset 4))
+}
+
+public function memoryRead64LE(address offset) {
+    return memLoad64(memSlice(address offset 8))
+}
+
+public function memoryRead64BE(address offset) {
+    return memLoad64BE(memSlice(address offset 8))
+}
+
+public function memoryWrite16LE(address offset value) {
+    return memStore16(memSlice(address offset 2) value)
+}
+
+public function memoryWrite16BE(address offset value) {
+    return memStore16BE(memSlice(address offset 2) value)
+}
+
+public function memoryWrite32LE(address offset value) {
+    return memStore32(memSlice(address offset 4) value)
+}
+
+public function memoryWrite32BE(address offset value) {
+    return memStore32BE(memSlice(address offset 4) value)
+}
+
+public function memoryWrite64LE(address offset value) {
+    return memStore64(memSlice(address offset 8) value)
+}
+
+public function memoryWrite64BE(address offset value) {
+    return memStore64BE(memSlice(address offset 8) value)
+}

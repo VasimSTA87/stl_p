@@ -1,0 +1,448 @@
+diff --git a/stdlib/stdlib_numeric_smoke.stl b/stdlib/stdlib_numeric_smoke.stl
+new file mode 100644
+index 0000000..8a91656
+--- /dev/null
++++ b/stdlib/stdlib_numeric_smoke.stl
+@@ -0,0 +1,82 @@
++// Run alongside the modules from packages 01 and 04.
++// Expected output is PASS STL numeric library.
++import stl stlrandom
++import stl stlstatistics
++import stl stlgeometry
++
++function testRandomStreams() {
++    stlTestStream = randomCreate(1)
++    if randomNext(stlTestStream) != uint32 270369 { return 1 }
++    if randomNext(stlTestStream) != uint32 67634689 { return 2 }
++    if randomNext(stlTestStream) != uint32 2647435461 { return 3 }
++    stlTestSnapshot = randomClone(stlTestStream)
++    if randomBelow(stlTestStream 0) != int64 -1 { return 4 }
++    if randomNext(stlTestStream) != randomNext(stlTestSnapshot) { return 5 }
++    if randomNext(randomCreate(0)) != uint32 270369 { return 6 }
++    if randomInt(stlTestStream 7 7) != int64 7 { return 7 }
++    stlTestDrawIndex = 0
++    while stlTestDrawIndex < 100 {
++        stlTestDraw = randomInt(stlTestStream 9 int32 -5)
++        if stlTestDraw < int64 -5 { return 8 }
++        if stlTestDraw > int64 9 { return 9 }
++        stlTestFraction = randomUnit(stlTestStream)
++        if stlTestFraction < float64 0 { return 10 }
++        if stlTestFraction >= float64 1 { return 11 }
++        stlTestDrawIndex++
++    }
++    stlTestDeck = newArray(uint8 1 2 3 4 5)
++    randomShuffle(stlTestDeck stlTestStream)
++    collectionsSort(stlTestDeck)
++    stlTestCard = 0
++    while stlTestCard < 5 {
++        if stlTestDeck[stlTestCard] != uint8 (stlTestCard + 1) { return 12 }
++        stlTestCard++
++    }
++    return 0
++}
++
++function testStatsValues() {
++    stlTestValues = newArray(5 1 4 2 3)
++    if statsMean(stlTestValues) != float64 3 { return 20 }
++    if statsMedian(stlTestValues) != float64 3 { return 21 }
++    if stlTestValues[0] != 5 { return 22 }
++    if statsRange(stlTestValues) != float64 4 { return 23 }
++    if mathAbs(statsVariance(stlTestValues) - float64 2) > float64 0.000001 { return 24 }
++    if mathAbs(statsSampleVariance(stlTestValues) - float64 2.5) > float64 0.000001 { return 25 }
++    stlTestEven = newArray(int16 2 4 6 8)
++    if statsMedianSorted(stlTestEven) != float64 5 { return 26 }
++    if statsQuantileSorted(stlTestEven 0.25) != float64 3.5 { return 27 }
++    if statsQuantile(stlTestEven 2) != float64 8 { return 28 }
++    if statsMedian(newArray(0)) != float64 0 { return 29 }
++    if mathAbs(statsStdDev(newArray(2 4 4 4 5 5 7 9)) - float64 2) > float64 0.000001 { return 30 }
++    if statsSampleStdDev(newArray(1 2 3)) != float64 1 { return 31 }
++    return 0
++}
++
++function testGeoValues() {
++    if geoDistance(1 2 4 6) != float64 5 { return 40 }
++    if geoDistanceSquared(1 2 4 6) != float64 25 { return 41 }
++    if geoTriangleArea(0 0 4 0 0 3) != float64 6 { return 42 }
++    if geoSignedArea(0 0 0 3 4 0) != float64 -6 { return 43 }
++    if !geoPointInRect(2 2 2 2 0 0) { return 44 }
++    if !geoRectsOverlap(0 0 2 2 2 2 4 4) { return 45 }
++    if geoRectsOverlap(0 0 2 2 3 3 4 4) { return 46 }
++    if !geoCirclesOverlap(0 0 2 5 0 3) { return 47 }
++    if geoPointInCircle(0 0 0 0 int32 -1) { return 48 }
++    if !geoCircleRect(3 1 1 0 0 2 2) { return 49 }
++    if geoDistanceToSegment(2 3 0 0 4 0) != float64 3 { return 50 }
++    if geoDistanceToSegment(3 4 0 0 0 0) != float64 5 { return 51 }
++    if geoSegmentParameter(8 1 0 0 4 0) != float64 1 { return 52 }
++    return 0
++}
++
++stlRandomStatus = testRandomStreams()
++stlStatsStatus = testStatsValues()
++stlGeoStatus = testGeoValues()
++if stlRandomStatus + stlStatsStatus + stlGeoStatus == 0 {
++    writeln "PASS STL numeric library"
++} else {
++    writeln stlRandomStatus
++    writeln stlStatsStatus
++    writeln stlGeoStatus
++}
+diff --git a/stdlib/stdlib_random_x64_smoke.stl b/stdlib/stdlib_random_x64_smoke.stl
+new file mode 100644
+index 0000000..372c666
+--- /dev/null
++++ b/stdlib/stdlib_random_x64_smoke.stl
+@@ -0,0 +1,19 @@
++// Native x64. Expected output is PASS STL random x64.
++import stl stlrandomx64
++
++function testRandomRegisters(seed) {
++    stlRegA = randomCreate(seed)
++    stlRegB = randomClone(stlRegA)
++    stlRegIndex = 0
++    while stlRegIndex < 1024 {
++        if randomNext(stlRegA) != randomNextX64(stlRegB) { return 1 }
++        stlRegIndex++
++    }
++    return 0
++}
++
++if testRandomRegisters(1) + testRandomRegisters(uint32 #FFFFFFFF) == 0 {
++    writeln "PASS STL random x64"
++} else {
++    writeln "FAIL STL random x64"
++}
+diff --git a/stdlib/stlgeometry.stl b/stdlib/stlgeometry.stl
+new file mode 100644
+index 0000000..307ac51
+--- /dev/null
++++ b/stdlib/stlgeometry.stl
+@@ -0,0 +1,99 @@
++// 2D Cartesian geometry. Scalar results use float64.
++// Rectangles use opposite corners in either order. Boundaries are included.
++// A negative radius describes an empty circle.
++import stl stlmath
++
++public function geoDot(ax ay bx by) {
++    return float64 ax * float64 bx + float64 ay * float64 by
++}
++
++public function geoCross(ax ay bx by) {
++    return float64 ax * float64 by - float64 ay * float64 bx
++}
++
++// Scale before squaring to avoid overflow for large finite components.
++public function geoLength(x y) {
++    stlGeoX = mathAbs(x)
++    stlGeoY = mathAbs(y)
++    stlGeoScale = mathMax(stlGeoX stlGeoY)
++    if stlGeoScale == float64 0 { return float64 0 }
++    stlGeoRatio = mathMin(stlGeoX stlGeoY) / stlGeoScale
++    return stlGeoScale * mathSqrt(float64 1 + stlGeoRatio * stlGeoRatio)
++}
++
++public function geoDistance(ax ay bx by) {
++    return geoLength(float64 bx - float64 ax float64 by - float64 ay)
++}
++
++public function geoDistanceSquared(ax ay bx by) {
++    stlGeoDX = float64 bx - float64 ax
++    stlGeoDY = float64 by - float64 ay
++    return geoDot(stlGeoDX stlGeoDY stlGeoDX stlGeoDY)
++}
++
++// Positive for counterclockwise order, negative for clockwise.
++public function geoSignedArea(ax ay bx by cx cy) {
++    stlAreaABX = float64 bx - float64 ax
++    stlAreaABY = float64 by - float64 ay
++    stlAreaACX = float64 cx - float64 ax
++    stlAreaACY = float64 cy - float64 ay
++    return geoCross(stlAreaABX stlAreaABY stlAreaACX stlAreaACY) / float64 2
++}
++
++public function geoTriangleArea(ax ay bx by cx cy) {
++    return mathAbs(geoSignedArea(ax ay bx by cx cy))
++}
++
++public function geoPointInRect(x y ax ay bx by) {
++    if float64 x < mathMin(ax bx) { return uint1 0 }
++    if float64 x > mathMax(ax bx) { return uint1 0 }
++    if float64 y < mathMin(ay by) { return uint1 0 }
++    if float64 y > mathMax(ay by) { return uint1 0 }
++    return uint1 1
++}
++
++public function geoRectsOverlap(ax ay bx by cx cy dx dy) {
++    if mathMax(ax bx) < mathMin(cx dx) { return uint1 0 }
++    if mathMax(cx dx) < mathMin(ax bx) { return uint1 0 }
++    if mathMax(ay by) < mathMin(cy dy) { return uint1 0 }
++    if mathMax(cy dy) < mathMin(ay by) { return uint1 0 }
++    return uint1 1
++}
++
++public function geoPointInCircle(x y cx cy radius) {
++    if float64 radius < float64 0 { return uint1 0 }
++    if geoDistance(x y cx cy) <= float64 radius { return uint1 1 }
++    return uint1 0
++}
++
++public function geoCirclesOverlap(ax ay ar bx by br) {
++    if float64 ar < float64 0 { return uint1 0 }
++    if float64 br < float64 0 { return uint1 0 }
++    if geoDistance(ax ay bx by) <= float64 ar + float64 br { return uint1 1 }
++    return uint1 0
++}
++
++public function geoCircleRect(cx cy radius ax ay bx by) {
++    stlCircleClosestX = mathClamp(cx ax bx)
++    stlCircleClosestY = mathClamp(cy ay by)
++    return geoPointInCircle(stlCircleClosestX stlCircleClosestY cx cy radius)
++}
++
++// Closest point is A + t*(B-A). A zero-length segment uses t=0.
++public function geoSegmentParameter(x y ax ay bx by) {
++    stlSegDX = float64 bx - float64 ax
++    stlSegDY = float64 by - float64 ay
++    stlSegLength = geoLength(stlSegDX stlSegDY)
++    if stlSegLength == float64 0 { return float64 0 }
++    stlSegPX = float64 x - float64 ax
++    stlSegPY = float64 y - float64 ay
++    stlSegProjection = geoDot(stlSegPX stlSegPY stlSegDX / stlSegLength stlSegDY / stlSegLength)
++    if stlSegProjection <= float64 0 { return float64 0 }
++    if stlSegProjection >= stlSegLength { return float64 1 }
++    return stlSegProjection / stlSegLength
++}
++
++public function geoDistanceToSegment(x y ax ay bx by) {
++    stlGeoT = geoSegmentParameter(x y ax ay bx by)
++    return geoDistance(x y mathLerp(ax bx stlGeoT) mathLerp(ay by stlGeoT))
++}
+diff --git a/stdlib/stlrandom.stl b/stdlib/stlrandom.stl
+new file mode 100644
+index 0000000..8ed5c7f
+--- /dev/null
++++ b/stdlib/stlrandom.stl
+@@ -0,0 +1,79 @@
++// Reproducible xorshift32 streams for games and simulations.
++// Keep each stream in its own mutable array. Copying the variable aliases it.
++// Seed zero maps to one. Use randomClone for an independent snapshot.
++// Do not use this generator for secrets.
++
++public function randomCreate(seed) {
++    stlRngNew = newNDArray(1 uint32 0)
++    stlRngNew[0] = uint32 seed
++    if stlRngNew[0] == uint32 0 { stlRngNew[0] = uint32 1 }
++    return stlRngNew
++}
++
++public function randomClone(stream) {
++    return randomCreate(stream[0])
++}
++
++// Output range 1..4294967295.
++public function randomNext(stream) {
++    stlRngWord = uint32 stream[0]
++    if stlRngWord == uint32 0 { stlRngWord = uint32 1 }
++    stlRngWord = stlRngWord ^ (stlRngWord << 13)
++    stlRngWord = stlRngWord ^ (stlRngWord >> 17)
++    stlRngWord = stlRngWord ^ (stlRngWord << 5)
++    stream[0] = stlRngWord
++    return stlRngWord
++}
++
++// Uniform discrete fractions in [0,1).
++public function randomUnit(stream) {
++    return float64 (randomNext(stream) - uint32 1) / float64 4294967295
++}
++
++// Uniform integer in [0,bound). A zero bound returns -1 without advancing.
++// Discard the incomplete final group before taking the remainder.
++public function randomBelow(stream bound) {
++    stlRngBound = uint32 bound
++    if stlRngBound == uint32 0 { return int64 -1 }
++    stlRngLimit = (uint32 4294967295 / stlRngBound) * stlRngBound
++    stlRngDraw = randomNext(stream) - uint32 1
++    while stlRngDraw >= stlRngLimit {
++        stlRngDraw = randomNext(stream) - uint32 1
++    }
++    return int64 (stlRngDraw - (stlRngDraw / stlRngBound) * stlRngBound)
++}
++
++// Inclusive signed int32 bounds, returned as int64. Reversed bounds work.
++// The full int32 interval exceeds the generator's single-draw domain.
++// In that case use two successive 16-bit draws.
++public function randomInt(stream low high) {
++    stlRngLow = int32 low
++    stlRngHigh = int32 high
++    if stlRngLow > stlRngHigh {
++        stlRngSwap = stlRngLow
++        stlRngLow = stlRngHigh
++        stlRngHigh = stlRngSwap
++    }
++    stlRngWidth = int64 stlRngHigh - int64 stlRngLow + int64 1
++    if stlRngWidth == int64 4294967296 {
++        stlRngUpper = randomBelow(stream 65536)
++        stlRngLower = randomBelow(stream 65536)
++        return int64 stlRngLow + stlRngUpper * int64 65536 + stlRngLower
++    }
++    return int64 stlRngLow + randomBelow(stream stlRngWidth)
++}
++
++// Fisher-Yates, in place. Works on one-dimensional numeric arrays.
++public function randomShuffle(array stream) {
++    stlRngRemaining = len(array)
++    if stlRngRemaining < 2 { return array }
++    stlRngSaved = array[0]
++    while stlRngRemaining > 1 {
++        stlRngPick = randomBelow(stream stlRngRemaining)
++        stlRngRemaining--
++        stlRngSaved = array[stlRngRemaining]
++        array[stlRngRemaining] = array[stlRngPick]
++        array[stlRngPick] = stlRngSaved
++    }
++    return array
++}
+diff --git a/stdlib/stlrandomx64.stl b/stdlib/stlrandomx64.stl
+new file mode 100644
+index 0000000..026d208
+--- /dev/null
++++ b/stdlib/stlrandomx64.stl
+@@ -0,0 +1,21 @@
++// Native x64. Accepts a stream created by randomCreate in stlrandom.
++// The register block shares the exact portable generator sequence.
++import stl stlrandom
++
++public function randomNextX64(stream) {
++    stlRngNativeWord = uint32 stream[0]
++    if stlRngNativeWord == uint32 0 { stlRngNativeWord = uint32 1 }
++    stlRngNativeResult = uint32 asm64(stlRngNativeWord) {
++        :ecx = :eax
++        :ecx << 13
++        :eax ^ :ecx
++        :ecx = :eax
++        :ecx >> 17
++        :eax ^ :ecx
++        :ecx = :eax
++        :ecx << 5
++        :eax ^ :ecx
++    }
++    stream[0] = stlRngNativeResult
++    return stlRngNativeResult
++}
+diff --git a/stdlib/stlstatistics.stl b/stdlib/stlstatistics.stl
+new file mode 100644
+index 0000000..9a9901a
+--- /dev/null
++++ b/stdlib/stlstatistics.stl
+@@ -0,0 +1,112 @@
++// Numeric statistics use float64. Very large integers can round.
++// Empty data returns zero. Sample variance requires at least two elements
++// and returns zero otherwise. Both Sorted functions require ascending data.
++import stl stlmath
++import stl stlcollections
++
++public function statsMean(data) {
++    stlMeanValue = float64 0
++    stlMeanIndex = 0
++    stlMeanEnd = len(data)
++    while stlMeanIndex < stlMeanEnd {
++        stlMeanValue += (float64 data[stlMeanIndex] - stlMeanValue) / float64 (stlMeanIndex + 1)
++        stlMeanIndex++
++    }
++    return stlMeanValue
++}
++
++// Welford's sum of squared deviations from the mean.
++public function statsM2(data) {
++    stlM2Mean = float64 0
++    stlM2Total = float64 0
++    stlM2Index = 0
++    stlM2End = len(data)
++    while stlM2Index < stlM2End {
++        stlM2Value = float64 data[stlM2Index]
++        stlM2Delta = stlM2Value - stlM2Mean
++        stlM2Index++
++        stlM2Mean += stlM2Delta / float64 stlM2Index
++        stlM2Total += stlM2Delta * (stlM2Value - stlM2Mean)
++    }
++    return stlM2Total
++}
++
++public function statsVariance(data) {
++    if len(data) < 2 { return float64 0 }
++    return statsM2(data) / float64 len(data)
++}
++
++public function statsSampleVariance(data) {
++    if len(data) < 2 { return float64 0 }
++    return statsM2(data) / float64 (len(data) - 1)
++}
++
++public function statsStdDev(data) {
++    return mathSqrt(statsVariance(data))
++}
++
++public function statsSampleStdDev(data) {
++    return mathSqrt(statsSampleVariance(data))
++}
++
++public function statsMin(data) {
++    stlMinEnd = len(data)
++    if stlMinEnd == 0 { return float64 0 }
++    stlMinResult = float64 data[0]
++    stlMinIndex = 1
++    while stlMinIndex < stlMinEnd {
++        if float64 data[stlMinIndex] < stlMinResult { stlMinResult = float64 data[stlMinIndex] }
++        stlMinIndex++
++    }
++    return stlMinResult
++}
++
++public function statsMax(data) {
++    stlMaxEnd = len(data)
++    if stlMaxEnd == 0 { return float64 0 }
++    stlMaxResult = float64 data[0]
++    stlMaxIndex = 1
++    while stlMaxIndex < stlMaxEnd {
++        if float64 data[stlMaxIndex] > stlMaxResult { stlMaxResult = float64 data[stlMaxIndex] }
++        stlMaxIndex++
++    }
++    return stlMaxResult
++}
++
++public function statsRange(data) {
++    return statsMax(data) - statsMin(data)
++}
++
++// Ascending sorted input. Linear interpolation at p*(n-1), p clamped to [0,1].
++public function statsQuantileSorted(data probability) {
++    stlQuantSize = len(data)
++    if stlQuantSize == 0 { return float64 0 }
++    stlQuantP = mathClamp(probability 0 1)
++    stlQuantPosition = stlQuantP * float64 (stlQuantSize - 1)
++    stlQuantLower = int64 stlQuantPosition
++    stlQuantFraction = stlQuantPosition - float64 stlQuantLower
++    if stlQuantFraction == float64 0 { return float64 data[stlQuantLower] }
++    return mathLerp(data[stlQuantLower] data[stlQuantLower + int64 1] stlQuantFraction)
++}
++
++public function statsMedianSorted(data) {
++    return statsQuantileSorted(data 0.5)
++}
++
++// Unsorted input. Sort a private float64 copy to preserve the original.
++public function statsQuantile(data probability) {
++    stlQuantCopySize = len(data)
++    if stlQuantCopySize == 0 { return float64 0 }
++    stlQuantCopy = newNDArray(stlQuantCopySize float64 0)
++    stlQuantCopyIndex = 0
++    while stlQuantCopyIndex < stlQuantCopySize {
++        stlQuantCopy[stlQuantCopyIndex] = float64 data[stlQuantCopyIndex]
++        stlQuantCopyIndex++
++    }
++    collectionsSort(stlQuantCopy)
++    return statsQuantileSorted(stlQuantCopy probability)
++}
++
++public function statsMedian(data) {
++    return statsQuantile(data 0.5)
++}

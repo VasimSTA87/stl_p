@@ -15,7 +15,7 @@ autoLoopWnd = autoLoopCreate(0, "STATIC", "STL hidden test", 0, 0, 0, 100, 100, 
 writeln autoLoopWnd != 0
 if autoLoopWnd != 0 {
     writeln autoLoopPost(autoLoopWnd, 32769, 42, 0)
-    autoLoopBuf = newArray(48)
+    autoLoopBuf = { 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 }
     autoLoopFound = 0
     for autoLoopTry = 0 autoLoopTry < 200 autoLoopTry++ {
         if autoLoopPeek(autoLoopBuf, autoLoopWnd, 32769, 32769, 1) != 0 {

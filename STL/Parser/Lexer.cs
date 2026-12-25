@@ -6,7 +6,7 @@ namespace STL.Parser
 {
     internal class Lexer
     {
-        private static readonly string operatorChars = "+-*/()=<>!&|^~{},[]`.:?;";
+        private static readonly string operatorChars = "$%+-*/()=<>!&|^~{},[]`.:?;";
 
         private static Dictionary<string, TokenType> operators;
         private readonly string input;
@@ -24,6 +24,8 @@ namespace STL.Parser
             operators = new Dictionary<string, TokenType>()
             {
                 { ":", TokenType.Colon },
+                {"$", TokenType.Dollar}, {"%", TokenType.Percent},
+                {"<<<", TokenType.RotateLeft}, {">>>", TokenType.RotateRight},
                 { "+", TokenType.Plus },
                 {"++", TokenType.PlusPlus },
                 {"+=", TokenType.PlusEQ },

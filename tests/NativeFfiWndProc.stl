@@ -42,7 +42,7 @@ if wndRegister("onMainWindow") == 0 {
         wndButton = wndCreate(0, "BUTTON", "Click me", 1342242816, 30, 30, 160, 45, wndMain, 101, wndInstance, 0)
         if wndButton == 0 { writeln "Button creation failed" }
         wndShow(wndMain, 5)
-        wndMsg = newArray(48)
+        wndMsg = { 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 }
         while wndExists(wndMain) != 0 {
             if wndPeek(wndMsg, wndMain, 0, 0, 1) != 0 {
                 if wndRead32(wndMsg, 8) == 18 {

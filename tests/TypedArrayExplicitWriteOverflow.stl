@@ -1,2 +1,2 @@
-a = newArray(int8 10 20)
+a = { int8 10 20 }
 a[0] = int64 5000000

@@ -1,0 +1,79 @@
+// All data in a direct register stays numeric. Quoted bytes are little endian.
+:rax = uint8[] "Hi"
+writeln :rax
+writeln utf8 :ax
+writeln :rax
+view = utf8 :ax
+writeln len(view)
+writeln view[1]
+writeln encoding(view)
+
+raw = uint8[] :ax
+writeln len(raw)
+writeln encoding(raw)
+writeln raw[0]
+writeln raw[1]
+writeln utf8 raw
+raw[0] = uint8 66
+writeln utf8 raw
+writeln utf8 :ax
+
+// The selected width determines the entire view. Padding is data.
+full = uint8[] :rax
+writeln len(full)
+writeln full[2]
+writeln full[7]
+tagged = utf8 :rax
+writeln len(tagged)
+writeln tagged[2]
+writeln tagged[7]
+writeln len(utf8 :eax)
+writeln len(uint8[] :al)
+
+// No implicit terminator; full-width byte strings fit exactly.
+:rax = uint8[] "12345678"
+writeln ascii :rax
+writeln :rax
+:rax = uint8[] cp1251 "Україна!"
+writeln cp1251 :rax
+:rax = uint8[] utf16 "Hi"
+writeln :rax
+writeln utf16 :eax
+:ax = uint8[] "Я"
+writeln utf8 :ax
+
+// The same alias/width behavior as ordinary integer writes.
+:rax = uint8[] "ABCDEFGH"
+:al = uint8[] "Z"
+writeln utf8 :rax
+:ax = uint8[] "OK"
+writeln ascii :ax
+writeln utf8 :rax
+:eax = uint8[] "1234"
+writeln :rax
+writeln ascii :eax
+:rax = uint8[] ""
+writeln :rax
+writeln len(utf8 :rax)
+writeln len(uint8[] :rax)
+:al = 65
+writeln ascii :al
+
+// Empty array declarations followed by register instructions remain separate.
+a0 = uint8[]
+:rax = 5
+writeln len(a0)
+writeln :rax
+a1 = uint8[]
+:rax + 1
+writeln len(a1)
+writeln :rax
+
+// A following number in an argument list is a separate argument again.
+function show(t n) {
+    writeln t
+    writeln n
+}
+:ax = uint8[] "Hi"
+show(utf8 :ax 7)
+writeln utf8 (:ax)

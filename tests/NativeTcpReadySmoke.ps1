@@ -52,6 +52,7 @@ function Test-Rejected([string]$bad) {
 }
 
 try {
+    Test-Run 'function pollWorker() { s=tcpOpen() tcpBind(s ipv4(127 0 0 1) 0) tcpListen(s 1) p=threadNetBuffer() atomicStore64(p s) atomicStore32(p+uint64 8 1) return uint64 tcpPollMany(p 1 0) } writeln threadJoin(threadStart("pollWorker"))' "0"
     $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeTcpReady.stl')
     $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeTcpReady.expected.txt')).Trim() -replace "`r`n","`n"
     Test-Run $source $expected
@@ -80,7 +81,6 @@ try {
         'tcpPoll(1 2)', 'tcpPollMany(1 2)', 'tcpSetBlocking(1)', 'tcpPendingBytes()',
         'tcpSocketError(1 2)', 'tcpResolve4(1)', 'tcpResolveAll4("localhost" 1)',
         'function bad() { tcpResolve4("localhost") return uint64 1 } threadStart("bad")',
-        'function bad(x) { tcpPoll(x 1 0) return x } threadStart("bad" 1)',
         'function tcpPoll(x y z) { return x }',
         'extern("tcpResolve4" "kernel32.dll" "GetTickCount64" "uint64")'
     )) { Test-Rejected $bad }

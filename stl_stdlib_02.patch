@@ -1,0 +1,857 @@
+diff --git a/stdlib/stdlib_bits_smoke.stl b/stdlib/stdlib_bits_smoke.stl
+new file mode 100644
+index 0000000..15f01eb
+--- /dev/null
++++ b/stdlib/stdlib_bits_smoke.stl
+@@ -0,0 +1,65 @@
++// Run in Interpreter and Native x64 from this directory.
++// Expected output: PASS STL bit library
++import stl stlbits
++
++function bitCheck(ok message) {
++    if ok { return 0 }
++    writeln "FAIL " + message
++    return 1
++}
++
++function bitTestFields() {
++    stlBitTestFieldFailures = 0
++    stlBitTestFieldFailures += bitCheck(bitsMask(0) == uint64 0 "zero mask")
++    stlBitTestFieldFailures += bitCheck(bitsMask(8) == uint64 255 "byte mask")
++    stlBitTestFieldFailures += bitCheck(bitsMask(64) == uint64 #FFFFFFFFFFFFFFFF "full mask")
++    stlBitTestFieldFailures += bitCheck(bitsMask(100) == uint64 #FFFFFFFFFFFFFFFF "clamped mask")
++    stlBitTestFieldFailures += bitCheck(bitsTest(uint64 #8000000000000000 63) == uint1 1 "top bit")
++    stlBitTestFieldFailures += bitCheck(bitsTest(uint64 #FFFFFFFFFFFFFFFF 64) == uint1 0 "outside read")
++    stlBitTestFieldFailures += bitCheck(bitsSet(0 63) == uint64 #8000000000000000 "set top")
++    stlBitTestFieldFailures += bitCheck(bitsClear(uint64 #FFFFFFFFFFFFFFFF 63) == uint64 #7FFFFFFFFFFFFFFF "clear top")
++    stlBitTestFieldFailures += bitCheck(bitsToggle(10 1) == uint64 8 "toggle")
++    stlBitTestFieldFailures += bitCheck(bitsToggle(10 70) == uint64 10 "outside toggle")
++    stlBitTestFieldFailures += bitCheck(bitsExtract(uint64 #12345678 8 8) == uint64 #56 "extract")
++    stlBitTestFieldFailures += bitCheck(bitsExtract(uint64 #8000000000000000 63 10) == uint64 1 "clamped extract")
++    stlBitTestFieldFailures += bitCheck(bitsExtract(42 64 4) == uint64 0 "outside extract")
++    stlBitTestFieldFailures += bitCheck(bitsInsert(uint64 #12345678 8 8 uint64 #AB) == uint64 #1234AB78 "insert")
++    stlBitTestFieldFailures += bitCheck(bitsInsert(0 63 64 3) == uint64 #8000000000000000 "clamped insert")
++    return stlBitTestFieldFailures
++}
++
++function bitTestCounts() {
++    stlBitTestCountFailures = 0
++    stlBitTestCountFailures += bitCheck(bitsPopCount(0) == uint64 0 "zero population")
++    stlBitTestCountFailures += bitCheck(bitsPopCount(uint64 #FFFFFFFFFFFFFFFF) == uint64 64 "full population")
++    stlBitTestCountFailures += bitCheck(bitsPopCount(uint64 #5555555555555555) == uint64 32 "alternating population")
++    stlBitTestCountFailures += bitCheck(bitsLeadingZeros(1) == uint64 63 "clz")
++    stlBitTestCountFailures += bitCheck(bitsLeadingZeros(0) == uint64 64 "clz zero")
++    stlBitTestCountFailures += bitCheck(bitsTrailingZeros(uint64 #8000000000000000) == uint64 63 "ctz")
++    stlBitTestCountFailures += bitCheck(bitsTrailingZeros(0) == uint64 64 "ctz zero")
++    stlBitTestCountFailures += bitCheck(bitsParity(7) == uint1 1 "odd parity")
++    stlBitTestCountFailures += bitCheck(bitsParity(3) == uint1 0 "even parity")
++    stlBitTestCountFailures += bitCheck(bitsIsPowerOfTwo(0) == uint1 0 "zero not power")
++    stlBitTestCountFailures += bitCheck(bitsIsPowerOfTwo(uint64 #8000000000000000) == uint1 1 "top power")
++    stlBitTestCountFailures += bitCheck(bitsIsPowerOfTwo(24) == uint1 0 "not power")
++    return stlBitTestCountFailures
++}
++
++function bitTestTransforms() {
++    stlBitTestTransformFailures = 0
++    stlBitTestTransformFailures += bitCheck(bitsRotateLeft(1 63) == uint64 #8000000000000000 "rotate left")
++    stlBitTestTransformFailures += bitCheck(bitsRotateRight(1 1) == uint64 #8000000000000000 "rotate right")
++    stlBitTestTransformFailures += bitCheck(bitsRotateLeft(42 64) == uint64 42 "rotate full width")
++    stlBitTestTransformFailures += bitCheck(bitsRotateLeft(1 65) == uint64 2 "rotate normalized")
++    stlBitTestTransformFailures += bitCheck(bitsByteSwap(uint64 #0123456789ABCDEF) == uint64 #EFCDAB8967452301 "byte swap")
++    stlBitTestTransformFailures += bitCheck(bitsReverse(1) == uint64 #8000000000000000 "bit reversal")
++    stlBitTestTransformFailures += bitCheck(bitsReverse(bitsReverse(uint64 #0123456789ABCDEF)) == uint64 #0123456789ABCDEF "reverse twice")
++    return stlBitTestTransformFailures
++}
++
++stdlibBitsFailures = bitTestFields() + bitTestCounts() + bitTestTransforms()
++if stdlibBitsFailures == 0 {
++    writeln "PASS STL bit library"
++} else {
++    writeln "FAILURES " + stdlibBitsFailures
++}
+diff --git a/stdlib/stdlib_bits_x64_smoke.stl b/stdlib/stdlib_bits_x64_smoke.stl
+new file mode 100644
+index 0000000..a876873
+--- /dev/null
++++ b/stdlib/stdlib_bits_x64_smoke.stl
+@@ -0,0 +1,47 @@
++// Native x64 only. Compare register implementations with portable STL.
++// Expected output: PASS STL x64 bit library
++import stl stlbits
++import stl stlbitsx64
++
++function bitX64Check(ok message) {
++    if ok { return 0 }
++    writeln "FAIL " + message
++    return 1
++}
++
++function bitX64WrappingTest() {
++    stlBitX64WrapFailures = 0
++    stlBitX64WrapFailures += bitX64Check(bitsX64WrappingAdd(uint64 #FFFFFFFFFFFFFFFF 1) == uint64 0 "add wrap")
++    stlBitX64WrapFailures += bitX64Check(bitsX64WrappingSub(0 1) == uint64 #FFFFFFFFFFFFFFFF "sub wrap")
++    stlBitX64WrapFailures += bitX64Check(bitsX64WrappingMul(uint64 #8000000000000000 2) == uint64 0 "mul wrap")
++    stlBitX64WrapFailures += bitX64Check(bitsX64WrappingAdd8(255 1) == uint8 0 "byte add wrap")
++    stlBitX64WrapFailures += bitX64Check(bitsX64WrappingMul8(200 2) == uint8 144 "byte mul wrap")
++    stlBitX64WrapFailures += bitX64Check(bitsX64SwapNibbles8(42) == uint8 162 "nibbles")
++    stlBitX64WrapFailures += bitX64Check(bitsX64SwapNibbles8(bitsX64SwapNibbles8(171)) == uint8 171 "nibble round trip")
++    return stlBitX64WrapFailures
++}
++
++// Test exact high-bit values and zero in both implementations.
++function bitX64ParityTest() {
++    stlBitX64ParityFailures = 0
++    stlBitX64ParityWords = newArray(uint64 0 uint64 1 uint64 #FFFFFFFFFFFFFFFF uint64 #8000000000000000 uint64 #5555555555555555 uint64 #0123456789ABCDEF uint64 9007199254740993)
++    stlBitX64ParityIndex = 0
++    while stlBitX64ParityIndex < len(stlBitX64ParityWords) {
++        stlBitX64ParityWord = stlBitX64ParityWords[stlBitX64ParityIndex]
++        stlBitX64ParityFailures += bitX64Check(bitsX64PopCount(stlBitX64ParityWord) == bitsPopCount(stlBitX64ParityWord) "population parity")
++        stlBitX64ParityFailures += bitX64Check(bitsX64ByteSwap(stlBitX64ParityWord) == bitsByteSwap(stlBitX64ParityWord) "byte swap parity")
++        stlBitX64ParityFailures += bitX64Check(bitsX64Reverse(stlBitX64ParityWord) == bitsReverse(stlBitX64ParityWord) "reversal parity")
++        stlBitX64ParityFailures += bitX64Check(bitsX64LeadingZeros(stlBitX64ParityWord) == bitsLeadingZeros(stlBitX64ParityWord) "clz parity")
++        stlBitX64ParityFailures += bitX64Check(bitsX64TrailingZeros(stlBitX64ParityWord) == bitsTrailingZeros(stlBitX64ParityWord) "ctz parity")
++        stlBitX64ParityFailures += bitX64Check(bitsX64IsPowerOfTwo(stlBitX64ParityWord) == uint64 bitsIsPowerOfTwo(stlBitX64ParityWord) "power-of-two parity")
++        stlBitX64ParityIndex++
++    }
++    return stlBitX64ParityFailures
++}
++
++stdlibBitsX64Failures = bitX64WrappingTest() + bitX64ParityTest()
++if stdlibBitsX64Failures == 0 {
++    writeln "PASS STL x64 bit library"
++} else {
++    writeln "FAILURES " + stdlibBitsX64Failures
++}
+diff --git a/stdlib/stdlib_string_smoke.stl b/stdlib/stdlib_string_smoke.stl
+new file mode 100644
+index 0000000..b4f2db1
+--- /dev/null
++++ b/stdlib/stdlib_string_smoke.stl
+@@ -0,0 +1,90 @@
++// Run in Interpreter and Native x64 from this directory.
++// Expected output: PASS STL string library
++import stl stlstring
++
++function stringCheck(ok message) {
++    if ok { return 0 }
++    writeln "FAIL " + message
++    return 1
++}
++
++function stringTestSearch() {
++    stlStringTestSearchFailures = 0
++    stlStringTestSearchFailures += stringCheck(stringSlice("STL мова" 4 8) == "мова" "Cyrillic slice")
++    stlStringTestSearchFailures += stringCheck(stringSlice("hello" 8 99) == "" "clamped slice")
++    stlStringTestSearchFailures += stringCheck(stringSlice("hello" 4 2) == "" "reversed slice")
++    stlStringTestSearchFailures += stringCheck(stringLeft("hello" 2) == "he" "left")
++    stlStringTestSearchFailures += stringCheck(stringRight("hello" 2) == "lo" "right")
++    stlStringTestSearchFailures += stringCheck(stringRight("hi" 10) == "hi" "right oversized")
++    stlStringTestSearchFailures += stringCheck(stringFind("abcabc" "bc") == int64 1 "find")
++    stlStringTestSearchFailures += stringCheck(stringFindFrom("abcabc" "bc" 2) == int64 4 "find from")
++    stlStringTestSearchFailures += stringCheck(stringFind("abc" "abcd") == int64 -1 "oversized needle")
++    stlStringTestSearchFailures += stringCheck(stringFindFrom("abc" "" 3) == int64 3 "empty needle")
++    stlStringTestSearchFailures += stringCheck(stringFindFrom("abc" "" 4) == int64 -1 "past end")
++    stlStringTestSearchFailures += stringCheck(stringLastIndexOf("ababa" "aba") == int64 2 "last overlapping")
++    stlStringTestSearchFailures += stringCheck(stringLastIndexOf("abc" "z") == int64 -1 "last absent")
++    return stlStringTestSearchFailures
++}
++
++function stringTestMatch() {
++    stlStringTestMatchFailures = 0
++    stlStringTestMatchFailures += stringCheck(stringContains("Україна" "раї") == uint1 1 "contains BMP")
++    stlStringTestMatchFailures += stringCheck(stringStartsWith("STL language" "STL") == uint1 1 "prefix")
++    stlStringTestMatchFailures += stringCheck(stringEndsWith("STL language" "language") == uint1 1 "suffix")
++    stlStringTestMatchFailures += stringCheck(stringStartsWith("x" "xx") == uint1 0 "prefix too long")
++    stlStringTestMatchFailures += stringCheck(stringEndsWith("" "") == uint1 1 "empty suffix")
++    stlStringTestMatchFailures += stringCheck(stringCount("aaaaa" "aa") == uint64 2 "nonoverlap")
++    stlStringTestMatchFailures += stringCheck(stringCount("abc" "") == uint64 0 "empty count")
++    stlStringTestMatchFailures += stringCheck(stringReplaceAll("abaaba" "aba" "X") == "XX" "replace")
++    stlStringTestMatchFailures += stringCheck(stringReplaceAll("aaa" "a" "aa") == "aaaaaa" "no recursive replace")
++    stlStringTestMatchFailures += stringCheck(stringReplaceAll("abc" "" "X") == "abc" "empty replacement needle")
++    stlStringTestMatchFailures += stringCheck(stringReplaceAll("banana" "an" "") == "ba" "delete matches")
++    return stlStringTestMatchFailures
++}
++
++function stringTestSplit() {
++    stlStringTestSplitFailures = 0
++    stlStringTestSplitParts = stringSplit(",a,,b," ",")
++    stlStringTestSplitFailures += stringCheck(len(stlStringTestSplitParts) == 5 "split size")
++    stlStringTestSplitFailures += stringCheck(arrGetString(stlStringTestSplitParts 0) == "" "split leading")
++    stlStringTestSplitFailures += stringCheck(arrGetString(stlStringTestSplitParts 1) == "a" "split field")
++    stlStringTestSplitFailures += stringCheck(arrGetString(stlStringTestSplitParts 2) == "" "split middle")
++    stlStringTestSplitFailures += stringCheck(arrGetString(stlStringTestSplitParts 4) == "" "split trailing")
++    stlStringTestSplitFailures += stringCheck(stringJoin(stlStringTestSplitParts ",") == ",a,,b," "round trip")
++    stlStringTestSplitMulti = stringSplit("a--b--c" "--")
++    stlStringTestSplitFailures += stringCheck(len(stlStringTestSplitMulti) == 3 "multi separator")
++    stlStringTestSplitFailures += stringCheck(stringJoin(stlStringTestSplitMulti "|") == "a|b|c" "join")
++    stlStringTestSplitSingle = stringSplit("abc" "")
++    stlStringTestSplitFailures += stringCheck(len(stlStringTestSplitSingle) == 1 "empty delimiter")
++    stlStringTestSplitFailures += stringCheck(arrGetString(stlStringTestSplitSingle 0) == "abc" "empty delimiter content")
++    stlStringTestSplitEmpty = newArray(0)
++    stlStringTestSplitFailures += stringCheck(stringJoin(stlStringTestSplitEmpty ",") == "" "empty join")
++    return stlStringTestSplitFailures
++}
++
++function stringTestTransform() {
++    stlStringTestTransformFailures = 0
++    stlStringTestTransformFailures += stringCheck(stringRepeat("ab" 5) == "ababababab" "repeat")
++    stlStringTestTransformFailures += stringCheck(stringRepeat("X" 0) == "" "repeat zero")
++    stlStringTestTransformFailures += stringCheck(stringReverse("Київ") == "вїиК" "reverse BMP")
++    stlStringTestTransformFailures += stringCheck(stringUpperAscii("aBc9-ї") == "ABC9-ї" "upper ASCII")
++    stlStringTestTransformFailures += stringCheck(stringLowerAscii("aBC9-Ї") == "abc9-Ї" "lower ASCII")
++    stlStringTestTransformFailures += stringCheck(stringTranslate("abcba" "ab" "XY") == "XYcYX" "translate")
++    stlStringTestTransformFailures += stringCheck(stringTrim(" \t hello \n") == "hello" "trim")
++    stlStringTestTransformFailures += stringCheck(stringTrim(" \t\n") == "" "all whitespace")
++    stlStringTestTransformFailures += stringCheck(stringTrim(utf16Decode(newArray(13 0) 1) + "ok") == "ok" "CR trim")
++    stlStringTestTransformFailures += stringCheck(stringPadLeft("7" 4 "0") == "0007" "pad left")
++    stlStringTestTransformFailures += stringCheck(stringPadRight("7" 4 "-") == "7---" "pad right")
++    stlStringTestTransformFailures += stringCheck(stringPadRight("abcdef" 3 "-") == "abcdef" "no truncation")
++    stlStringTestTransformFailures += stringCheck(stringIsAsciiDigits("001234") == uint1 1 "digits")
++    stlStringTestTransformFailures += stringCheck(stringIsAsciiDigits("12a") == uint1 0 "non-digit")
++    stlStringTestTransformFailures += stringCheck(stringIsAsciiDigits("") == uint1 0 "empty digits")
++    return stlStringTestTransformFailures
++}
++
++stdlibStringFailures = stringTestSearch() + stringTestMatch() + stringTestSplit() + stringTestTransform()
++if stdlibStringFailures == 0 {
++    writeln "PASS STL string library"
++} else {
++    writeln "FAILURES " + stdlibStringFailures
++}
+diff --git a/stdlib/stlbits.stl b/stdlib/stlbits.stl
+new file mode 100644
+index 0000000..ed09dd2
+--- /dev/null
++++ b/stdlib/stlbits.stl
+@@ -0,0 +1,157 @@
++// STL standard library: portable 64-bit unsigned bit operations.
++// Import with: import stl stlbits
++// All words, indexes and counts are checked as uint64; no rounding through
++// floating point, and no architecture-specific instructions in this module.
++// A bit index >=64 reads as zero; single-bit updates outside the word
++// leave it unchanged. Field widths are clamped to available bits.
++
++public function bitsCheckedWord(value) {
++    stlBitsChecked = uint64 0
++    stlBitsChecked = value
++    return stlBitsChecked
++}
++
++// Mask of the lowest width bits, including widths 0 and 64.
++public function bitsMask(width) {
++    width = uint64 bitsCheckedWord(width)
++    if width >= uint64 64 { return uint64 #FFFFFFFFFFFFFFFF }
++    if width == uint64 0 { return uint64 0 }
++    return (uint64 1 << width) - uint64 1
++}
++
++public function bitsTest(word index) {
++    word = uint64 bitsCheckedWord(word)
++    index = uint64 bitsCheckedWord(index)
++    if index >= uint64 64 { return uint1 0 }
++    if ((word >> index) & uint64 1) != uint64 0 { return uint1 1 }
++    return uint1 0
++}
++
++public function bitsSet(word index) {
++    word = uint64 bitsCheckedWord(word)
++    index = uint64 bitsCheckedWord(index)
++    if index >= uint64 64 { return word }
++    return word | (uint64 1 << index)
++}
++
++public function bitsClear(word index) {
++    word = uint64 bitsCheckedWord(word)
++    index = uint64 bitsCheckedWord(index)
++    if index >= uint64 64 { return word }
++    return word & bnot(uint64 1 << index)
++}
++
++public function bitsToggle(word index) {
++    word = uint64 bitsCheckedWord(word)
++    index = uint64 bitsCheckedWord(index)
++    if index >= uint64 64 { return word }
++    return word ^ (uint64 1 << index)
++}
++
++// Extract a field into its low bits.
++public function bitsExtract(word offset width) {
++    word = uint64 bitsCheckedWord(word)
++    offset = uint64 bitsCheckedWord(offset)
++    width = uint64 bitsCheckedWord(width)
++    if offset >= uint64 64 { return uint64 0 }
++    stlBitsExtractAvailable = uint64 64 - offset
++    if width > stlBitsExtractAvailable { width = stlBitsExtractAvailable }
++    return (word >> offset) & bitsMask(width)
++}
++
++// Replace the selected field; excess high bits of value are discarded.
++// Unselected bits of word are preserved.
++public function bitsInsert(word offset width value) {
++    word = uint64 bitsCheckedWord(word)
++    offset = uint64 bitsCheckedWord(offset)
++    width = uint64 bitsCheckedWord(width)
++    value = uint64 bitsCheckedWord(value)
++    if offset >= uint64 64 { return word }
++    stlBitsInsertAvailable = uint64 64 - offset
++    if width > stlBitsInsertAvailable { width = stlBitsInsertAvailable }
++    if width == uint64 0 { return word }
++    stlBitsInsertMask = bitsMask(width)
++    stlBitsInsertShifted = stlBitsInsertMask << offset
++    return (word & bnot(stlBitsInsertShifted)) | ((value & stlBitsInsertMask) << offset)
++}
++
++// Rotations normalize the count modulo 64.
++public function bitsRotateLeft(word count) {
++    word = uint64 bitsCheckedWord(word)
++    count = uint64 bitsCheckedWord(count)
++    count = count & uint64 63
++    if count == uint64 0 { return word }
++    return (word << count) | (word >> (uint64 64 - count))
++}
++
++public function bitsRotateRight(word count) {
++    word = uint64 bitsCheckedWord(word)
++    count = uint64 bitsCheckedWord(count)
++    count = count & uint64 63
++    if count == uint64 0 { return word }
++    return (word >> count) | (word << (uint64 64 - count))
++}
++
++// Parallel bit counting (SWAR), with no overflowing integer multiplication.
++public function bitsPopCount(word) {
++    word = uint64 bitsCheckedWord(word)
++    word = word - ((word >> uint64 1) & uint64 #5555555555555555)
++    word = (word & uint64 #3333333333333333) + ((word >> uint64 2) & uint64 #3333333333333333)
++    word = (word + (word >> uint64 4)) & uint64 #0F0F0F0F0F0F0F0F
++    word = word + (word >> uint64 8)
++    word = word + (word >> uint64 16)
++    word = word + (word >> uint64 32)
++    return word & uint64 127
++}
++
++// Both zero-count functions return 64 for the zero word.
++public function bitsLeadingZeros(word) {
++    word = uint64 bitsCheckedWord(word)
++    if word == uint64 0 { return uint64 64 }
++    stlBitsLeadingResult = uint64 0
++    while (word & uint64 #8000000000000000) == uint64 0 {
++        word = word << uint64 1
++        stlBitsLeadingResult += uint64 1
++    }
++    return stlBitsLeadingResult
++}
++
++public function bitsTrailingZeros(word) {
++    word = uint64 bitsCheckedWord(word)
++    if word == uint64 0 { return uint64 64 }
++    stlBitsTrailingResult = uint64 0
++    while (word & uint64 1) == uint64 0 {
++        word = word >> uint64 1
++        stlBitsTrailingResult += uint64 1
++    }
++    return stlBitsTrailingResult
++}
++
++public function bitsParity(word) {
++    if (bitsPopCount(word) & uint64 1) != uint64 0 { return uint1 1 }
++    return uint1 0
++}
++
++public function bitsIsPowerOfTwo(word) {
++    word = uint64 bitsCheckedWord(word)
++    if word == uint64 0 { return uint1 0 }
++    if (word & (word - uint64 1)) == uint64 0 { return uint1 1 }
++    return uint1 0
++}
++
++// Reverse all eight bytes; useful for endian conversion.
++public function bitsByteSwap(word) {
++    word = uint64 bitsCheckedWord(word)
++    word = ((word & uint64 #00FF00FF00FF00FF) << uint64 8) | ((word >> uint64 8) & uint64 #00FF00FF00FF00FF)
++    word = ((word & uint64 #0000FFFF0000FFFF) << uint64 16) | ((word >> uint64 16) & uint64 #0000FFFF0000FFFF)
++    return (word << uint64 32) | (word >> uint64 32)
++}
++
++// Reverse all 64 individual bits, not just the byte order.
++public function bitsReverse(word) {
++    word = uint64 bitsCheckedWord(word)
++    word = ((word & uint64 #5555555555555555) << uint64 1) | ((word >> uint64 1) & uint64 #5555555555555555)
++    word = ((word & uint64 #3333333333333333) << uint64 2) | ((word >> uint64 2) & uint64 #3333333333333333)
++    word = ((word & uint64 #0F0F0F0F0F0F0F0F) << uint64 4) | ((word >> uint64 4) & uint64 #0F0F0F0F0F0F0F0F)
++    return bitsByteSwap(word)
++}
+diff --git a/stdlib/stlbitsx64.stl b/stdlib/stlbitsx64.stl
+new file mode 100644
+index 0000000..1db3312
+--- /dev/null
++++ b/stdlib/stlbitsx64.stl
+@@ -0,0 +1,170 @@
++// STL standard library: x86-64 register implementations.
++// Import with: import stl stlbitsx64
++// Native x64 only. Uses STL direct registers and asm64, not a DLL.
++// Inputs must fit their unsigned word widths. Wrapping arithmetic
++// deliberately keeps the low bits instead of trapping on overflow.
++
++// Register arithmetic wraps at 64 bits, unlike ordinary checked STL math.
++public function bitsX64WrappingAdd(a b) {
++    :rax = a
++    :rbx = b
++    :rax + :rbx
++    return :rax
++}
++
++public function bitsX64WrappingSub(a b) {
++    :rax = a
++    :rbx = b
++    :rax - :rbx
++    return :rax
++}
++
++public function bitsX64WrappingMul(a b) {
++    :rax = a
++    :rbx = b
++    :rax * :rbx
++    return :rax
++}
++
++// 8-bit versions exercise the real low-byte register operations.
++public function bitsX64WrappingAdd8(a b) {
++    :al = a
++    :bl = b
++    :al + :bl
++    return :al
++}
++
++public function bitsX64WrappingMul8(a b) {
++    :al = a
++    :bl = b
++    :al * :bl
++    return :al
++}
++
++// Swap upper/lower four-bit nibbles in an 8-bit word.
++public function bitsX64SwapNibbles8(value) {
++    :al = value
++    :bl = :al
++    :bl & uint8 15
++    :bl * uint8 16
++    :al & uint8 240
++    :al = bshr(:al uint8 4)
++    :al | :bl
++    return :al
++}
++
++// SWAR population count entirely in a register block. The final multiply
++// intentionally uses IMUL's low 64 bits. No POPCNT feature is required.
++public function bitsX64PopCount(word) {
++    return asm64(word) {
++        :rcx = :rax
++        :rcx >> 1
++        :rdx = #5555555555555555
++        :rcx & :rdx
++        :rax - :rcx
++        :rcx = :rax
++        :rcx >> 2
++        :rdx = #3333333333333333
++        :rax & :rdx
++        :rcx & :rdx
++        :rax + :rcx
++        :rcx = :rax
++        :rcx >> 4
++        :rax + :rcx
++        :rdx = #0F0F0F0F0F0F0F0F
++        :rax & :rdx
++        :rcx = #0101010101010101
++        :rax * :rcx
++        :rax >> 56
++    }
++}
++
++public function bitsX64ByteSwap(word) {
++    return asm64(word) {
++        :rax bswap
++    }
++}
++
++// Reverse a word's individual bits with register masks and one BSWAP.
++public function bitsX64Reverse(word) {
++    return asm64(word) {
++        :rcx = :rax
++        :rdx = #5555555555555555
++        :rax & :rdx
++        :rax << 1
++        :rcx >> 1
++        :rcx & :rdx
++        :rax | :rcx
++        :rcx = :rax
++        :rdx = #3333333333333333
++        :rax & :rdx
++        :rax << 2
++        :rcx >> 2
++        :rcx & :rdx
++        :rax | :rcx
++        :rcx = :rax
++        :rdx = #0F0F0F0F0F0F0F0F
++        :rax & :rdx
++        :rax << 4
++        :rcx >> 4
++        :rcx & :rdx
++        :rax | :rcx
++        :rax bswap
++    }
++}
++
++public function bitsX64LeadingZeros(word) {
++    return asm64(word) {
++        :rcx = :rax
++        :rax = 0
++        :rcx cmp 0
++        jne leadingAgain
++        :rax = 64
++        jmp leadingDone
++        label leadingAgain
++        :rdx = :rcx
++        :rdx >> 63
++        :rdx cmp 0
++        jne leadingDone
++        :rcx << 1
++        :rax inc
++        jmp leadingAgain
++        label leadingDone
++    }
++}
++
++public function bitsX64TrailingZeros(word) {
++    return asm64(word) {
++        :rcx = :rax
++        :rax = 0
++        :rcx cmp 0
++        jne trailingAgain
++        :rax = 64
++        jmp trailingDone
++        label trailingAgain
++        :rdx = :rcx
++        :rdx & 1
++        :rdx cmp 0
++        jne trailingDone
++        :rcx >> 1
++        :rax inc
++        jmp trailingAgain
++        label trailingDone
++    }
++}
++
++public function bitsX64IsPowerOfTwo(word) {
++    return asm64(word) {
++        :rcx = :rax
++        :rax = 0
++        :rcx cmp 0
++        je powerDone
++        :rdx = :rcx
++        :rdx dec
++        :rdx & :rcx
++        :rdx cmp 0
++        jne powerDone
++        :rax = 1
++        label powerDone
++    }
++}
+diff --git a/stdlib/stlstring.stl b/stdlib/stlstring.stl
+new file mode 100644
+index 0000000..a58bfb7
+--- /dev/null
++++ b/stdlib/stlstring.stl
+@@ -0,0 +1,292 @@
++// STL standard library: text operations, entirely in STL.
++// Import with: import stl stlstring
++// Indexes are zero-based UTF-16 code-unit indexes. On the current Native
++// x64 backend, indexed operations support BMP text (including Ukrainian)
++// but not supplementary characters such as emoji or embedded NUL.
++// Case conversion is ASCII-only; comparisons follow STL string semantics.
++// Nonnegative integral offsets/counts are checked; ranges are clamped.
++// stlStr* names are reserved for module working variables.
++
++// Convert an offset/count without silently truncating fractions.
++public function stringCheckedIndex(value) {
++    stlStrIndexChecked = uint64 0
++    stlStrIndexChecked = value
++    return stlStrIndexChecked
++}
++
++// Half-open interval [start,stop); reversed intervals produce empty text.
++public function stringSlice(text start stop) {
++    start = uint64 stringCheckedIndex(start)
++    stop = uint64 stringCheckedIndex(stop)
++    stlStrSliceLength = uint64 len(text)
++    if start > stlStrSliceLength { start = stlStrSliceLength }
++    if stop > stlStrSliceLength { stop = stlStrSliceLength }
++    stlStrSliceResult = ""
++    while start < stop {
++        stlStrSliceResult = stlStrSliceResult + text[start]
++        start += uint64 1
++    }
++    return stlStrSliceResult
++}
++
++public function stringLeft(text count) {
++    count = uint64 stringCheckedIndex(count)
++    return stringSlice(text uint64 0 count)
++}
++
++public function stringRight(text count) {
++    count = uint64 stringCheckedIndex(count)
++    stlStrRightLength = uint64 len(text)
++    if count >= stlStrRightLength { return text }
++    return stringSlice(text stlStrRightLength - count stlStrRightLength)
++}
++
++// Check whether needle occurs exactly at offset, including empty needles.
++public function stringMatchAt(text needle offset) {
++    offset = uint64 stringCheckedIndex(offset)
++    stlStrMatchLength = uint64 len(text)
++    stlStrMatchNeedleLength = uint64 len(needle)
++    if offset > stlStrMatchLength { return uint1 0 }
++    if stlStrMatchNeedleLength > stlStrMatchLength - offset { return uint1 0 }
++    stlStrMatchIndex = uint64 0
++    while stlStrMatchIndex < stlStrMatchNeedleLength {
++        if text[offset + stlStrMatchIndex] != needle[stlStrMatchIndex] { return uint1 0 }
++        stlStrMatchIndex += uint64 1
++    }
++    return uint1 1
++}
++
++// First matching index at or after start; -1 means absent.
++// An empty needle matches at start provided start <= length.
++public function stringFindFrom(text needle start) {
++    start = uint64 stringCheckedIndex(start)
++    stlStrFindLength = uint64 len(text)
++    stlStrFindNeedleLength = uint64 len(needle)
++    if start > stlStrFindLength { return int64 -1 }
++    if stlStrFindNeedleLength > stlStrFindLength - start { return int64 -1 }
++    stlStrFindLast = stlStrFindLength - stlStrFindNeedleLength
++    stlStrFindIndex = uint64 0
++    while start <= stlStrFindLast {
++        stlStrFindIndex = uint64 0
++        while stlStrFindIndex < stlStrFindNeedleLength {
++            if text[start + stlStrFindIndex] != needle[stlStrFindIndex] { break }
++            stlStrFindIndex += uint64 1
++        }
++        if stlStrFindIndex == stlStrFindNeedleLength { return int64 start }
++        start += uint64 1
++    }
++    return int64 -1
++}
++
++public function stringFind(text needle) {
++    return stringFindFrom(text needle uint64 0)
++}
++
++public function stringLastIndexOf(text needle) {
++    stlStrLastLength = uint64 len(text)
++    stlStrLastNeedleLength = uint64 len(needle)
++    if stlStrLastNeedleLength > stlStrLastLength { return int64 -1 }
++    stlStrLastPos = stlStrLastLength - stlStrLastNeedleLength
++    while true {
++        if stringMatchAt(text needle stlStrLastPos) { return int64 stlStrLastPos }
++        if stlStrLastPos == uint64 0 { return int64 -1 }
++        stlStrLastPos -= uint64 1
++    }
++    return int64 -1
++}
++
++public function stringContains(text needle) {
++    if stringFind(text needle) >= int64 0 { return uint1 1 }
++    return uint1 0
++}
++
++public function stringStartsWith(text prefix) {
++    return stringMatchAt(text prefix uint64 0)
++}
++
++public function stringEndsWith(text suffix) {
++    stlStrEndsLength = uint64 len(text)
++    stlStrEndsSuffixLength = uint64 len(suffix)
++    if stlStrEndsSuffixLength > stlStrEndsLength { return uint1 0 }
++    return stringMatchAt(text suffix stlStrEndsLength - stlStrEndsSuffixLength)
++}
++
++// Count nonoverlapping matches. Empty needle counts as zero.
++public function stringCount(text needle) {
++    stlStrCountWidth = uint64 len(needle)
++    if stlStrCountWidth == uint64 0 { return uint64 0 }
++    stlStrCountResult = uint64 0
++    stlStrCountPos = uint64 0
++    stlStrCountMatch = stringFindFrom(text needle stlStrCountPos)
++    while stlStrCountMatch >= int64 0 {
++        stlStrCountResult += uint64 1
++        stlStrCountPos = uint64 stlStrCountMatch
++        stlStrCountPos += stlStrCountWidth
++        stlStrCountMatch = stringFindFrom(text needle stlStrCountPos)
++    }
++    return stlStrCountResult
++}
++
++// Replace nonoverlapping matches from left to right, without rescanning
++// replacements. An empty needle leaves text unchanged.
++public function stringReplaceAll(text needle replacement) {
++    stlStrReplaceWidth = uint64 len(needle)
++    if stlStrReplaceWidth == uint64 0 { return text }
++    stlStrReplaceResult = ""
++    stlStrReplacePos = uint64 0
++    stlStrReplaceMatch = stringFindFrom(text needle stlStrReplacePos)
++    while stlStrReplaceMatch >= int64 0 {
++        stlStrReplaceEnd = uint64 stlStrReplaceMatch
++        stlStrReplaceResult = stlStrReplaceResult + stringSlice(text stlStrReplacePos stlStrReplaceEnd) + replacement
++        stlStrReplacePos = stlStrReplaceEnd + stlStrReplaceWidth
++        stlStrReplaceMatch = stringFindFrom(text needle stlStrReplacePos)
++    }
++    return stlStrReplaceResult + stringSlice(text stlStrReplacePos uint64 len(text))
++}
++
++// Split by a literal separator, retaining empty parts. Empty separator
++// produces a singleton containing the original text. The result is a
++// legacy array of strings; use arrGetString(result index) in Native x64.
++public function stringSplit(text separator) {
++    stlStrSplitWidth = uint64 len(separator)
++    stlStrSplitLength = uint64 len(text)
++    if stlStrSplitWidth == uint64 0 {
++        stlStrSplitSingle = newArray(1)
++        stlStrSplitSingle[0] = text
++        return stlStrSplitSingle
++    }
++    stlStrSplitSize = stringCount(text separator) + uint64 1
++    stlStrSplitResult = newArray(stlStrSplitSize)
++    stlStrSplitIndex = uint64 0
++    stlStrSplitPos = uint64 0
++    stlStrSplitMatch = stringFindFrom(text separator stlStrSplitPos)
++    while stlStrSplitMatch >= int64 0 {
++        stlStrSplitEnd = uint64 stlStrSplitMatch
++        stlStrSplitResult[stlStrSplitIndex] = stringSlice(text stlStrSplitPos stlStrSplitEnd)
++        stlStrSplitIndex += uint64 1
++        stlStrSplitPos = stlStrSplitEnd + stlStrSplitWidth
++        stlStrSplitMatch = stringFindFrom(text separator stlStrSplitPos)
++    }
++    stlStrSplitResult[stlStrSplitIndex] = stringSlice(text stlStrSplitPos stlStrSplitLength)
++    return stlStrSplitResult
++}
++
++public function stringJoin(parts separator) {
++    stlStrJoinResult = ""
++    stlStrJoinEnd = uint64 len(parts)
++    stlStrJoinIndex = uint64 0
++    while stlStrJoinIndex < stlStrJoinEnd {
++        if stlStrJoinIndex > uint64 0 { stlStrJoinResult = stlStrJoinResult + separator }
++        stlStrJoinResult = stlStrJoinResult + arrGetString(parts stlStrJoinIndex)
++        stlStrJoinIndex += uint64 1
++    }
++    return stlStrJoinResult
++}
++
++// Repetition by doubling (logarithmic number of concatenation calls).
++public function stringRepeat(text count) {
++    count = uint64 stringCheckedIndex(count)
++    if len(text) == 0 { return "" }
++    stlStrRepeatResult = ""
++    while count > uint64 0 {
++        if (count & uint64 1) != uint64 0 {
++            stlStrRepeatResult = stlStrRepeatResult + text
++        }
++        count = count / uint64 2
++        if count > uint64 0 { text = text + text }
++    }
++    return stlStrRepeatResult
++}
++
++public function stringReverse(text) {
++    stlStrReverseIndex = uint64 len(text)
++    stlStrReverseResult = ""
++    while stlStrReverseIndex > uint64 0 {
++        stlStrReverseIndex -= uint64 1
++        stlStrReverseResult = stlStrReverseResult + text[stlStrReverseIndex]
++    }
++    return stlStrReverseResult
++}
++
++// One-to-one character mapping. Unmatched characters and source entries
++// without a corresponding target character remain unchanged.
++public function stringTranslate(text source target) {
++    stlStrTransResult = ""
++    stlStrTransIndex = uint64 0
++    stlStrTransLength = uint64 len(text)
++    stlStrTransTargetLength = uint64 len(target)
++    while stlStrTransIndex < stlStrTransLength {
++        stlStrTransChar = text[stlStrTransIndex]
++        stlStrTransMatch = stringFind(source stlStrTransChar)
++        if stlStrTransMatch >= int64 0 {
++            stlStrTransTargetIndex = uint64 stlStrTransMatch
++            if stlStrTransTargetIndex < stlStrTransTargetLength {
++                stlStrTransChar = target[stlStrTransTargetIndex]
++            }
++        }
++        stlStrTransResult = stlStrTransResult + stlStrTransChar
++        stlStrTransIndex += uint64 1
++    }
++    return stlStrTransResult
++}
++
++public function stringUpperAscii(text) {
++    return stringTranslate(text "abcdefghijklmnopqrstuvwxyz" "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
++}
++
++public function stringLowerAscii(text) {
++    return stringTranslate(text "ABCDEFGHIJKLMNOPQRSTUVWXYZ" "abcdefghijklmnopqrstuvwxyz")
++}
++
++// ASCII whitespace: space, TAB, LF and CR. CR is constructed explicitly
++// because the current STL lexer implements \n and \t but not \r.
++public function stringIsWhitespace(character) {
++    if character == " " { return uint1 1 }
++    if character == "\t" { return uint1 1 }
++    if character == "\n" { return uint1 1 }
++    if character == utf16Decode(newArray(13 0) 1) { return uint1 1 }
++    return uint1 0
++}
++
++public function stringTrim(text) {
++    stlStrTrimLeft = uint64 0
++    stlStrTrimRight = uint64 len(text)
++    while stlStrTrimLeft < stlStrTrimRight {
++        if !stringIsWhitespace(text[stlStrTrimLeft]) { break }
++        stlStrTrimLeft += uint64 1
++    }
++    while stlStrTrimRight > stlStrTrimLeft {
++        if !stringIsWhitespace(text[stlStrTrimRight - uint64 1]) { break }
++        stlStrTrimRight -= uint64 1
++    }
++    return stringSlice(text stlStrTrimLeft stlStrTrimRight)
++}
++
++// Left/right padding repeats a single BMP character. Invalid padding
++// character lengths leave text unchanged. Existing text is never truncated.
++public function stringPadLeft(text width character) {
++    width = uint64 stringCheckedIndex(width)
++    stlStrPadLeftLength = uint64 len(text)
++    if width <= stlStrPadLeftLength { return text }
++    if len(character) != 1 { return text }
++    return stringRepeat(character width - stlStrPadLeftLength) + text
++}
++
++public function stringPadRight(text width character) {
++    width = uint64 stringCheckedIndex(width)
++    stlStrPadRightLength = uint64 len(text)
++    if width <= stlStrPadRightLength { return text }
++    if len(character) != 1 { return text }
++    return text + stringRepeat(character width - stlStrPadRightLength)
++}
++
++public function stringIsAsciiDigits(text) {
++    stlStrDigitsEnd = uint64 len(text)
++    if stlStrDigitsEnd == uint64 0 { return uint1 0 }
++    stlStrDigitsIndex = uint64 0
++    while stlStrDigitsIndex < stlStrDigitsEnd {
++        if stringFind("0123456789" text[stlStrDigitsIndex]) < int64 0 { return uint1 0 }
++        stlStrDigitsIndex += uint64 1
++    }
++    return uint1 1
++}

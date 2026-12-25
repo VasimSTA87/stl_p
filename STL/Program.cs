@@ -15,6 +15,8 @@ namespace STL
         [STAThread]
         static int Main(string[] args)
         {
+            if (args.Length > 0 && args[0] == "build")
+                return Compiler.Native.TargetBuild.Run(args);
             // Set DPI awareness before creating any WinForms handles.
             try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); }
             catch (EntryPointNotFoundException) { SetProcessDPIAware(); }

@@ -1,0 +1,1075 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index a6be949..1316087 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -1067,9 +1067,24 @@ namespace STL.Compiler.Native
+         }
+ 
+-        private NativeCompiler()
++        // Include imported sources. Keep the conservative set for generated worker
++        // bodies, which can enter validation without a token stream.
++        private readonly HashSet<string> builtinNames = new HashSet<string>(StringComparer.Ordinal);
++        private void ObserveBuiltins(IEnumerable<Token> tokens)
+         {
+-            InitializeNumber("pi", Math.PI);
+-            InitializeNumber("e", Math.E);
+-            InitializeNumber("zero", 0);
++            foreach (Token token in tokens)
++            {
++                if (token.GetTokenType() != TokenType.Word) continue;
++                string name = token.GetText();
++                if (name == "pi" || name == "e" || name == "zero") builtinNames.Add(name);
++            }
++        }
++
++        private NativeCompiler() { }
++
++        private void InitializeBuiltins()
++        {
++            if (builtinNames.Contains("pi")) InitializeNumber("pi", Math.PI);
++            if (builtinNames.Contains("e")) InitializeNumber("e", Math.E);
++            if (builtinNames.Contains("zero")) InitializeNumber("zero", 0);
+         }
+ 
+@@ -1111,4 +1126,5 @@ namespace STL.Compiler.Native
+             Statement program = new STL.Parser.Parser(tokens, sourceFile).Parse();
+             var compiler = new NativeCompiler();
++            compiler.ObserveBuiltins(tokens);
+             var expanded = new BlockStatement();
+             var active = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+@@ -1117,9 +1133,10 @@ namespace STL.Compiler.Native
+                 active.Add(Path.GetFullPath(Path.Combine(root, sourceFile)));
+             compiler.ExpandImports(program, expanded, root, active, loaded, false);
++            compiler.InitializeBuiltins();
+             compiler.PrepareWindowImports();
+             var foreignImports = compiler.EmitProgram(expanded);
+             byte[] code = compiler.emitter.Finish();
+             return PeWriter.Build(code, compiler.emitter.Frames, compiler.emitter.StringData, foreignImports,
+-                compiler.emitter.ForeignIatStart, compiler.emitter.ForeignIatSize, UsesWindowsSubsystem(source));
++                compiler.emitter.References, UsesWindowsSubsystem(source));
+         }
+ 
+@@ -1259,4 +1276,5 @@ namespace STL.Compiler.Native
+                     string moduleSource = File.ReadAllText(path);
+                     var moduleTokens = new Lexer(moduleSource, path).Tokenize();
++                    ObserveBuiltins(moduleTokens);
+                     Statement module = new STL.Parser.Parser(moduleTokens, path).Parse();
+                     ExpandImports(module, destination, root, active, loaded, true);
+@@ -1442,7 +1460,5 @@ namespace STL.Compiler.Native
+                 emitter.StoreIncomingArgument(i + (info.Closure == null ? 0 : 1), slot);
+             }
+-            InitializeNumber("pi", Math.PI);
+-            InitializeNumber("e", Math.E);
+-            InitializeNumber("zero", 0);
++            InitializeBuiltins();
+             InitializeClosureBoxes(info.Boxes, info.Closure, environment);
+             // Copy all incoming arguments before the allocation can clobber RCX.
+@@ -1573,4 +1589,5 @@ namespace STL.Compiler.Native
+             RequireWorkerBody(worker.NumericWorkerBody);
+             var compiler = new NativeCompiler();
++            compiler.builtinNames.UnionWith(new[] { "pi", "e", "zero" });
+             var info = new FunctionInfo
+             {
+diff --git a/STL/Compiler/Native/PeWriter.cs b/STL/Compiler/Native/PeWriter.cs
+index f51c0ef..2cc7340 100644
+--- a/STL/Compiler/Native/PeWriter.cs
++++ b/STL/Compiler/Native/PeWriter.cs
+@@ -11,6 +11,5 @@ namespace STL.Compiler.Native
+     {
+         internal const int TextRva = 0x1000;
+-        private const int ImportLookup = 64;
+-        private const int KernelLookup = 200;
++        // Logical keys used while emitting code. Physical offsets are assigned at link time.
+         internal const int PrintfIat = 368;
+         internal const int ExitIat = 376;
+@@ -47,34 +46,4 @@ namespace STL.Compiler.Native
+         internal const int WriteFileIat = 632;
+         internal const int FlushFileBuffersIat = 640;
+-        internal const int IatSize = 288;
+-        private const int PrintfName = 672;
+-        private const int ExitName = 704;
+-        private const int CallocName = 736;
+-        private const int StrlenName = 768;
+-        private const int MemcpyName = 800;
+-        private const int StrcmpName = 832;
+-        private const int SprintfName = 864;
+-        private const int FreeName = 896;
+-        private const int SinName = 928;
+-        private const int CosName = 960;
+-        private const int TanName = 992;
+-        private const int StrtodName = 1024;
+-        private const int GetcharName = 1056;
+-        private const int FflushName = 1088;
+-        private const int MemmoveName = 1312;
+-        private const int MultiByteToWideCharName = 1344;
+-        private const int GetFileAttributesWName = 1376;
+-        private const int CopyFileWName = 1408;
+-        private const int MoveFileWName = 1440;
+-        private const int DeleteFileWName = 1472;
+-        private const int GetLastErrorName = 1504;
+-        private const int GetTickCount64Name = 1536;
+-        private const int GetCurrentProcessIdName = 1568;
+-        private const int GetCurrentThreadIdName = 1600;
+-        private const int SleepName = 1632;
+-        private const int WideCharToMultiByteName = 1664;
+-        private const int ReallocName = 1696;
+-        private const int DllName = 1824;
+-        private const int KernelName = 1840;
+         internal const int Format = 1856;
+         internal const int NewLineFormat = 1864;
+@@ -85,11 +54,4 @@ namespace STL.Compiler.Native
+         internal const int GcLive = 1904;
+         internal const int GcBudget = 1912;
+-        private const int CreateFileWName = 1920;
+-        private const int CloseHandleName = 1952;
+-        private const int SetFilePointerExName = 1984;
+-        private const int GetFileSizeExName = 2016;
+-        private const int ReadFileName = 2048;
+-        private const int WriteFileName = 2080;
+-        private const int FlushFileBuffersName = 2112;
+         internal const int DataSize = 2144;
+         private const int FileAlignment = 0x200;
+@@ -108,12 +70,9 @@ namespace STL.Compiler.Native
+         internal sealed class ForeignLibrary
+         {
+-            internal int Name, Lookup, Iat;
+-            internal readonly List<int> Names = new List<int>();
+             internal readonly List<ForeignSignature> Signatures = new List<ForeignSignature>();
+         }
+ 
+         internal static byte[] Build(byte[] code, IList<X64Emitter.Frame> frames, byte[] strings,
+-            IList<ForeignLibrary> foreign = null, int foreignIatStart = 0, int foreignIatSize = 0,
+-            bool windowsSubsystem = false)
++            IList<ForeignLibrary> foreign, IList<X64Emitter.Fixup> fixups, bool windowsSubsystem)
+         {
+             if (code == null || code.Length == 0 || frames == null || frames.Count == 0)
+@@ -125,14 +84,12 @@ namespace STL.Compiler.Native
+                     frame.Size < 40 || frame.Size > 4088 || frame.Size % 16 != 8)
+                     throw new ArgumentException("Invalid native frame metadata.");
+-                previousEnd = frame.End;
++                previousEnd = checked(frame.End + frame.BlobBytes);
+             }
+             if (previousEnd != code.Length) throw new ArgumentException("Incomplete frame metadata.");
+-            int pdata = Align(checked(DataSize + strings.Length), 4);
+             int textRawSize = Align(code.Length, FileAlignment);
+             int dataRva = DataRva(code.Length);
+-            int foreignCount = foreign == null ? 0 : foreign.Count;
+-            int descriptorOffset = foreignCount == 0 ? 0 : Align(checked(pdata + frames.Count * 20), 4);
+-            int descriptorSize = checked((3 + foreignCount) * 20);
+-            byte[] data = BuildData(dataRva, frames, strings, pdata, foreign, descriptorOffset, descriptorSize, foreignIatStart);
++            int pdata, descriptorSize, iat, iatSize;
++            byte[] data = LinkData(code, dataRva, frames, strings, foreign, fixups,
++                out pdata, out descriptorSize, out iat, out iatSize);
+             int dataRawSize = Align(data.Length, FileAlignment);
+             byte[] file = new byte[checked(HeadersSize + textRawSize + dataRawSize)];
+@@ -170,10 +127,10 @@ namespace STL.Compiler.Native
+                 for (int i = 0; i < 16; i++)
+                 {
+-                    if (i == 1) { w.Write(dataRva + descriptorOffset); w.Write(descriptorSize); } // import directory
++                    if (i == 1) { w.Write(dataRva); w.Write(descriptorSize); } // import directory
+                     else if (i == 3) { w.Write(dataRva + pdata); w.Write(checked(frames.Count * 12)); } // exception table
+                     else if (i == 12)
+                     {
+-                        w.Write(dataRva + (foreignCount == 0 ? PrintfIat : foreignIatStart));
+-                        w.Write(foreignCount == 0 ? IatSize : foreignIatSize);
++                        w.Write(dataRva + iat);
++                        w.Write(iatSize);
+                     } // IAT
+                     else { w.Write(0u); w.Write(0u); }
+@@ -189,77 +146,127 @@ namespace STL.Compiler.Native
+         }
+ 
+-        private static byte[] BuildData(int rva, IList<X64Emitter.Frame> frames, byte[] strings, int pdata,
+-            IList<ForeignLibrary> foreign, int descriptorOffset, int descriptorSize, int foreignIatStart)
++        private sealed class ImportGroup
+         {
+-            int unwind = checked(pdata + frames.Count * 12);
+-            int dataLength = descriptorOffset == 0 ? checked(unwind + frames.Count * 8) : checked(descriptorOffset + descriptorSize);
+-            byte[] data = new byte[dataLength];
+-            using (var stream = new MemoryStream(data))
++            internal string Library;
++            internal readonly List<string> Names = new List<string>();
++            internal int First;
++        }
++
++        private static byte[] LinkData(byte[] code, int rva, IList<X64Emitter.Frame> frames,
++            byte[] strings, IList<ForeignLibrary> foreign, IList<X64Emitter.Fixup> fixups,
++            out int pdata, out int descriptorSize, out int iat, out int iatSize)
++        {
++            var used = new HashSet<int>();
++            foreach (var f in fixups) used.Add(f.DataOffset);
++            var offsets = new Dictionary<int, int>();
++            var groups = new List<ImportGroup>();
++            var libraries = new Dictionary<string, ImportGroup>(StringComparer.OrdinalIgnoreCase);
++            // A slot is identified by DLL and case-sensitive export, even if several
++            // STL aliases or a runtime helper and an extern share it.
++            var slots = new Dictionary<int, KeyValuePair<ImportGroup, int>>();
++            Action<int, string, string> import = (key, library, name) =>
++            {
++                if (!used.Contains(key)) return;
++                ImportGroup group;
++                if (!libraries.TryGetValue(library, out group))
++                {
++                    group = new ImportGroup { Library = library };
++                    groups.Add(group); libraries.Add(library, group);
++                }
++                int index = group.Names.IndexOf(name);
++                if (index < 0) { index = group.Names.Count; group.Names.Add(name); }
++                slots.Add(key, new KeyValuePair<ImportGroup, int>(group, index));
++            };
++            import(PrintfIat, "msvcrt.dll", "printf");
++            import(ExitIat, "msvcrt.dll", "exit");
++            import(CallocIat, "msvcrt.dll", "calloc");
++            import(StrlenIat, "msvcrt.dll", "strlen");
++            import(MemcpyIat, "msvcrt.dll", "memcpy");
++            import(StrcmpIat, "msvcrt.dll", "strcmp");
++            import(SprintfIat, "msvcrt.dll", "sprintf");
++            import(FreeIat, "msvcrt.dll", "free");
++            import(SinIat, "msvcrt.dll", "sin");
++            import(CosIat, "msvcrt.dll", "cos");
++            import(TanIat, "msvcrt.dll", "tan");
++            import(StrtodIat, "msvcrt.dll", "strtod");
++            import(GetcharIat, "msvcrt.dll", "getchar");
++            import(FflushIat, "msvcrt.dll", "fflush");
++            import(MemmoveIat, "msvcrt.dll", "memmove");
++            import(ReallocIat, "msvcrt.dll", "realloc");
++            import(MultiByteToWideCharIat, "kernel32.dll", "MultiByteToWideChar");
++            import(GetFileAttributesWIat, "kernel32.dll", "GetFileAttributesW");
++            import(CopyFileWIat, "kernel32.dll", "CopyFileW");
++            import(MoveFileWIat, "kernel32.dll", "MoveFileW");
++            import(DeleteFileWIat, "kernel32.dll", "DeleteFileW");
++            import(GetLastErrorIat, "kernel32.dll", "GetLastError");
++            import(GetTickCount64Iat, "kernel32.dll", "GetTickCount64");
++            import(GetCurrentProcessIdIat, "kernel32.dll", "GetCurrentProcessId");
++            import(GetCurrentThreadIdIat, "kernel32.dll", "GetCurrentThreadId");
++            import(SleepIat, "kernel32.dll", "Sleep");
++            import(WideCharToMultiByteIat, "kernel32.dll", "WideCharToMultiByte");
++            import(CreateFileWIat, "kernel32.dll", "CreateFileW");
++            import(CloseHandleIat, "kernel32.dll", "CloseHandle");
++            import(SetFilePointerExIat, "kernel32.dll", "SetFilePointerEx");
++            import(GetFileSizeExIat, "kernel32.dll", "GetFileSizeEx");
++            import(ReadFileIat, "kernel32.dll", "ReadFile");
++            import(WriteFileIat, "kernel32.dll", "WriteFile");
++            import(FlushFileBuffersIat, "kernel32.dll", "FlushFileBuffers");
++            foreach (var group in foreign)
++                foreach (var signature in group.Signatures)
++                    import(signature.IatOffset, signature.Library, signature.Export);
++            if (groups.Count == 0) throw new InvalidOperationException("Missing process exit import.");
++
++            descriptorSize = checked((groups.Count + 1) * 20);
++            iat = Align(descriptorSize, 8);
++            int next = iat;
++            foreach (var group in groups)
++            {
++                group.First = next;
++                next = checked(next + (group.Names.Count + 1) * 8);
++            }
++            iatSize = next - iat;
++            foreach (var item in slots)
++                offsets.Add(item.Key, item.Value.Key.First + item.Value.Value * 8);
++
++            using (var stream = new MemoryStream())
+             using (var w = new BinaryWriter(stream))
+             {
+-                w.Write(rva + ImportLookup); // OriginalFirstThunk
+-                w.Write(0u); w.Write(0u);
+-                w.Write(rva + DllName); w.Write(rva + PrintfIat);
+-                w.Write(rva + KernelLookup);
+-                w.Write(0u); w.Write(0u);
+-                w.Write(rva + KernelName); w.Write(rva + MultiByteToWideCharIat);
+-                // Third descriptor is zero; lookup and IAT arrays have zero terminators.
+-                stream.Position = ImportLookup;
+-                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName, SinName, CosName, TanName, StrtodName, GetcharName, FflushName, MemmoveName, ReallocName })
+-                    w.Write((ulong)(rva + name));
+-                w.Write(0UL);
+-                stream.Position = KernelLookup;
+-                foreach (int name in new[] { MultiByteToWideCharName, GetFileAttributesWName, CopyFileWName, MoveFileWName, DeleteFileWName, GetLastErrorName, GetTickCount64Name, GetCurrentProcessIdName, GetCurrentThreadIdName, SleepName, WideCharToMultiByteName, CreateFileWName, CloseHandleName, SetFilePointerExName, GetFileSizeExName, ReadFileName, WriteFileName, FlushFileBuffersName })
+-                    w.Write((ulong)(rva + name));
+-                w.Write(0UL);
+-                stream.Position = PrintfIat;
+-                foreach (int name in new[] { PrintfName, ExitName, CallocName, StrlenName, MemcpyName, StrcmpName, SprintfName, FreeName, SinName, CosName, TanName, StrtodName, GetcharName, FflushName, MemmoveName, ReallocName })
+-                    w.Write((ulong)(rva + name));
+-                w.Write(0UL);
+-                stream.Position = MultiByteToWideCharIat;
+-                foreach (int name in new[] { MultiByteToWideCharName, GetFileAttributesWName, CopyFileWName, MoveFileWName, DeleteFileWName, GetLastErrorName, GetTickCount64Name, GetCurrentProcessIdName, GetCurrentThreadIdName, SleepName, WideCharToMultiByteName, CreateFileWName, CloseHandleName, SetFilePointerExName, GetFileSizeExName, ReadFileName, WriteFileName, FlushFileBuffersName })
+-                    w.Write((ulong)(rva + name));
+-                w.Write(0UL);
+-                stream.Position = PrintfName; w.Write((ushort)0); AsciiZ(w, "printf");
+-                stream.Position = ExitName; w.Write((ushort)0); AsciiZ(w, "exit");
+-                stream.Position = CallocName; w.Write((ushort)0); AsciiZ(w, "calloc");
+-                stream.Position = StrlenName; w.Write((ushort)0); AsciiZ(w, "strlen");
+-                stream.Position = MemcpyName; w.Write((ushort)0); AsciiZ(w, "memcpy");
+-                stream.Position = StrcmpName; w.Write((ushort)0); AsciiZ(w, "strcmp");
+-                stream.Position = SprintfName; w.Write((ushort)0); AsciiZ(w, "sprintf");
+-                stream.Position = FreeName; w.Write((ushort)0); AsciiZ(w, "free");
+-                stream.Position = SinName; w.Write((ushort)0); AsciiZ(w, "sin");
+-                stream.Position = CosName; w.Write((ushort)0); AsciiZ(w, "cos");
+-                stream.Position = TanName; w.Write((ushort)0); AsciiZ(w, "tan");
+-                stream.Position = StrtodName; w.Write((ushort)0); AsciiZ(w, "strtod");
+-                stream.Position = GetcharName; w.Write((ushort)0); AsciiZ(w, "getchar");
+-                stream.Position = FflushName; w.Write((ushort)0); AsciiZ(w, "fflush");
+-                stream.Position = MemmoveName; w.Write((ushort)0); AsciiZ(w, "memmove");
+-                stream.Position = ReallocName; w.Write((ushort)0); AsciiZ(w, "realloc");
+-                stream.Position = MultiByteToWideCharName; w.Write((ushort)0); AsciiZ(w, "MultiByteToWideChar");
+-                stream.Position = GetFileAttributesWName; w.Write((ushort)0); AsciiZ(w, "GetFileAttributesW");
+-                stream.Position = CopyFileWName; w.Write((ushort)0); AsciiZ(w, "CopyFileW");
+-                stream.Position = MoveFileWName; w.Write((ushort)0); AsciiZ(w, "MoveFileW");
+-                stream.Position = DeleteFileWName; w.Write((ushort)0); AsciiZ(w, "DeleteFileW");
+-                stream.Position = GetLastErrorName; w.Write((ushort)0); AsciiZ(w, "GetLastError");
+-                stream.Position = GetTickCount64Name; w.Write((ushort)0); AsciiZ(w, "GetTickCount64");
+-                stream.Position = GetCurrentProcessIdName; w.Write((ushort)0); AsciiZ(w, "GetCurrentProcessId");
+-                stream.Position = GetCurrentThreadIdName; w.Write((ushort)0); AsciiZ(w, "GetCurrentThreadId");
+-                stream.Position = SleepName; w.Write((ushort)0); AsciiZ(w, "Sleep");
+-                stream.Position = WideCharToMultiByteName; w.Write((ushort)0); AsciiZ(w, "WideCharToMultiByte");
+-                stream.Position = CreateFileWName; w.Write((ushort)0); AsciiZ(w, "CreateFileW");
+-                stream.Position = CloseHandleName; w.Write((ushort)0); AsciiZ(w, "CloseHandle");
+-                stream.Position = SetFilePointerExName; w.Write((ushort)0); AsciiZ(w, "SetFilePointerEx");
+-                stream.Position = GetFileSizeExName; w.Write((ushort)0); AsciiZ(w, "GetFileSizeEx");
+-                stream.Position = ReadFileName; w.Write((ushort)0); AsciiZ(w, "ReadFile");
+-                stream.Position = WriteFileName; w.Write((ushort)0); AsciiZ(w, "WriteFile");
+-                stream.Position = FlushFileBuffersName; w.Write((ushort)0); AsciiZ(w, "FlushFileBuffers");
+-                stream.Position = DllName; AsciiZ(w, "msvcrt.dll");
+-                stream.Position = KernelName; AsciiZ(w, "kernel32.dll");
+-                stream.Position = Format; AsciiZ(w, "%.15g");
+-                stream.Position = NewLineFormat; AsciiZ(w, "%.15g\n");
+-                stream.Position = StringFormat; AsciiZ(w, "%s");
+-                stream.Position = StringNewLineFormat; AsciiZ(w, "%s\n");
+-                // Sorted RUNTIME_FUNCTION table, with one UNWIND_INFO per frame.
++                // Contiguous, terminated IAT and matching import lookup arrays.
++                stream.SetLength(checked(next + iatSize));
++                for (int i = 0; i < groups.Count; i++)
++                {
++                    var group = groups[i];
++                    int dll = checked((int)stream.Length);
++                    stream.Position = dll; AsciiZ(w, group.Library);
++                    stream.Position = i * 20;
++                    w.Write(rva + group.First + iatSize); w.Write(0); w.Write(0);
++                    w.Write(rva + dll); w.Write(rva + group.First);
++                    for (int j = 0; j < group.Names.Count; j++)
++                    {
++                        int hint = Align(checked((int)stream.Length), 2);
++                        stream.Position = hint; w.Write((ushort)0); AsciiZ(w, group.Names[j]);
++                        stream.Position = group.First + j * 8; w.Write((ulong)(rva + hint));
++                        stream.Position = group.First + j * 8 + iatSize; w.Write((ulong)(rva + hint));
++                    }
++                }
++                stream.Position = stream.Length;
++                Action<int, string> format = (key, value) =>
++                {
++                    if (!used.Contains(key)) return;
++                    offsets.Add(key, checked((int)stream.Position)); AsciiZ(w, value);
++                };
++                format(Format, "%.15g"); format(NewLineFormat, "%.15g\n");
++                format(StringFormat, "%s"); format(StringNewLineFormat, "%s\n");
++                foreach (int key in new[] { GcFrames, GcObjects, GcLive, GcBudget })
++                {
++                    if (!used.Contains(key)) continue;
++                    int word = Align(checked((int)stream.Position), 8);
++                    offsets.Add(key, word); stream.Position = word; w.Write(0UL);
++                }
++                // Keep all interior pointers and the alignment of data reservations.
++                int payload = Align(checked((int)stream.Position), 16);
++                stream.Position = payload; w.Write(strings);
++                pdata = Align(checked((int)stream.Position), 4);
++                int unwind = checked(pdata + frames.Count * 12);
+                 for (int i = 0; i < frames.Count; i++)
+                 {
+@@ -272,31 +279,20 @@ namespace STL.Compiler.Native
+                     w.Write((byte)7); w.Write((byte)1); w.Write((ushort)(frame.Size / 8));
+                 }
+-                stream.Position = DataSize; w.Write(strings);
+-                if (descriptorOffset != 0)
++                foreach (var f in fixups)
+                 {
+-                    // Copy the two original descriptors to the new contiguous table.
+-                    // The extra zero descriptor is provided by the zeroed buffer.
+-                    Buffer.BlockCopy(data, 0, data, descriptorOffset, 40);
+-                    Buffer.BlockCopy(data, PrintfIat, data, foreignIatStart, IatSize);
+-                    stream.Position = descriptorOffset + 16;
+-                    w.Write(rva + foreignIatStart);
+-                    stream.Position = descriptorOffset + 36;
+-                    w.Write(rva + foreignIatStart + MultiByteToWideCharIat - PrintfIat);
+-                    for (int i = 0; i < foreign.Count; i++)
++                    int offset;
++                    if (f.DataOffset >= DataSize)
+                     {
+-                        ForeignLibrary group = foreign[i];
+-                        stream.Position = descriptorOffset + 40 + i * 20;
+-                        w.Write(rva + group.Lookup); w.Write(0u); w.Write(0u);
+-                        w.Write(rva + group.Name); w.Write(rva + group.Iat);
+-                        for (int j = 0; j < group.Names.Count; j++)
+-                        {
+-                            ulong hintName = (ulong)(rva + group.Names[j]);
+-                            stream.Position = group.Lookup + j * 8; w.Write(hintName);
+-                            stream.Position = group.Iat + j * 8; w.Write(hintName);
+-                        }
++                        int relative = f.DataOffset - DataSize;
++                        if (relative >= strings.Length) throw new InvalidOperationException("Invalid payload reference.");
++                        offset = checked(payload + relative);
+                     }
++                    else if (!offsets.TryGetValue(f.DataOffset, out offset))
++                        throw new InvalidOperationException("Unresolved data key " + f.DataOffset);
++                    int disp = checked(rva + offset - (TextRva + f.Position + 4));
++                    for (int j = 0; j < 4; j++) code[f.Position + j] = (byte)(disp >> (j * 8));
+                 }
++                return stream.ToArray();
+             }
+-            return data;
+         }
+ 
+diff --git a/STL/Compiler/Native/X64Emitter.cs b/STL/Compiler/Native/X64Emitter.cs
+index f54e70c..0fb7da0 100644
+--- a/STL/Compiler/Native/X64Emitter.cs
++++ b/STL/Compiler/Native/X64Emitter.cs
+@@ -91,15 +91,14 @@ namespace STL.Compiler.Native
+         private const int SlotBase = 112; // 12 outgoing ABI slots + 16-byte root frame header
+         private readonly List<Frame> frames = new List<Frame>();
+-        internal int ForeignIatStart { get; private set; }
+-        internal int ForeignIatSize { get; private set; }
++        internal IList<Fixup> References { get { return fixups.AsReadOnly(); } }
+ 
+         internal sealed class Frame
+         {
+-            internal int Start, End, Size;
++            internal int Start, End, Size, BlobBytes;
+         }
+ 
+         internal IList<Frame> Frames { get { return frames.AsReadOnly(); } }
+ 
+-        private sealed class Fixup
++        internal sealed class Fixup
+         {
+             public int Position;
+@@ -226,4 +225,5 @@ namespace STL.Compiler.Native
+         {
+             if (frameStart >= 0) throw new InvalidOperationException("Previous frame is open.");
++            RecordEmbeddedCode();
+             frameStart = code.Count;
+             slots = peakSlots = scratchDepth = 0;
+@@ -238,8 +238,11 @@ namespace STL.Compiler.Native
+             if (roots)
+             {
++                int saveRoot = code.Count;
+                 // Root frame header: previous header, exclusive end of slots.
+                 // Preserve RCX (private ABI argument pointer) and all nonvolatile registers.
+                 Emit(0x48, 0x8B, 0x05); DataReference(PeWriter.GcFrames);
+                 Emit(0x48, 0x89, 0x44, 0x24, 0x60); // mov [rsp+96], rax
++                RootOnly(saveRoot);
++                clearStart = code.Count;
+                 Emit(0x4C, 0x8D, 0x94, 0x24); // lea r10, [rsp+frameSize]
+                 frameClearFixup = code.Count; Int32(0);
+@@ -251,4 +254,5 @@ namespace STL.Compiler.Native
+                 Emit(0x48, 0x83, 0xC0, 0x08); Jump(clear);
+                 Mark(done);
++                clearEnd = code.Count;
+                 // The compact numeric tail is initialized but not traced by GC.
+                 Emit(0x4C, 0x8D, 0x94, 0x24); // lea r10,[rsp+rootEnd]
+@@ -257,4 +261,5 @@ namespace STL.Compiler.Native
+                 Emit(0x48, 0x8D, 0x44, 0x24, 0x60);
+                 Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcFrames);
++                RootOnly(clearEnd);
+             }
+         }
+@@ -307,7 +312,11 @@ namespace STL.Compiler.Native
+                 Patch32(frameClearFixup, frameSize);
+                 Patch32(frameBoundFixup, rootEnd);
++                if (peakSlots == 0 && packedBytes == 0)
++                    rootOnly.Add(new KeyValuePair<int,int>(clearStart, clearEnd));
++                int restoreRoot = code.Count;
+                 // Restore previous root frame without changing the XMM0 result.
+                 Emit(0x48, 0x8B, 0x44, 0x24, 0x60);
+                 Emit(0x48, 0x89, 0x05); DataReference(PeWriter.GcFrames);
++                RootOnly(restoreRoot);
+             }
+             if (entryPoint)
+@@ -405,4 +414,5 @@ namespace STL.Compiler.Native
+         public void ClearTemporariesSince(int first)
+         {
++            int start = code.Count;
+             for (int i = first; i < slots; i++)
+             {
+@@ -411,4 +421,5 @@ namespace STL.Compiler.Native
+                 Emit(0x48, 0xC7, 0x84, 0x24); Int32(offset); Int32(0);
+             }
++            if (registerFrame) RootOnly(start);
+         }
+ 
+@@ -416,5 +427,8 @@ namespace STL.Compiler.Native
+         public void LoadInteger(ulong value)
+         {
+-            Emit(0x48, 0xB8); Int64(unchecked((long)value)); RaxToValue();
++            if (value == 0) { Emit(0x66, 0x0F, 0xEF, 0xC0); return; } // pxor xmm0,xmm0
++            if (value <= uint.MaxValue) { Emit(0xB8); Int32(unchecked((int)value)); }
++            else { Emit(0x48, 0xB8); Int64(unchecked((long)value)); }
++            RaxToValue();
+         }
+ 
+@@ -458,4 +472,13 @@ namespace STL.Compiler.Native
+         }
+ 
++        // Count alignment padding and opaque runtime code separately from x64
++        // unwind ranges. Two adjacent blobs may follow the same generated frame.
++        private void RecordEmbeddedCode()
++        {
++            if (frames.Count == 0) return;
++            Frame previous = frames[frames.Count - 1];
++            previous.BlobBytes = code.Count - previous.End;
++        }
++
+         public void EmitSharedRuntime()
+         {
+@@ -1920,8 +1943,12 @@ namespace STL.Compiler.Native
+         }
+ 
++        private readonly int[] integerFormats = new int[4];
+         private int SizedFormat(bool unsigned, bool newline)
+         {
+             // msvcrt's I64 length modifier works on the target Windows CRT.
+-            return ReserveData(Encoding.ASCII.GetBytes((unsigned ? "%I64u" : "%I64d") + (newline ? "\n\0" : "\0")), 1);
++            int key = (unsigned ? 2 : 0) | (newline ? 1 : 0);
++            if (integerFormats[key] == 0)
++                integerFormats[key] = ReserveData(Encoding.ASCII.GetBytes((unsigned ? "%I64u" : "%I64d") + (newline ? "\n\0" : "\0")), 1);
++            return integerFormats[key];
+         }
+ 
+@@ -1945,4 +1972,5 @@ namespace STL.Compiler.Native
+         {
+             long bits = BitConverter.DoubleToInt64Bits(value);
++            if (bits == 0) { LoadInteger(0); return; } // Preserve negative zero.
+             if (bits >= 0 && bits <= uint.MaxValue)
+             {
+@@ -1967,10 +1995,10 @@ namespace STL.Compiler.Native
+         }
+ 
+-        // Reserve all new IAT/ILT words before emission, keeping existing runtime
+-        // offsets unchanged. PE writer fills in their RVAs after code size is known.
++        // Negative keys are disjoint from runtime keys and data offsets.
+         internal IList<PeWriter.ForeignLibrary> PrepareForeignImports(IList<ForeignSignature> declarations)
+         {
+             var groups = new List<PeWriter.ForeignLibrary>();
+             var lookup = new Dictionary<string, PeWriter.ForeignLibrary>(StringComparer.OrdinalIgnoreCase);
++            int next = -1;
+             foreach (ForeignSignature signature in declarations)
+             {
+@@ -1979,35 +2007,13 @@ namespace STL.Compiler.Native
+                 {
+                     group = new PeWriter.ForeignLibrary();
+-                    group.Name = ReserveData(Encoding.ASCII.GetBytes(signature.Library + "\0"), 1);
+                     lookup.Add(signature.Library, group); groups.Add(group);
+                 }
++                signature.IatOffset = next--;
+                 group.Signatures.Add(signature);
+             }
+-            if (groups.Count == 0) return groups;
+-            int total = PeWriter.IatSize;
+-            foreach (PeWriter.ForeignLibrary group in groups)
+-                total = checked(total + (group.Signatures.Count + 1) * 8);
+-            // Keep the complete IAT contiguous for the PE IAT data directory.
+-            // Existing runtime fixups will be redirected to this new region.
+-            ForeignIatStart = ReserveData(new byte[total], 8);
+-            ForeignIatSize = total;
+-            int nextIat = ForeignIatStart + PeWriter.IatSize;
+-            foreach (PeWriter.ForeignLibrary group in groups)
+-            {
+-                int size = checked((group.Signatures.Count + 1) * 8);
+-                group.Lookup = ReserveData(new byte[size], 8);
+-                group.Iat = nextIat;
+-                nextIat += size;
+-                for (int i = 0; i < group.Signatures.Count; i++)
+-                {
+-                    ForeignSignature signature = group.Signatures[i];
+-                    signature.IatOffset = group.Iat + i * 8;
+-                    group.Names.Add(ReserveData(Encoding.ASCII.GetBytes("\0\0" + signature.Export + "\0"), 2));
+-                }
+-            }
+             return groups;
+         }
+ 
+-        // Convert arguments before loading any volatile ABI registers. Subsequent
++        // Arguments are copied before ABI registers are assigned because
+         // conversions can call the tracked allocator/CRT, so all words are rooted.
+         // The source must be a live tracked STL range. The small ABI values
+@@ -5259,4 +5265,25 @@ namespace STL.Compiler.Native
+         }
+ 
++        private bool Referenced(Label label)
++        {
++            return branches.Exists(b => b.Target == label);
++        }
++
++        private void EmitFatalMessage()
++        {
++            if (Referenced(fatalMessage))
++            {
++                Mark(fatalMessage); BeginFrame(false);
++                Emit(0x48, 0x8D, 0x0D); DataReference(PeWriter.StringNewLineFormat);
++                CallImport(PeWriter.PrintfIat);
++                Emit(0xB9); Int32(2);
++                CallImport(PeWriter.ExitIat);
++                Emit(0x0F, 0x0B);
++                EndFrame(false);
++            }
++        }
++
++        private readonly Label fatalMessage = new Label();
++
+         public void RuntimeFailure(string message)
+         {
+@@ -5293,9 +5320,7 @@ namespace STL.Compiler.Native
+                 runtimeMessages.Add(message, offset);
+             }
+-            Emit(0x48, 0x8D, 0x05); DataReference(offset); RaxToValue();
+-            Write(true, true);
+-            Emit(0xB9); Int32(2); // mov ecx, 2
+-            Emit(0xFF, 0x15); DataReference(PeWriter.ExitIat);
+-            Emit(0x0F, 0x0B); // exit is noreturn
++            // The shared, non-returning helper receives the message in RDX.
++            Emit(0x48, 0x8D, 0x15); DataReference(offset);
++            CallRaw(fatalMessage);
+         }
+ 
+@@ -5884,89 +5909,101 @@ namespace STL.Compiler.Native
+         {
+             int head = RawTracker(), bytes = head + 8, count = head + 16;
+-            // RCX=input pointer; RAX=node or zero; RDX=offset; R8=link to node.
+-            Mark(rawFind); BeginFrame(false);
+-            var loop = new Label(); var advance = new Label();
+-            var miss = new Label(); var found = new Label();
+-            Emit(0x4C, 0x8D, 0x05); DataReference(head);
+-            Mark(loop);
+-            Emit(0x49, 0x8B, 0x00); // rax=[r8]
+-            Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, miss);
+-            Emit(0x48, 0x89, 0xCA); // rdx=rcx
+-            Emit(0x48, 0x2B, 0x50, 0x08); JumpCondition(0x82, advance);
+-            Emit(0x48, 0x3B, 0x50, 0x10); JumpCondition(0x82, found);
+-            Mark(advance);
+-            Emit(0x49, 0x89, 0xC0); Jump(loop); // next link is at node offset 0
+-            Mark(miss); Emit(0x31, 0xD2);
+-            Mark(found); EndFrame(false);
+-
+-            // RCX=requested size, returns the original zeroed CRT pointer.
+-            Mark(rawAllocate); BeginFrame(false);
+-            int size = NewSlot();
+-            Emit(0x48, 0x89, 0x8C, 0x24); Int32(size);
+-            LoadPointerRdx(size); Emit(0xB9); Int32(1);
+-            CallImport(PeWriter.CallocIat);
+-            CheckRaxNonzero("memAlloc: allocation failed");
+-            int payload = SaveRax();
+-            Emit(0xB9); Int32(1); Emit(0xBA); Int32(24);
+-            CallImport(PeWriter.CallocIat);
+-            CheckRaxNonzero("memAlloc: allocation metadata failed");
+-            // Node fields: next, payload, size. Publish only initialized nodes.
+-            Emit(0x48, 0x8B, 0x15); DataReference(head);
+-            Emit(0x48, 0x89, 0x10);
+-            LoadPointerRdx(payload); Emit(0x48, 0x89, 0x50, 0x08);
+-            LoadPointerRdx(size); Emit(0x48, 0x89, 0x50, 0x10);
+-            Emit(0x48, 0x89, 0x05); DataReference(head);
+-            Emit(0x48, 0x01, 0x15); DataReference(bytes);
+-            Emit(0x48, 0xFF, 0x05); DataReference(count);
+-            LoadSlot(payload); ValueToRax(); EndFrame(false);
+-
+-            // RCX=base or zero. Only exact live bases can be freed.
+-            Mark(rawFree); BeginFrame(false);
+-            var freeDone = new Label();
+-            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, freeDone);
+-            CallRaw(rawFind);
+-            CheckRaxNonzero("memFree: address is not a live STL allocation");
+-            Emit(0x48, 0x85, 0xD2);
+-            RuntimeCheck(0x84, "memFree: allocation base required");
+-            int node = SaveRax();
+-            Emit(0x48, 0x8B, 0x10); Emit(0x49, 0x89, 0x10); // *link=node->next
+-            Emit(0x48, 0x8B, 0x50, 0x10);
+-            Emit(0x48, 0x29, 0x15); DataReference(bytes);
+-            Emit(0x48, 0xFF, 0x0D); DataReference(count);
+-            Emit(0x48, 0x8B, 0x48, 0x08); CallImport(PeWriter.FreeIat);
+-            LoadPointerRcx(node); CallImport(PeWriter.FreeIat);
+-            Mark(freeDone); EndFrame(false);
+-
+-            // RCX=base or zero, RDX=new size. Retain the same list node, so
+-            // moved allocations never leave stale entries in the registry.
+-            Mark(rawReallocate); BeginFrame(false);
+-            var newAllocation = new Label(); var reallocDone = new Label();
+-            int requested = NewSlot();
+-            Emit(0x48, 0x89, 0x94, 0x24); Int32(requested);
+-            Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, newAllocation);
+-            CallRaw(rawFind);
+-            CheckRaxNonzero("memRealloc: address is not a live STL allocation");
+-            Emit(0x48, 0x85, 0xD2);
+-            RuntimeCheck(0x84, "memRealloc: allocation base required");
+-            int originalNode = SaveRax();
+-            Emit(0x48, 0x8B, 0x48, 0x08);
+-            LoadPointerRdx(requested); CallImport(PeWriter.ReallocIat);
+-            CheckRaxNonzero("memRealloc: allocation failed");
+-            // No calls until registry is consistent again.
+-            LoadPointerRcx(originalNode);
+-            Emit(0x48, 0x8B, 0x51, 0x10);
+-            Emit(0x48, 0x29, 0x15); DataReference(bytes);
+-            Emit(0x48, 0x89, 0x41, 0x08);
+-            LoadPointerRdx(requested);
+-            Emit(0x48, 0x89, 0x51, 0x10);
+-            Emit(0x48, 0x01, 0x15); DataReference(bytes);
+-            Jump(reallocDone);
+-            Mark(newAllocation);
+-            LoadPointerRcx(requested); CallRaw(rawAllocate);
+-            Mark(reallocDone); EndFrame(false);
++            bool resize = Referenced(rawReallocate);
++            bool release = Referenced(rawFree);
++            if (resize || release || Referenced(rawFind))
++            {
++                // RCX=input pointer; RAX=node or zero; RDX=offset; R8=link to node.
++                Mark(rawFind); BeginFrame(false);
++                var loop = new Label(); var advance = new Label();
++                var miss = new Label(); var found = new Label();
++                Emit(0x4C, 0x8D, 0x05); DataReference(head);
++                Mark(loop);
++                Emit(0x49, 0x8B, 0x00); // rax=[r8]
++                Emit(0x48, 0x85, 0xC0); JumpCondition(0x84, miss);
++                Emit(0x48, 0x89, 0xCA); // rdx=rcx
++                Emit(0x48, 0x2B, 0x50, 0x08); JumpCondition(0x82, advance);
++                Emit(0x48, 0x3B, 0x50, 0x10); JumpCondition(0x82, found);
++                Mark(advance);
++                Emit(0x49, 0x89, 0xC0); Jump(loop); // next link is at node offset 0
++                Mark(miss); Emit(0x31, 0xD2);
++                Mark(found); EndFrame(false);
++            }
++            if (resize || Referenced(rawAllocate))
++            {
++                // RCX=requested size, returns the original zeroed CRT pointer.
++                Mark(rawAllocate); BeginFrame(false);
++                int size = NewSlot();
++                Emit(0x48, 0x89, 0x8C, 0x24); Int32(size);
++                LoadPointerRdx(size); Emit(0xB9); Int32(1);
++                CallImport(PeWriter.CallocIat);
++                CheckRaxNonzero("memAlloc: allocation failed");
++                int payload = SaveRax();
++                Emit(0xB9); Int32(1); Emit(0xBA); Int32(24);
++                CallImport(PeWriter.CallocIat);
++                CheckRaxNonzero("memAlloc: allocation metadata failed");
++                // Node fields: next, payload, size. Publish only initialized nodes.
++                Emit(0x48, 0x8B, 0x15); DataReference(head);
++                Emit(0x48, 0x89, 0x10);
++                LoadPointerRdx(payload); Emit(0x48, 0x89, 0x50, 0x08);
++                LoadPointerRdx(size); Emit(0x48, 0x89, 0x50, 0x10);
++                Emit(0x48, 0x89, 0x05); DataReference(head);
++                Emit(0x48, 0x01, 0x15); DataReference(bytes);
++                Emit(0x48, 0xFF, 0x05); DataReference(count);
++                LoadSlot(payload); ValueToRax(); EndFrame(false);
++            }
++            if (release)
++            {
++                // RCX=base or zero. Only exact live bases can be freed.
++                Mark(rawFree); BeginFrame(false);
++                var freeDone = new Label();
++                Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, freeDone);
++                CallRaw(rawFind);
++                CheckRaxNonzero("memFree: address is not a live STL allocation");
++                Emit(0x48, 0x85, 0xD2);
++                RuntimeCheck(0x84, "memFree: allocation base required");
++                int node = SaveRax();
++                Emit(0x48, 0x8B, 0x10); Emit(0x49, 0x89, 0x10); // *link=node->next
++                Emit(0x48, 0x8B, 0x50, 0x10);
++                Emit(0x48, 0x29, 0x15); DataReference(bytes);
++                Emit(0x48, 0xFF, 0x0D); DataReference(count);
++                Emit(0x48, 0x8B, 0x48, 0x08); CallImport(PeWriter.FreeIat);
++                LoadPointerRcx(node); CallImport(PeWriter.FreeIat);
++                Mark(freeDone); EndFrame(false);
++            }
++            if (resize)
++            {
++                // RCX=base or zero, RDX=new size. Retain the same list node, so
++                // moved allocations never leave stale entries in the registry.
++                Mark(rawReallocate); BeginFrame(false);
++                var newAllocation = new Label(); var reallocDone = new Label();
++                int requested = NewSlot();
++                Emit(0x48, 0x89, 0x94, 0x24); Int32(requested);
++                Emit(0x48, 0x85, 0xC9); JumpCondition(0x84, newAllocation);
++                CallRaw(rawFind);
++                CheckRaxNonzero("memRealloc: address is not a live STL allocation");
++                Emit(0x48, 0x85, 0xD2);
++                RuntimeCheck(0x84, "memRealloc: allocation base required");
++                int originalNode = SaveRax();
++                Emit(0x48, 0x8B, 0x48, 0x08);
++                LoadPointerRdx(requested); CallImport(PeWriter.ReallocIat);
++                CheckRaxNonzero("memRealloc: allocation failed");
++                // No calls until registry is consistent again.
++                LoadPointerRcx(originalNode);
++                Emit(0x48, 0x8B, 0x51, 0x10);
++                Emit(0x48, 0x29, 0x15); DataReference(bytes);
++                Emit(0x48, 0x89, 0x41, 0x08);
++                LoadPointerRdx(requested);
++                Emit(0x48, 0x89, 0x51, 0x10);
++                Emit(0x48, 0x01, 0x15); DataReference(bytes);
++                Jump(reallocDone);
++                Mark(newAllocation);
++                LoadPointerRcx(requested); CallRaw(rawAllocate);
++                Mark(reallocDone); EndFrame(false);
++            }
+         }
+ 
+         private void EmitAllocator()
+         {
++            if (!Referenced(heapAllocate)) return;
+             Mark(heapAllocate);
+             BeginFrame(false); // helper locals are not STL roots
+@@ -6024,4 +6061,5 @@ namespace STL.Compiler.Native
+         private void EmitCollector()
+         {
++            if (!Referenced(heapCollect)) return;
+             Mark(heapCollect);
+             BeginFrame(false);
+@@ -6112,4 +6150,5 @@ namespace STL.Compiler.Native
+         private void EmitUtf8Converter()
+         {
++            if (!Referenced(utf8Convert)) return;
+             Mark(utf8Convert);
+             BeginFrame(false);
+@@ -6729,5 +6768,5 @@ namespace STL.Compiler.Native
+             // printf(format, double): Win64 varargs duplicates the second
+             // argument in XMM1 and RDX. RCX holds the format pointer.
+-            Emit(0x66, 0x0F, 0x28, 0xC8); // movapd xmm1, xmm0
++            if (!isString) Emit(0x66, 0x0F, 0x28, 0xC8); // movapd xmm1, xmm0
+             Emit(0x66, 0x48, 0x0F, 0x7E, 0xC2); // movq rdx, xmm0
+             Emit(0x48, 0x8D, 0x0D); // lea rcx, [rip+disp32]
+@@ -6739,6 +6778,54 @@ namespace STL.Compiler.Native
+         }
+ 
++        private readonly List<KeyValuePair<int,int>> rootOnly = new List<KeyValuePair<int,int>>();
++        private int clearStart, clearEnd;
++
++        private void RootOnly(int start)
++        {
++            if (start < code.Count) rootOnly.Add(new KeyValuePair<int,int>(start, code.Count));
++        }
++
++        // Only drop ranges explicitly tagged during emission. Retain initialization
++        // of live stack slots, including the direct-register bank. Embedded runtime
++        // blobs have fixed alignment and internal displacements, so keep their layout.
++        private void StripUnusedRoots()
++        {
++            if (heapCollect.Position >= 0 || rootOnly.Count == 0) return;
++            if (frames.Exists(f => f.BlobBytes != 0)) return;
++            int[] map = new int[code.Count + 1];
++            foreach (var range in rootOnly)
++                for (int i = range.Key; i < range.Value; i++) map[i] = -1;
++            int next = 0;
++            for (int i = 0; i < code.Count; i++)
++            {
++                bool keep = map[i] == 0;
++                map[i] = next;
++                if (keep) code[next++] = code[i];
++            }
++            map[code.Count] = next;
++            code.RemoveRange(next, code.Count - next);
++            branches.RemoveAll(b => map[b.Position + 4] == map[b.Position]);
++            fixups.RemoveAll(f => map[f.Position + 4] == map[f.Position]);
++            var moved = new HashSet<Label>();
++            foreach (var branch in branches)
++            {
++                branch.Position = map[branch.Position];
++                if (moved.Add(branch.Target) && branch.Target.Position >= 0)
++                    branch.Target.Position = map[branch.Target.Position];
++            }
++            foreach (var fixup in fixups) fixup.Position = map[fixup.Position];
++            foreach (var frame in frames)
++            {
++                frame.Start = map[frame.Start];
++                frame.End = map[frame.End];
++            }
++        }
++
+         public byte[] Finish()
+         {
++            // Include error paths emitted by all helpers and preserve trailing blobs.
++            EmitFatalMessage();
++            RecordEmbeddedCode();
++            StripUnusedRoots();
+             if (frameStart >= 0) throw new InvalidOperationException("Unclosed frame.");
+             foreach (BranchFixup branch in branches)
+@@ -6747,13 +6834,4 @@ namespace STL.Compiler.Native
+                 Patch32(branch.Position, checked(branch.Target.Position - (branch.Position + 4)));
+             }
+-            int dataRva = PeWriter.DataRva(code.Count);
+-            foreach (Fixup fixup in fixups)
+-            {
+-                int offset = fixup.DataOffset;
+-                if (ForeignIatStart != 0 && offset >= PeWriter.PrintfIat && offset < PeWriter.PrintfIat + PeWriter.IatSize)
+-                    offset = checked(ForeignIatStart + offset - PeWriter.PrintfIat);
+-                Patch32(fixup.Position, checked(dataRva + offset -
+-                    (PeWriter.TextRva + fixup.Position + 4)));
+-            }
+             return code.ToArray();
+         }
+diff --git a/docs/STL-NATIVE-LINK.md b/docs/STL-NATIVE-LINK.md
+new file mode 100644
+index 0000000..0590453
+--- /dev/null
++++ b/docs/STL-NATIVE-LINK.md
+@@ -0,0 +1,46 @@
++# Компонування програм STL Native x64
++
++Оптимізація діє автоматично під час компіляції. Синтаксис STL і налаштування
++GC не змінюються. Кожна програма використовує звичайний генератор x64.
++
++## Як формується EXE
++
++1. Компілятор перевіряє імена в основному файлі та імпортованих модулях.
++   Якщо pi, e або zero ніде не згадуються, їхні початкові значення не
++   займають місця в кадрах. Згадка в будь-якому модулі зберігає відповідне
++   ім'я для всіх функцій програми.
++2. Після генерації коду посилання на допоміжні процедури визначають,
++   які процедури додати. Алокатор керованої пам'яті потребує GC. Для
++   memRealloc потрібен також шлях виділення нового блока. Для memFree
++   достатньо пошуку блока та звільнення. Перетворення UTF-8 у UTF-16
++   додається незалежно від цих процедур.
++3. Якщо немає викликів збирача, компілятор вилучає явно позначені ділянки
++   реєстрації кадрів і очищення тимчасових коренів. Він перераховує адреси
++   переходів, викликів і таблиці розгортання стека. Ініціалізація робочих
++   слотів зберігається. За наявності вбудованих модулів із власним
++   вирівнюванням розташування коду зберігається.
++4. Записувач PE будує таблиці імпортів із фактичних посилань, включно з
++   extern та імпортами самих допоміжних процедур. Збіги за бібліотекою
++   й експортом отримують спільний запис. Зберігаються лише потрібні
++   формати виведення й службові слова GC. Основні обробники помилок
++   використовують спільну процедуру друку. Потоки зберігають свій шлях Win32.
++
++## Перевірка
++
++Після збирання компілятора запустіть у корені проєкту з 64-бітного Windows PowerShell 5.1
++
++```powershell
++powershell -NoProfile -ExecutionPolicy Bypass -File tests/NativeLinkSmoke.ps1 -AssemblyPath STL/bin/Debug/STL.exe
++```
++
++Тест компілює і запускає приклади в тимчасовій папці. Він перевіряє виведення,
++код завершення, таблицю імпортів, межі функцій і записи для розгортання стека.
++Для простого виведення числового літерала очікується 1536 байтів за поточного
++вирівнювання файлу. Заголовки, код та дані займають по одному блоку 512 байтів.
++Текстові масиви можуть потребувати алокатора та кодека.
++Зменшення машинного коду не завжди змінює розмір EXE через це вирівнювання.
++
++Цей етап усуває залежності без посилань. Він не доводить недосяжність
++довільних гілок. Виклик, який залишився у машинному коді умовної гілки,
++може зберегти імпорт. Експорти, потрібні вбудованим модулям, зберігаються
++разом з відповідними таблицями адрес.
+diff --git a/tests/NativeLinkSmoke.ps1 b/tests/NativeLinkSmoke.ps1
+new file mode 100644
+index 0000000..ed1240b
+--- /dev/null
++++ b/tests/NativeLinkSmoke.ps1
+@@ -0,0 +1,106 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$asm = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $asm.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-link-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++
++function Read-U32([int]$pos) { [BitConverter]::ToUInt32($image, $pos) }
++function Read-Name([int]$pos) {
++    $end = [Array]::IndexOf($image, [byte]0, $pos)
++    if ($end -le $pos) { throw 'Invalid import name' }
++    [Text.Encoding]::ASCII.GetString($image, $pos, $end - $pos)
++}
++function Test-Image([string]$name, [string]$source, [string]$expected,
++        [string[]]$need, [string[]]$omit, [int]$exitCode=0, [switch]$small) {
++    $path = Join-Path $root ($name + '.exe')
++    Invoke-StlCompile -Method $compile -Source $source -OutputPath $path -BaseDirectory $root
++    [byte[]]$image = [IO.File]::ReadAllBytes($path)
++    $pe = Read-U32 60
++    $opt = $pe + 24
++    $dirs = $opt + 112
++    $text = $opt + 240
++    $data = $text + 40
++    [int]$bias = [int](Read-U32 ($data+20)) - [int](Read-U32 ($data+12))
++    $desc = (Read-U32 ($dirs+8)) + $bias
++    $limit = $desc + (Read-U32 ($dirs+12))
++    $iat = Read-U32 ($dirs+96)
++    $iatEnd = $iat + (Read-U32 ($dirs+100))
++    $names = @()
++    while ($desc + 20 -lt $limit) {
++        $lookup = (Read-U32 $desc) + $bias
++        $dll = Read-Name ((Read-U32 ($desc+12)) + $bias)
++        $first = Read-U32 ($desc+16)
++        if ($first -ne $iat -or ($first % 8)) { throw "$name bad IAT placement" }
++        while ($true) {
++            $entry = [BitConverter]::ToUInt64($image, $lookup)
++            if ($iat -ge $iatEnd -or [BitConverter]::ToUInt64($image, ($iat+$bias)) -ne $entry) {
++                throw "$name invalid IAT for $dll"
++            }
++            $iat += 8
++            $lookup += 8
++            if (!$entry) { break }
++            $names += Read-Name ([int]$entry + $bias + 2)
++        }
++        $desc += 20
++    }
++    if ($iat -ne $iatEnd -or $desc + 20 -ne $limit -or (Read-U32 $desc)) {
++        throw "$name bad import directory"
++    }
++    foreach ($fn in $need) { if ($names -cnotcontains $fn) { throw "$name missing $fn" } }
++    foreach ($fn in $omit) { if ($names -ccontains $fn) { throw "$name retained $fn" } }
++    $pdata = (Read-U32 ($dirs+24)) + $bias
++    $size = Read-U32 ($dirs+28)
++    if (!$size -or ($size % 12)) { throw "$name bad exception table" }
++    $last = Read-U32 ($text+12)
++    $end = $last + (Read-U32 ($text+8))
++    for ($i = 0; $i -lt $size; $i += 12) {
++        $begin = Read-U32 ($pdata+$i)
++        $finish = Read-U32 ($pdata+$i+4)
++        $unwind = (Read-U32 ($pdata+$i+8)) + $bias
++        if ($begin -lt $last -or $finish -le $begin -or $finish -gt $end -or $image[$unwind] -ne 1) {
++            throw "$name invalid unwind record"
++        }
++        $last = $finish
++    }
++    if ($small -and ($image.Length -ne 1536 -or $size -ne 12 -or $names.Count -ne 2)) {
++        throw "$name unexpected size or extra imports/frames"
++    }
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $path
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.RedirectStandardOutput = $true
++    $info.CreateNoWindow = $true
++    $process = [Diagnostics.Process]::Start($info)
++    try {
++        $task = $process.StandardOutput.ReadToEndAsync()
++        if (!$process.WaitForExit(10000)) { $process.Kill(); throw "$name timeout" }
++        $actual = $task.Result.Replace("`r`n","`n")
++        if ($process.ExitCode -ne $exitCode -or $actual -cne $expected) {
++            throw "$name exit $($process.ExitCode), unexpected output [$actual]"
++        }
++    } finally { $process.Dispose() }
++    Write-Host "PASS $name $($image.Length) bytes, $($size/12) frames, $($names -join ', ')"
++}
++
++try {
++    $basic = @('printf','exit')
++    $extra = @('calloc','free','realloc','MultiByteToWideChar','sin','cos','Sleep')
++    Test-Image 'zero' 'write 0' '0' $basic $extra -small
++    Test-Image 'number' 'writeln 42.5' "42.5`n" $basic $extra -small
++    Test-Image 'text' 'write "100% ready"' '100% ready' $basic @('Sleep','sin','cos')
++    Test-Image 'loop' 'i=0 while i<3 { write i i=i+1 }' '012' $basic $extra
++    Test-Image 'calls' 'function twice(x) { return x*2 } write twice(21)' '42' $basic $extra
++    Test-Image 'constants' 'write pi>3 write e>2 write zero' '110' $basic $extra
++    Test-Image 'manual' 'p=memAlloc(8) memStore8(p 7) write memLoad8(p) memFree(p)' '7' @('calloc','free') @('realloc','MultiByteToWideChar')
++    Test-Image 'gc' 'a={uint32 1 2 3} gcCollect() write a[2]' '3' @('calloc','free') @('MultiByteToWideChar')
++    Test-Image 'extern' 'extern("absN" "msvcrt.dll" "abs" "i32" "i32") extern("unused" "kernel32.dll" "Sleep" "void" "u32") write absN(-9)' '9' @('abs','exit','printf') @('Sleep')
++    Test-Image 'wide' 'extern("wideLen" "kernel32.dll" "lstrlenW" "i32" "utf16") write wideLen("hello")' '5' @('MultiByteToWideChar','lstrlenW') @('Sleep')
++    Test-Image 'failure' 'writeln memAlloc(0)' "STL runtime error: memAlloc: zero size`n" $basic @('realloc') 2
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }
+diff --git a/tests/RunNativeValidation.ps1 b/tests/RunNativeValidation.ps1
+index 7169e0b..217e0ea 100644
+--- a/tests/RunNativeValidation.ps1
++++ b/tests/RunNativeValidation.ps1
+@@ -56,4 +56,5 @@ function Invoke-Suite([string]$name,[string]$script,[string]$extra,[ValidateSet(
+ $results = @()
+ try {
++    $results += Invoke-Suite 'native-link' (Join-Path $PSScriptRoot 'NativeLinkSmoke.ps1') ''
+     $results += Invoke-Suite 'native' (Join-Path $PSScriptRoot 'NativeCompilerSmoke.ps1') ''
+     $results += Invoke-Suite 'lambda' (Join-Path $PSScriptRoot 'LambdaSmoke.ps1') ''

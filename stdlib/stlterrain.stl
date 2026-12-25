@@ -1,0 +1,58 @@
+// Separate costs for a package 06 grid. Keep walls in gridSetWall.
+// Pay the entry cost of each visited cell except the starting cell.
+// Reuse the same grid with different cost maps for different units.
+import stl stlgrid
+import stl stlcostroute
+
+// All cells initially cost one. First two slots preserve grid dimensions.
+public function terrainCreate(grid) {
+    stlTerrainNew = stlFillIndex = uint64 0 stlFillIndex < uint64 (int64 len(grid)) stlFillIndex += uint64 1 int64 1
+    stlTerrainNew[0] = grid[0]
+    stlTerrainNew[1] = grid[1]
+    return stlTerrainNew
+}
+
+public function terrainSet(costs cell weight) {
+    stlTerrainId = int64 cell
+    if stlTerrainId < int64 0 || stlTerrainId >= int64 len(costs) - int64 2 { return uint1 0 }
+    if int64 weight < int64 0 { return uint1 0 }
+    costs[int64 2 + stlTerrainId] = int64 weight
+    return uint1 1
+}
+
+public function terrainGet(costs cell) {
+    stlTerrainCell = int64 cell
+    if stlTerrainCell < int64 0 || stlTerrainCell >= int64 len(costs) - int64 2 { return int64 -1 }
+    return costs[int64 2 + stlTerrainCell]
+}
+
+// Internal neighbor step. gridOpen rejects walls and off-grid cells.
+public function terrainVisit(grid costs tree heap parent cell) {
+    if !gridOpen(grid cell) { return uint1 0 }
+    return costRelax(tree heap parent cell terrainGet(costs cell))
+}
+
+// Four directions. No row wrapping. Invalid starts and mismatched maps
+// produce an all-unreachable tree. Run again after a wall or cost change.
+public function terrainDijkstra(grid costs source) {
+    stlTerrainW = grid[0]
+    stlTerrainN = stlTerrainW * grid[1]
+    if costs[0] != grid[0] || costs[1] != grid[1] { return costTree(stlTerrainN int64 -1) }
+    if !gridOpen(grid source) { return costTree(stlTerrainN int64 -1) }
+    stlTerrainTree = costTree(stlTerrainN source)
+    stlTerrainHeap = indexHeapCreate(stlTerrainN)
+    indexHeapOffer(stlTerrainHeap source 0)
+    while indexHeapSize(stlTerrainHeap) > int64 0 {
+        stlTerrainV = indexHeapPop(stlTerrainHeap)
+        stlTerrainX = gridX(grid stlTerrainV)
+        if stlTerrainX > int64 0 {
+            terrainVisit(grid costs stlTerrainTree stlTerrainHeap stlTerrainV stlTerrainV - int64 1)
+        }
+        if stlTerrainX + int64 1 < stlTerrainW {
+            terrainVisit(grid costs stlTerrainTree stlTerrainHeap stlTerrainV stlTerrainV + int64 1)
+        }
+        terrainVisit(grid costs stlTerrainTree stlTerrainHeap stlTerrainV stlTerrainV - stlTerrainW)
+        terrainVisit(grid costs stlTerrainTree stlTerrainHeap stlTerrainV stlTerrainV + stlTerrainW)
+    }
+    return stlTerrainTree
+}

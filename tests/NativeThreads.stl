@@ -41,7 +41,7 @@ writeln threadReady(first)
 writeln threadWait(second 1)
 
 // Run managed allocation / collection while the rootless workers exist.
-arr = newArray(1 2 3)
+arr = { 1 2 3 }
 gcCollect()
 writeln len(arr)
 atomicStore64(p 1)

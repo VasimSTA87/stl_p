@@ -1,0 +1,143 @@
+// Allocate a separate typed row for each iteration.
+public function matFilled(rowCount colCount fillValue) {
+    return stlRow = 0 stlRow < rowCount stlRow++ (stlCol = 0 stlCol < colCount stlCol++ float64 fillValue)
+}
+
+public function matColumnCount(values) {
+    if len(values) == 0 { return 0 }
+    return len(arrGetArray(values 0))
+}
+
+// Dense nonempty float64 arrays.
+// Into functions accept an existing float64 destination, including an input.
+// They return 0 on a dimension mismatch without modifying the destination.
+public function matSameShape(a b) {
+    if len(a) != len(b) { return uint1 0 }
+    if matColumnCount(a) != matColumnCount(b) { return uint1 0 }
+    return uint1 1
+}
+
+public function matIdentity(size) {
+    stlIdMatrix = matFilled(size size float64 0)
+    stlIdI = 0
+    while stlIdI < len(stlIdMatrix) {
+        arrSet(stlIdMatrix stlIdI stlIdI float64 1)
+        stlIdI++
+    }
+    return stlIdMatrix
+}
+
+public function matCopyInto(a dest) {
+    if !matSameShape(a dest) { return uint1 0 }
+    stlCopyR = 0
+    while stlCopyR < len(a) {
+        stlCopyC = 0
+        while stlCopyC < matColumnCount(a) {
+            arrSet(dest stlCopyR stlCopyC arrGet(a stlCopyR stlCopyC))
+            stlCopyC++
+        }
+        stlCopyR++
+    }
+    return uint1 1
+}
+
+public function matCopy(a) {
+    stlCopyNew = matFilled(len(a) matColumnCount(a) float64 0)
+    matCopyInto(a stlCopyNew)
+    return stlCopyNew
+}
+
+public function matTranspose(a) {
+    stlTrans = matFilled(matColumnCount(a) len(a) float64 0)
+    stlTransR = 0
+    while stlTransR < len(a) {
+        stlTransC = 0
+        while stlTransC < matColumnCount(a) {
+            arrSet(stlTrans stlTransC stlTransR arrGet(a stlTransR stlTransC))
+            stlTransC++
+        }
+        stlTransR++
+    }
+    return stlTrans
+}
+
+// dest = a + factor * b
+public function matAddScaledInto(a b factor dest) {
+    if !matSameShape(a b) { return uint1 0 }
+    if !matSameShape(a dest) { return uint1 0 }
+    stlAddR = 0
+    while stlAddR < len(a) {
+        stlAddC = 0
+        while stlAddC < matColumnCount(a) {
+            stlAddValue = arrGet(a stlAddR stlAddC) + float64 factor * arrGet(b stlAddR stlAddC)
+            arrSet(dest stlAddR stlAddC stlAddValue)
+            stlAddC++
+        }
+        stlAddR++
+    }
+    return uint1 1
+}
+
+public function matAddInto(a b dest) {
+    return matAddScaledInto(a b float64 1 dest)
+}
+
+public function matSubInto(a b dest) {
+    return matAddScaledInto(a b float64 -1 dest)
+}
+
+public function matScale(a factor) {
+    stlScaleNew = matFilled(len(a) matColumnCount(a) float64 0)
+    matAddScaledInto(stlScaleNew a factor stlScaleNew)
+    return stlScaleNew
+}
+
+// Transpose once to read both operands row by row. A temporary result
+// permits matMulInto(a a a) without overwriting unread elements.
+public function matMulInto(a b dest) {
+    stlMulM = len(a)
+    stlMulN = matColumnCount(b)
+    stlMulK = matColumnCount(a)
+    if stlMulK != len(b) { return uint1 0 }
+    if len(dest) != stlMulM || matColumnCount(dest) != stlMulN { return uint1 0 }
+    stlMulBT = matTranspose(b)
+    stlMulTmp = matFilled(stlMulM stlMulN float64 0)
+    stlMulI = 0
+    while stlMulI < stlMulM {
+        stlMulJ = 0
+        while stlMulJ < stlMulN {
+            stlMulSum = float64 0
+            stlMulP = 0
+            while stlMulP < stlMulK {
+                stlMulSum += arrGet(a stlMulI stlMulP) * arrGet(stlMulBT stlMulJ stlMulP)
+                stlMulP++
+            }
+            arrSet(stlMulTmp stlMulI stlMulJ stlMulSum)
+            stlMulJ++
+        }
+        stlMulI++
+    }
+    return matCopyInto(stlMulTmp dest)
+}
+
+public function matVecInto(a vector dest) {
+    if matColumnCount(a) != len(vector) || len(a) != len(dest) { return uint1 0 }
+    stlMVTemp = stlFillIndex = uint64 0 stlFillIndex < uint64 (len(dest)) stlFillIndex += uint64 1 float64 0
+    stlMVR = 0
+    while stlMVR < len(dest) {
+        stlMVSum = float64 0
+        stlMVC = 0
+        while stlMVC < len(vector) {
+            stlMVSum += arrGet(a stlMVR stlMVC) * vector[stlMVC]
+            stlMVC++
+        }
+        stlMVTemp[stlMVR] = stlMVSum
+        stlMVR++
+    }
+    stlMVI = 0
+    while stlMVI < len(dest) {
+        dest[stlMVI] = stlMVTemp[stlMVI]
+        stlMVI++
+    }
+    return uint1 1
+}

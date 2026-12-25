@@ -1,0 +1,82 @@
+// Run alongside the modules from packages 01 and 04.
+// Expected output is PASS STL numeric library.
+import stl stlrandom
+import stl stlstatistics
+import stl stlgeometry
+
+function testRandomStreams() {
+    stlTestStream = randomCreate(1)
+    if randomNext(stlTestStream) != uint32 270369 { return 1 }
+    if randomNext(stlTestStream) != uint32 67634689 { return 2 }
+    if randomNext(stlTestStream) != uint32 2647435461 { return 3 }
+    stlTestSnapshot = randomClone(stlTestStream)
+    if randomBelow(stlTestStream 0) != int64 -1 { return 4 }
+    if randomNext(stlTestStream) != randomNext(stlTestSnapshot) { return 5 }
+    if randomNext(randomCreate(0)) != uint32 270369 { return 6 }
+    if randomInt(stlTestStream 7 7) != int64 7 { return 7 }
+    stlTestDrawIndex = 0
+    while stlTestDrawIndex < 100 {
+        stlTestDraw = randomInt(stlTestStream 9 int32 -5)
+        if stlTestDraw < int64 -5 { return 8 }
+        if stlTestDraw > int64 9 { return 9 }
+        stlTestFraction = randomUnit(stlTestStream)
+        if stlTestFraction < float64 0 { return 10 }
+        if stlTestFraction >= float64 1 { return 11 }
+        stlTestDrawIndex++
+    }
+    stlTestDeck = { uint8 1 2 3 4 5 }
+    randomShuffle(stlTestDeck stlTestStream)
+    collectionsSort(stlTestDeck)
+    stlTestCard = 0
+    while stlTestCard < 5 {
+        if stlTestDeck[stlTestCard] != uint8 (stlTestCard + 1) { return 12 }
+        stlTestCard++
+    }
+    return 0
+}
+
+function testStatsValues() {
+    stlTestValues = { 5 1 4 2 3 }
+    if statsMean(stlTestValues) != float64 3 { return 20 }
+    if statsMedian(stlTestValues) != float64 3 { return 21 }
+    if stlTestValues[0] != 5 { return 22 }
+    if statsRange(stlTestValues) != float64 4 { return 23 }
+    if mathAbs(statsVariance(stlTestValues) - float64 2) > float64 0.000001 { return 24 }
+    if mathAbs(statsSampleVariance(stlTestValues) - float64 2.5) > float64 0.000001 { return 25 }
+    stlTestEven = { int16 2 4 6 8 }
+    if statsMedianSorted(stlTestEven) != float64 5 { return 26 }
+    if statsQuantileSorted(stlTestEven 0.25) != float64 3.5 { return 27 }
+    if statsQuantile(stlTestEven 2) != float64 8 { return 28 }
+    if statsMedian({}) != float64 0 { return 29 }
+    if mathAbs(statsStdDev({ 2 4 4 4 5 5 7 9 }) - float64 2) > float64 0.000001 { return 30 }
+    if statsSampleStdDev({ 1 2 3 }) != float64 1 { return 31 }
+    return 0
+}
+
+function testGeoValues() {
+    if geoDistance(1 2 4 6) != float64 5 { return 40 }
+    if geoDistanceSquared(1 2 4 6) != float64 25 { return 41 }
+    if geoTriangleArea(0 0 4 0 0 3) != float64 6 { return 42 }
+    if geoSignedArea(0 0 0 3 4 0) != float64 -6 { return 43 }
+    if !geoPointInRect(2 2 2 2 0 0) { return 44 }
+    if !geoRectsOverlap(0 0 2 2 2 2 4 4) { return 45 }
+    if geoRectsOverlap(0 0 2 2 3 3 4 4) { return 46 }
+    if !geoCirclesOverlap(0 0 2 5 0 3) { return 47 }
+    if geoPointInCircle(0 0 0 0 int32 -1) { return 48 }
+    if !geoCircleRect(3 1 1 0 0 2 2) { return 49 }
+    if geoDistanceToSegment(2 3 0 0 4 0) != float64 3 { return 50 }
+    if geoDistanceToSegment(3 4 0 0 0 0) != float64 5 { return 51 }
+    if geoSegmentParameter(8 1 0 0 4 0) != float64 1 { return 52 }
+    return 0
+}
+
+stlRandomStatus = testRandomStreams()
+stlStatsStatus = testStatsValues()
+stlGeoStatus = testGeoValues()
+if stlRandomStatus + stlStatsStatus + stlGeoStatus == 0 {
+    writeln "PASS STL numeric library"
+} else {
+    writeln stlRandomStatus
+    writeln stlStatsStatus
+    writeln stlGeoStatus
+}

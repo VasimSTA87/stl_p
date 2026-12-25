@@ -1,0 +1,114 @@
+// Sparse directed multigraph. Layout: n, used arcs, capacity, n heads,
+// then (destination, next slot) pairs. Zero ends each linked list.
+// Parallel arcs and self-loops are allowed. Newest arcs are visited first.
+import stl stlroute
+
+public function graphCreate(vertices capacity) {
+    stlGraphN = int64 vertices
+    stlGraphCap = int64 capacity
+    if stlGraphN < int64 0 { stlGraphN = int64 0 }
+    if stlGraphCap < int64 0 { stlGraphCap = int64 0 }
+    stlGraphSlots = int64 3 + stlGraphN + stlGraphCap * int64 2
+    stlGraphNew = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlGraphSlots) stlFillIndex += uint64 1 int64 0
+    stlGraphNew[0] = stlGraphN
+    stlGraphNew[2] = stlGraphCap
+    return stlGraphNew
+}
+
+public function graphVertexCount(graph) {
+    return graph[0]
+}
+
+public function graphArcCount(graph) {
+    return graph[1]
+}
+
+public function graphValid(graph vertex) {
+    stlValidV = int64 vertex
+    if stlValidV < int64 0 || stlValidV >= graph[0] { return uint1 0 }
+    return uint1 1
+}
+
+public function graphAddArc(graph origin target) {
+    if !graphValid(graph origin) { return uint1 0 }
+    if !graphValid(graph target) { return uint1 0 }
+    if graph[1] >= graph[2] { return uint1 0 }
+    stlArcHead = int64 3 + int64 origin
+    stlArcSlot = int64 3 + graph[0] + graph[1] * int64 2
+    graph[stlArcSlot] = int64 target
+    graph[stlArcSlot + int64 1] = graph[stlArcHead]
+    graph[stlArcHead] = stlArcSlot
+    graph[1] = graph[1] + int64 1
+    return uint1 1
+}
+
+// An undirected link reserves two arcs, even for a self-loop.
+// Failure leaves both adjacency lists unchanged.
+public function graphAddLink(graph a b) {
+    if graph[2] - graph[1] < int64 2 { return uint1 0 }
+    if !graphAddArc(graph a b) { return uint1 0 }
+    return graphAddArc(graph b a)
+}
+
+public function graphHasArc(graph origin target) {
+    if !graphValid(graph origin) { return uint1 0 }
+    stlHasSlot = graph[int64 3 + int64 origin]
+    while stlHasSlot != int64 0 {
+        if graph[stlHasSlot] == int64 target { return uint1 1 }
+        stlHasSlot = graph[stlHasSlot + int64 1]
+    }
+    return uint1 0
+}
+
+// O(vertices + arcs). An invalid source produces an all-unreachable tree.
+public function graphBfs(graph source) {
+    stlBfsTree = routeTree(graph[0])
+    stlBfsQueue = dequeCreate(graph[0])
+    routeVisit(stlBfsTree stlBfsQueue source source)
+    while dequeSize(stlBfsQueue) > int64 0 {
+        stlBfsV = dequePopFront(stlBfsQueue)
+        stlBfsArc = graph[int64 3 + stlBfsV]
+        while stlBfsArc != int64 0 {
+            routeVisit(stlBfsTree stlBfsQueue graph[stlBfsArc] stlBfsV)
+            stlBfsArc = graph[stlBfsArc + int64 1]
+        }
+    }
+    return stlBfsTree
+}
+
+// Kahn's algorithm. Slot 0 holds the count or -1 for a cycle.
+// Only read slots 1..count when count is nonnegative.
+public function graphTopological(graph) {
+    stlTopoN = graph[0]
+    stlTopoOrder = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlTopoN + int64 1) stlFillIndex += uint64 1 int64 0
+    stlTopoDegree = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlTopoN + int64 1) stlFillIndex += uint64 1 int64 0
+    stlTopoQueue = dequeCreate(stlTopoN)
+    stlTopoSlot = int64 3 + stlTopoN
+    stlTopoEnd = stlTopoSlot + graph[1] * int64 2
+    while stlTopoSlot < stlTopoEnd {
+        stlTopoDest = graph[stlTopoSlot]
+        stlTopoDegree[stlTopoDest] = stlTopoDegree[stlTopoDest] + int64 1
+        stlTopoSlot += int64 2
+    }
+    stlTopoI = int64 0
+    while stlTopoI < stlTopoN {
+        if stlTopoDegree[stlTopoI] == int64 0 { dequePushBack(stlTopoQueue stlTopoI) }
+        stlTopoI += int64 1
+    }
+    stlTopoCount = int64 0
+    while dequeSize(stlTopoQueue) > int64 0 {
+        stlTopoV = dequePopFront(stlTopoQueue)
+        stlTopoCount += int64 1
+        stlTopoOrder[stlTopoCount] = stlTopoV
+        stlTopoArc = graph[int64 3 + stlTopoV]
+        while stlTopoArc != int64 0 {
+            stlTopoChild = graph[stlTopoArc]
+            stlTopoDegree[stlTopoChild] = stlTopoDegree[stlTopoChild] - int64 1
+            if stlTopoDegree[stlTopoChild] == int64 0 { dequePushBack(stlTopoQueue stlTopoChild) }
+            stlTopoArc = graph[stlTopoArc + int64 1]
+        }
+    }
+    if stlTopoCount != stlTopoN { stlTopoCount = int64 -1 }
+    stlTopoOrder[0] = stlTopoCount
+    return stlTopoOrder
+}

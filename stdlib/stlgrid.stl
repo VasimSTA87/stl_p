@@ -1,0 +1,84 @@
+// Rectangular maze. Header: width and height. Remaining entries are walls.
+// Coordinates are zero-based. Cell ID = y * width + x. Invalid IDs are -1.
+// Use routePath(gridBfs(grid start) goal) to obtain the shortest route.
+import stl stlroute
+
+public function gridCreate(width height) {
+    stlGridW = int64 width
+    stlGridH = int64 height
+    if stlGridW <= int64 0 || stlGridH <= int64 0 {
+        stlGridW = int64 0
+        stlGridH = int64 0
+    }
+    stlGridData = stlFillIndex = uint64 0 stlFillIndex < uint64 (int64 2 + stlGridW * stlGridH) stlFillIndex += uint64 1 int64 0
+    stlGridData[0] = stlGridW
+    stlGridData[1] = stlGridH
+    return stlGridData
+}
+
+public function gridId(grid x y) {
+    if int64 x < int64 0 || int64 x >= grid[0] { return int64 -1 }
+    if int64 y < int64 0 || int64 y >= grid[1] { return int64 -1 }
+    return int64 y * grid[0] + int64 x
+}
+
+public function gridY(grid cell) {
+    if int64 cell < int64 0 || int64 cell >= grid[0] * grid[1] { return int64 -1 }
+    return int64 cell / grid[0]
+}
+
+public function gridX(grid cell) {
+    stlGridRow = gridY(grid cell)
+    if stlGridRow < int64 0 { return int64 -1 }
+    return int64 cell - stlGridRow * grid[0]
+}
+
+// Nonzero marks a wall, zero opens a passage. Outside cells are blocked.
+public function gridSetWall(grid cell blocked) {
+    if int64 cell < int64 0 || int64 cell >= grid[0] * grid[1] { return uint1 0 }
+    stlWallSlot = int64 cell + int64 2
+    if int64 blocked == int64 0 {
+        grid[stlWallSlot] = int64 0
+    } else {
+        grid[stlWallSlot] = int64 1
+    }
+    return uint1 1
+}
+
+public function gridOpen(grid cell) {
+    if int64 cell < int64 0 || int64 cell >= grid[0] * grid[1] { return uint1 0 }
+    if grid[int64 cell + int64 2] != int64 0 { return uint1 0 }
+    return uint1 1
+}
+
+// Four equal-cost directions, in order: left, right, up, down.
+// One traversal serves any number of goals. Rebuild after changing walls.
+public function gridBfs(grid source) {
+    stlMazeW = grid[0]
+    stlMazeN = stlMazeW * grid[1]
+    stlMazeTree = routeTree(stlMazeN)
+    if !gridOpen(grid source) { return stlMazeTree }
+    stlMazeQueue = dequeCreate(stlMazeN)
+    routeVisit(stlMazeTree stlMazeQueue source source)
+    while dequeSize(stlMazeQueue) > int64 0 {
+        stlMazeV = dequePopFront(stlMazeQueue)
+        stlMazeX = gridX(grid stlMazeV)
+        if stlMazeX > int64 0 {
+            if gridOpen(grid stlMazeV - int64 1) {
+                routeVisit(stlMazeTree stlMazeQueue stlMazeV - int64 1 stlMazeV)
+            }
+        }
+        if stlMazeX + int64 1 < stlMazeW {
+            if gridOpen(grid stlMazeV + int64 1) {
+                routeVisit(stlMazeTree stlMazeQueue stlMazeV + int64 1 stlMazeV)
+            }
+        }
+        if gridOpen(grid stlMazeV - stlMazeW) {
+            routeVisit(stlMazeTree stlMazeQueue stlMazeV - stlMazeW stlMazeV)
+        }
+        if gridOpen(grid stlMazeV + stlMazeW) {
+            routeVisit(stlMazeTree stlMazeQueue stlMazeV + stlMazeW stlMazeV)
+        }
+    }
+    return stlMazeTree
+}

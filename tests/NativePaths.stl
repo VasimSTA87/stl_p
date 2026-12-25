@@ -1,0 +1,41 @@
+folder = "__ROOT__/Тека 39"
+original = "__ROOT__/Тека 39/дані.txt"
+duplicate = "__ROOT__/Тека 39/копія.txt"
+renamed = "__ROOT__/Тека 39/нова назва.txt"
+
+writeln fsError()
+writeln existsPath(folder)
+writeln fsError() > 0
+writeln createDir(folder)
+writeln fsError()
+writeln createDir(folder)
+writeln fsError() == 183
+writeln fsError() == 183
+writeln existsDir(folder)
+writeln pathKind(folder)
+writeln existsFile(folder)
+writeln pathAttributes(folder) > 0
+writeln pathReparse(folder)
+writeln tryCopyFile("__ROOT__/seed.txt" original)
+writeln pathKind(original)
+writeln existsDir(original)
+writeln existsPath(original)
+writeln pathHidden(original)
+writeln pathReadOnly(original)
+writeln tryCopyFile(original duplicate)
+writeln tryCopyFile("__ROOT__/other.txt" duplicate)
+writeln fsError() > 0
+writeln tryMovePath(original duplicate)
+writeln existsFile(original)
+writeln removeDir(folder)
+writeln fsError() > 0
+writeln tryMovePath(duplicate renamed)
+writeln fsError()
+writeln pathKind(duplicate)
+writeln tryDeleteFile(original)
+writeln tryDeleteFile(original)
+writeln fsError() > 0
+writeln tryMovePath(renamed "__ROOT__/saved.txt")
+writeln removeDir(folder)
+writeln existsDir(folder)
+writeln fsError() > 0

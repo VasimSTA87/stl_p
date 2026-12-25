@@ -19,8 +19,8 @@ free_slot:
 /* Private RCX=token; RAX=slot or zero. */
 lookup:
     mov rax,rcx
-    shr rax,61
-    cmp eax,6
+    shr rax,60
+    cmp eax,12
     jne 2f
     lea rax,[rip+table]
     mov edx,64
@@ -40,7 +40,7 @@ publish:
     mov [rcx+8],rax
     mov rax,[rip+sequence]
     inc rax
-    mov r10,0x1fffffffffffffff
+    mov r10,0x0fffffffffffffff
     cmp rax,r10
     ja open_fail
     mov [rip+sequence],rax
@@ -72,7 +72,7 @@ mirror_open:
     mov r8d,6
     xor r9d,r9d
     mov qword ptr [rsp+32],0
-    mov qword ptr [rsp+40],0x80
+    mov qword ptr [rsp+40],0x81
     call fake_open
     jmp publish
 

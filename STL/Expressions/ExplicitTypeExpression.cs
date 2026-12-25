@@ -13,7 +13,15 @@ namespace STL.Expressions
         private readonly string literal;
         private readonly bool hexadecimal;
         private readonly bool negative;
-        internal bool NativeHasLiteral { get { return literal != null; } }
+        private readonly SizedNumber folded;
+
+        internal ExplicitTypeExpression(SizedNumber value)
+        {
+            TypeName = value.Kind;
+            folded = value;
+        }
+
+        internal bool NativeHasLiteral { get { return folded != null || literal != null; } }
         internal Expression NativeOperand { get { return operand; } }
 
         internal ExplicitTypeExpression(string typeName, Expression operand)
@@ -32,6 +40,7 @@ namespace STL.Expressions
 
         public Value Eval()
         {
+            if (folded != null) return folded;
             if (literal != null) return SizedTypes.FromLiteral(TypeName, literal, hexadecimal, negative);
             return SizedTypes.ConvertValue(TypeName, operand.Eval(), true);
         }
@@ -118,6 +127,11 @@ namespace STL.LIb
             while (i < kind.Length && !char.IsDigit(kind[i])) i++;
             return int.Parse(kind.Substring(i), Invariant);
         }
+        internal static int ByteWidth(string kind)
+        {
+            return (Bits(kind) + 7) / 8;
+        }
+
         private static decimal Pow2(int bits)
         {
             decimal result = 1;
@@ -228,8 +242,12 @@ namespace STL.LIb
         internal static bool AllowsTypeChange(STL.Expressions.Expression expression)
         {
             var literal = expression as STL.Expressions.ValueExpression;
+            var call = expression as STL.Expressions.FunctionalExpression;
             return expression is STL.Expressions.ExplicitTypeExpression ||
-                (literal != null && literal.NativeValue is StringValue);
+                (literal != null && literal.NativeValue is StringValue) ||
+                (call != null && (call.NativeName == "$textView" || call.NativeName == "$textEncode" || call.NativeName == "encode" || call.NativeName == "textBytes" ||
+                    (call.NativeName == STL.Expressions.FunctionalExpression.ArrayLiteral &&
+                     call.LiteralRank > 0)));
         }
         internal static Value Assign(string name, Value previous, Value next, bool explicitChange)
         {

@@ -1,0 +1,67 @@
+// Interpreter or Native x64. Expected output is PASS STL codecs
+import stl stlencoding
+import stl stlhash
+
+function codecCheckText() {
+    codecPacked = { uint8 0 15 128 255 }
+    if encodingHex(codecPacked) != "000F80FF" { return 1 }
+    if encodingHex(encodingFromHex("000f80Ff")) != "000F80FF" { return 2 }
+    if encodingIsHex("F") { return 3 }
+    if encodingIsHex("0G") { return 4 }
+    if len(encodingFromHex("0G")) != 0 { return 5 }
+    if encodingBase64(encodingFromHex("66")) != "Zg==" { return 6 }
+    if encodingBase64(encodingFromHex("666F")) != "Zm8=" { return 7 }
+    if encodingBase64(encodingFromHex("666F6F")) != "Zm9v" { return 8 }
+    if encodingBase64(codecPacked) != "AA+A/w==" { return 9 }
+    if encodingBase64({}) != "" { return 10 }
+    return 0
+}
+
+function codecCheckUnicode() {
+    codecKyiv = encodingFromHex("D09AD0B8D197D0B2")
+    if encodingUtf8Decode(codecKyiv) != "Київ" { return 11 }
+    if encodingUtf8Count(codecKyiv) != 4 { return 12 }
+    codecFace = encodingFromHex("F09F9880")
+    if encodingUtf8Count(codecFace) != 1 { return 13 }
+    if encodingUtf8Scalar(codecFace 0) != 128512 { return 14 }
+    if len(encodingUtf8Decode(codecFace)) != 2 { return 15 }
+    if encodingUtf8Count(encodingFromHex("C080")) != -1 { return 16 }
+    if encodingUtf8Count(encodingFromHex("EDA080")) != -1 { return 17 }
+    if encodingUtf8Count(encodingFromHex("F4908080")) != -1 { return 18 }
+    if encodingUtf8Count(encodingFromHex("E282")) != -1 { return 19 }
+    if encodingUtf8Count(encodingFromHex("E220AC")) != -1 { return 20 }
+    if encodingUtf8Decode(encodingFromHex("410042")) != "" { return 21 }
+    if encodingUtf8Decode(encodingFromHex("41E282AC")) != "A€" { return 22 }
+    if encodingUtf8Count(encodingFromHex("00")) != 1 { return 23 }
+    codecPoints = { uint32 65 1031 8364 128512 }
+    if encodingHex(encodingUtf8FromScalars(codecPoints)) != "41D087E282ACF09F9880" { return 32 }
+    if len(encodingUtf8FromScalars({ 65 55296 })) != 0 { return 33 }
+    return 0
+}
+
+function codecCheckHash() {
+    codecData = encodingFromHex("313233343536373839")
+    codecLeft = { uint8 49 50 51 52 }
+    codecRight = { uint8 53 54 55 56 57 }
+    codecEmpty = {}
+    if hashCrc32(codecData) != uint32 #CBF43926 { return 24 }
+    if hashAdler32(codecData) != uint32 #091E01DE { return 25 }
+    if hashFnv1a32(codecData) != uint32 #BB86B11C { return 26 }
+    if hashCrc32Update(codecRight hashCrc32(codecLeft)) != hashCrc32(codecData) { return 27 }
+    if hashFnv1a32Update(codecRight hashFnv1a32(codecLeft)) != hashFnv1a32(codecData) { return 28 }
+    if hashCrc32(codecEmpty) != uint32 0 { return 29 }
+    if hashAdler32(codecEmpty) != uint32 1 { return 30 }
+    if hashFnv1a32(codecEmpty) != uint32 #811C9DC5 { return 31 }
+    return 0
+}
+
+codecTextStatus = codecCheckText()
+codecUnicodeStatus = codecCheckUnicode()
+codecHashStatus = codecCheckHash()
+if codecTextStatus + codecUnicodeStatus + codecHashStatus == 0 {
+    writeln "PASS STL codecs"
+} else {
+    writeln codecTextStatus
+    writeln codecUnicodeStatus
+    writeln codecHashStatus
+}

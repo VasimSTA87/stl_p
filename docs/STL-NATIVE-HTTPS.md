@@ -3,7 +3,8 @@
 The Windows x64 native backend provides blocking HTTPS requests using the
 system WinHTTP library. There is no additional runtime DLL to distribute.
 The interpreter and restricted native worker/callback expressions do
-not implement this API. It is not a general raw TLS or DTLS socket API.
+not implement this API. It is not a general raw TLS or DTLS socket API. Patch 27 adds a separate
+raw TLS client (STL-NATIVE-TLS.md).
 
 ## Functions
 
@@ -108,8 +109,10 @@ The caller owns and frees every buffer.
 
 Each of 32 request slots holds a session, connection and request
 handle. The main/owner thread alone can use the API. Tokens have high
-three bits 111 and a monotonically increasing low-61-bit sequence.
-TCP/UDP tokens now use high three bits 110; synchronization tokens
+four bits 1110 and a monotonically increasing low-60-bit sequence
+(since patch 27; raw TLS tokens use 1111).
+Since patch 28, synchronous TCP/UDP tokens use high four bits 1100;
+IOCP sockets use 11010 and operations 11011. Synchronization tokens
 still use high two bits 10 and thread tokens have their high bit clear.
 Tokens are process-local and not raw OS handles. A stale or cross-API
 token is rejected. Partial opens clean up their handles and preserve

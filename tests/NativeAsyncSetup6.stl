@@ -1,0 +1,31 @@
+// Resolver -> ephemeral TCP listener -> ConnectEx/AcceptEx on ::1.
+ep = memAlloc(24)
+dns = netAsyncResolve6("::1")
+writeln dns != uint64 0
+writeln netAsyncWait(5000) == dns
+writeln netAsyncStatus(dns)
+writeln netAsyncAddress6(dns ep)
+writeln ipv6Text(ep)
+writeln memLoad16(memSlice(ep 16 2))
+writeln netAsyncRelease(dns)
+listener = netAsyncListen6(ep 4)
+writeln listener != uint64 0
+port = netAsyncPort(listener)
+writeln port > int64 0
+writeln ipv6Endpoint("::1" port 0 ep)
+a = netAsyncAccept(listener)
+c = netAsyncConnect6(ep)
+memFree(ep)
+writeln a != uint64 0 && c != uint64 0
+writeln netAsyncWait(5000) != uint64 0
+writeln netAsyncWait(5000) != uint64 0
+writeln netAsyncStatus(a)
+writeln netAsyncStatus(c)
+x = netAsyncTake(a)
+y = netAsyncTake(c)
+writeln x != uint64 0 && y != uint64 0
+writeln netAsyncRelease(a)
+writeln netAsyncRelease(c)
+writeln netAsyncCloseAll()
+writeln netAsyncOpCount()
+writeln memLiveCount()

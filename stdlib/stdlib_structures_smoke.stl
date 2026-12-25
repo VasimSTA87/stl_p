@@ -1,0 +1,91 @@
+// Expected output: PASS STL structures. Requires package 02.
+import stl stldeque
+import stl stlminheap
+import stl stlbitset
+
+function checkDeque() {
+    stlQ = dequeCreate(3)
+    if dequePushBack(dequeCreate(0) 1) { return 1 }
+    if !dequePushBack(stlQ 10) { return 2 }
+    dequePushBack(stlQ 20)
+    dequePushBack(stlQ 30)
+    if dequePushFront(stlQ 40) { return 3 }
+    if dequePopFront(stlQ) != int64 10 { return 4 }
+    dequePushBack(stlQ 40)
+    if dequeAt(stlQ 2) != int64 40 { return 5 }
+    if dequePopBack(stlQ) != int64 40 { return 6 }
+    dequePushFront(stlQ int64 -3)
+    if dequeFront(stlQ) != int64 -3 { return 7 }
+    if dequeBack(stlQ) != int64 30 { return 8 }
+    dequeClear(stlQ)
+    if dequeSize(stlQ) != int64 0 { return 9 }
+    dequePushFront(stlQ int64 9007199254740993)
+    if dequePopBack(stlQ) != int64 9007199254740993 { return 10 }
+    if dequePopFront(stlQ) != int64 0 { return 11 }
+    return 0
+}
+
+function checkMinHeap() {
+    stlH = minHeapCreate(6)
+    minHeapPush(stlH 7)
+    minHeapPush(stlH 3)
+    minHeapPush(stlH int64 -2)
+    minHeapPush(stlH 0)
+    minHeapPush(stlH 3)
+    minHeapPush(stlH 1)
+    if minHeapPush(stlH 9) { return 20 }
+    if minHeapPeek(stlH) != int64 -2 { return 21 }
+    if minHeapPop(stlH) != int64 -2 { return 22 }
+    if minHeapPop(stlH) != int64 0 { return 23 }
+    if minHeapPop(stlH) != int64 1 { return 24 }
+    if minHeapPop(stlH) != int64 3 { return 25 }
+    if minHeapPop(stlH) != int64 3 { return 26 }
+    if minHeapPop(stlH) != int64 7 { return 27 }
+    if minHeapSize(stlH) != int64 0 { return 28 }
+    if minHeapPop(stlH) != int64 0 { return 29 }
+    minHeapPush(stlH 42)
+    minHeapClear(stlH)
+    if minHeapSize(stlH) != int64 0 { return 30 }
+    return 0
+}
+
+function checkBitSet() {
+    stlA = bitSetCreate(65)
+    stlB = bitSetCreate(65)
+    bitSetAdd(stlA 0)
+    bitSetAdd(stlA 63)
+    bitSetAdd(stlA 64)
+    if bitSetAdd(stlA 65) { return 40 }
+    if bitSetRemove(stlA int64 -1) { return 41 }
+    if bitSetCount(stlA) != uint64 3 { return 42 }
+    bitSetAdd(stlB 63)
+    bitSetAdd(stlB 12)
+    if bitSetUnion(stlA bitSetCreate(64)) { return 43 }
+    bitSetUnion(stlA stlB)
+    if bitSetCount(stlA) != uint64 4 { return 44 }
+    bitSetSubtract(stlA stlB)
+    if bitSetHas(stlA 63) { return 45 }
+    if !bitSetHas(stlA 64) { return 46 }
+    bitSetToggle(stlA 12)
+    bitSetIntersect(stlA stlB)
+    if bitSetCount(stlA) != uint64 1 { return 47 }
+    bitSetXor(stlA stlB)
+    if !bitSetHas(stlA 63) { return 48 }
+    bitSetRemove(stlA 63)
+    if bitSetCount(stlA) != uint64 0 { return 49 }
+    bitSetClear(stlB)
+    if bitSetCount(stlB) != uint64 0 { return 50 }
+    if bitSetHas(bitSetCreate(0) 0) { return 51 }
+    return 0
+}
+
+stlQStatus = checkDeque()
+stlHStatus = checkMinHeap()
+stlBStatus = checkBitSet()
+if stlQStatus + stlHStatus + stlBStatus == 0 {
+    writeln "PASS STL structures"
+} else {
+    writeln stlQStatus
+    writeln stlHStatus
+    writeln stlBStatus
+}

@@ -1,0 +1,44 @@
+// Native x64 only. Expected output is PASS STL memory
+import stl stlmemory
+import stl stlhash
+import stl stlhashx64
+
+function memoryCheckFields(block) {
+    memoryWrite16LE(block 1 uint16 #CAFE)
+    if memoryRead16BE(block 1) != uint16 #FECA { return 1 }
+    memoryWrite16BE(block 1 uint16 #1234)
+    if memoryRead16LE(block 1) != uint16 #3412 { return 2 }
+    memoryWrite32LE(block 3 uint32 #12345678)
+    if memoryRead32BE(block 3) != uint32 #78563412 { return 3 }
+    memoryWrite32BE(block 3 uint32 #ABCDEF01)
+    if memoryRead32LE(block 3) != uint32 #01EFCDAB { return 4 }
+    memoryWrite64BE(block 7 uint64 #FEDCBA9876543210)
+    if memoryRead64LE(block 7) != uint64 #1032547698BADCFE { return 5 }
+    memoryWrite64LE(block 7 uint64 #0123456789ABCDEF)
+    if memoryRead64BE(block 7) != uint64 #EFCDAB8967452301 { return 6 }
+    return 0
+}
+
+memoryBefore = memLiveCount()
+memoryBlock = memAlloc(16)
+memoryFailures = memoryCheckFields(memoryBlock)
+memoryBlock = memoryResizeZeroed(memoryBlock 32)
+if !memoryAllZero(memoryBlock + uint64 16 16) { memoryFailures++ }
+if memoryRead64LE(memoryBlock 7) != uint64 #0123456789ABCDEF { memoryFailures++ }
+memoryMove(memoryBlock + uint64 8 memoryBlock + uint64 7 8)
+if memoryRead64LE(memoryBlock 8) != uint64 #0123456789ABCDEF { memoryFailures++ }
+memoryZero(memoryBlock 16)
+if !memoryEqual(memoryBlock memoryBlock + uint64 16 16) { memoryFailures++ }
+memoryBlock = memoryResizeZeroed(memoryBlock 8)
+if memSize(memoryBlock) != uint64 8 { memoryFailures++ }
+memFree(memoryBlock)
+if memLiveCount() != memoryBefore { memoryFailures++ }
+memoryBytes = { uint8 0 1 127 128 255 }
+if hashX64Fnv1a32(memoryBytes) != hashFnv1a32(memoryBytes) { memoryFailures++ }
+if hashX64Fnv1a32({}) != uint32 #811C9DC5 { memoryFailures++ }
+if memoryFailures == 0 {
+    writeln "PASS STL memory"
+} else {
+    writeln "FAIL STL memory"
+    writeln memoryFailures
+}

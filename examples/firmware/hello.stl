@@ -1,0 +1,5 @@
+writeln "STL / UEFI x64"
+:rax = 6
+:rax * 7
+write "6 * 7 = "
+writeln :rax

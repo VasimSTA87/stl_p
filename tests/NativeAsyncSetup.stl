@@ -1,0 +1,47 @@
+// One queue for resolver, connection setup and binary transfer.
+dns = netAsyncResolve4("127.0.0.1")
+writeln dns != uint64 0
+writeln netAsyncWait(5000) == dns
+writeln netAsyncKind(dns)
+writeln netAsyncStatus(dns)
+ip = netAsyncAddress4(dns)
+writeln ip
+writeln netAsyncRelease(dns)
+
+listener = netAsyncListen4(ip 0 4)
+writeln listener != uint64 0
+port = netAsyncPort(listener)
+writeln port > int64 0
+incoming = netAsyncAccept(listener)
+outgoing = netAsyncConnect4(ip port)
+writeln incoming != uint64 0 && outgoing != uint64 0
+writeln netAsyncWait(5000) != uint64 0
+writeln netAsyncWait(5000) != uint64 0
+writeln netAsyncStatus(incoming)
+writeln netAsyncStatus(outgoing)
+writeln netAsyncKind(incoming)
+writeln netAsyncKind(outgoing)
+server = netAsyncTake(incoming)
+client = netAsyncTake(outgoing)
+writeln server != uint64 0 && client != uint64 0
+writeln netAsyncTake(incoming)
+writeln netAsyncRelease(incoming)
+writeln netAsyncRelease(outgoing)
+writeln netAsyncClose(listener)
+
+r = netAsyncRecv(server 1)
+p = memAlloc(1)
+memStore8(p uint8 42)
+s = netAsyncSend(client p 1)
+memStore8(p uint8 0)
+writeln netAsyncWait(5000) != uint64 0
+writeln netAsyncWait(5000) != uint64 0
+writeln netAsyncCopy(r p 1)
+writeln memLoad8(p)
+memFree(p)
+writeln netAsyncRelease(r)
+writeln netAsyncRelease(s)
+writeln netAsyncCloseAll()
+writeln netAsyncPending()
+writeln netAsyncOpCount()
+writeln memLiveCount()

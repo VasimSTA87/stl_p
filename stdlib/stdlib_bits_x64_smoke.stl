@@ -1,0 +1,47 @@
+// Native x64 only. Compare register implementations with portable STL.
+// Expected output: PASS STL x64 bit library
+import stl stlbits
+import stl stlbitsx64
+
+function bitX64Check(ok message) {
+    if ok { return 0 }
+    writeln "FAIL " + message
+    return 1
+}
+
+function bitX64WrappingTest() {
+    stlBitX64WrapFailures = 0
+    stlBitX64WrapFailures += bitX64Check(bitsX64WrappingAdd(uint64 #FFFFFFFFFFFFFFFF 1) == uint64 0 "add wrap")
+    stlBitX64WrapFailures += bitX64Check(bitsX64WrappingSub(0 1) == uint64 #FFFFFFFFFFFFFFFF "sub wrap")
+    stlBitX64WrapFailures += bitX64Check(bitsX64WrappingMul(uint64 #8000000000000000 2) == uint64 0 "mul wrap")
+    stlBitX64WrapFailures += bitX64Check(bitsX64WrappingAdd8(255 1) == uint8 0 "byte add wrap")
+    stlBitX64WrapFailures += bitX64Check(bitsX64WrappingMul8(200 2) == uint8 144 "byte mul wrap")
+    stlBitX64WrapFailures += bitX64Check(bitsX64SwapNibbles8(42) == uint8 162 "nibbles")
+    stlBitX64WrapFailures += bitX64Check(bitsX64SwapNibbles8(bitsX64SwapNibbles8(171)) == uint8 171 "nibble round trip")
+    return stlBitX64WrapFailures
+}
+
+// Test exact high-bit values and zero in both implementations.
+function bitX64ParityTest() {
+    stlBitX64ParityFailures = 0
+    stlBitX64ParityWords = { uint64 0 uint64 1 uint64 #FFFFFFFFFFFFFFFF uint64 #8000000000000000 uint64 #5555555555555555 uint64 #0123456789ABCDEF uint64 9007199254740993 }
+    stlBitX64ParityIndex = 0
+    while stlBitX64ParityIndex < len(stlBitX64ParityWords) {
+        stlBitX64ParityWord = stlBitX64ParityWords[stlBitX64ParityIndex]
+        stlBitX64ParityFailures += bitX64Check(bitsX64PopCount(stlBitX64ParityWord) == bitsPopCount(stlBitX64ParityWord) "population parity")
+        stlBitX64ParityFailures += bitX64Check(bitsX64ByteSwap(stlBitX64ParityWord) == bitsByteSwap(stlBitX64ParityWord) "byte swap parity")
+        stlBitX64ParityFailures += bitX64Check(bitsX64Reverse(stlBitX64ParityWord) == bitsReverse(stlBitX64ParityWord) "reversal parity")
+        stlBitX64ParityFailures += bitX64Check(bitsX64LeadingZeros(stlBitX64ParityWord) == bitsLeadingZeros(stlBitX64ParityWord) "clz parity")
+        stlBitX64ParityFailures += bitX64Check(bitsX64TrailingZeros(stlBitX64ParityWord) == bitsTrailingZeros(stlBitX64ParityWord) "ctz parity")
+        stlBitX64ParityFailures += bitX64Check(bitsX64IsPowerOfTwo(stlBitX64ParityWord) == uint64 bitsIsPowerOfTwo(stlBitX64ParityWord) "power-of-two parity")
+        stlBitX64ParityIndex++
+    }
+    return stlBitX64ParityFailures
+}
+
+stdlibBitsX64Failures = bitX64WrappingTest() + bitX64ParityTest()
+if stdlibBitsX64Failures == 0 {
+    writeln "PASS STL x64 bit library"
+} else {
+    writeln "FAILURES " + stdlibBitsX64Failures
+}

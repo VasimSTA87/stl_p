@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Runtime.Remoting.Messaging;
 
 namespace STL.LIb
@@ -13,10 +14,15 @@ namespace STL.LIb
             {"sin", new SinFunction()},
             {"cos", new CosFunction()},
             {"tan", new TanFunction()},
-            {"newArray", new ArrayFunction()},
-            {"newNDArray", new NewNdArrayFunction()},
-            {"newMatrix", new NewMatrixFunction()},
             {"len", new Length()},
+            {"$textView", new TextFunction("$textView")},
+            {"$textEncode", new TextFunction("encode")},
+            {"encode", new TextFunction("encode")},
+            {"encoding", new TextFunction("encoding")},
+            {"textBytes", new TextFunction("textBytes")},
+            {"textLength", new TextFunction("textLength")},
+            {"textChar", new TextFunction("textChar")},
+            {"sizeof", new SizeOfFunction()},
             {"dims", new DimensionsFunction()},
             {"shape", new DimensionsFunction()},
             {"stringToArray", new StringToArray()},
@@ -24,14 +30,6 @@ namespace STL.LIb
             {"arrGetString", new TypedArrayGetFunction(true)},
             {"arrGetArray", new TypedArrayGetFunction(false)},
             {"arrSet", new ArraySetFunction()},
-            {"matrixGet", new MatrixGetFunction()},
-            {"matrixSet", new MatrixSetFunction()},
-            {"matrixRows", new MatrixRowsFunction()},
-            {"matrixCols", new MatrixColsFunction()},
-            {"matrixAdd", new MatrixAddFunction()},
-            {"matrixSub", new MatrixSubFunction()},
-            {"matrixMul", new MatrixMulFunction()},
-            {"matrixTranspose", new MatrixTransposeFunction()},
             {"readf", new ReadFile()},
             {"writef", new WriteFile()},
             {"move", new Move()},
@@ -56,8 +54,19 @@ namespace STL.LIb
 
         private static Dictionary<string, Function> functions = new Dictionary<string, Function>(builtins);
 
+        static Functions()
+        {
+            foreach (string name in PathFunction.Names.Split(' '))
+            {
+                var value = new PathFunction(name);
+                builtins.Add(name, value);
+                functions.Add(name, value);
+            }
+        }
+
         internal static void Reset()
         {
+            PathFunction.ResetError();
             // Restore even built-ins replaced by a user function or imported DLL.
             functions = new Dictionary<string, Function>(builtins);
         }
@@ -254,17 +263,6 @@ namespace STL.LIb
         }
     }
 
-    class ArrayFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            if (args.Length == 1)
-                return new ArrayValue(args[0].ToInt());
-            
-            return new ArrayValue(args);
-        }
-    }
-
     static class ArrayMath
     {
         public static ArrayValue RequireArray(Value value, string argumentName)
@@ -293,7 +291,7 @@ namespace STL.LIb
                     break;
 
                 Value next = current.GetValue(0);
-                if (next is ArrayValue nested)
+                if (next is ArrayValue nested && !(next is StringValue))
                     current = nested;
                 else
                     break;
@@ -310,76 +308,6 @@ namespace STL.LIb
             return new ArrayValue(values);
         }
 
-        public static double[,] ToMatrix(ArrayValue matrix)
-        {
-            int[] shape = GetDimensions(matrix);
-            if (shape.Length != 2)
-                throw new Exception("Matrix must have exactly 2 dimensions.");
-
-            int rows = shape[0];
-            int cols = shape[1];
-            double[,] result = new double[rows, cols];
-
-            for (int r = 0; r < rows; r++)
-            {
-                ArrayValue row = RequireArray(matrix.GetValue(r), "matrix row");
-                if (row.Length() != cols)
-                    throw new Exception("Matrix rows must have equal length.");
-
-                for (int c = 0; c < cols; c++)
-                    result[r, c] = row.GetValue(c).ToDouble();
-            }
-
-            return result;
-        }
-
-        public static ArrayValue FromMatrix(double[,] matrix)
-        {
-            int rows = matrix.GetLength(0);
-            int cols = matrix.GetLength(1);
-            ArrayValue result = ArrayValue.CreateDimensions(new[] { rows, cols });
-            for (int r = 0; r < rows; r++)
-            {
-                for (int c = 0; c < cols; c++)
-                    result.SetAt(new[] { r, c }, new DoubleValue(matrix[r, c]));
-            }
-            return result;
-        }
-    }
-
-    class NewNdArrayFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            if (args.Length == 0)
-                throw new Exception("newNDArray expects at least one dimension.");
-
-            int[] dimensions = new int[args.Length];
-            for (int i = 0; i < args.Length; i++)
-                dimensions[i] = args[i].ToInt();
-
-            return ArrayValue.CreateDimensions(dimensions);
-        }
-    }
-
-    class NewMatrixFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            if (args.Length != 2 && args.Length != 3)
-                throw new Exception("newMatrix expects 2 or 3 arguments.");
-
-            int rows = args[0].ToInt();
-            int cols = args[1].ToInt();
-            Value fill = args.Length == 3 ? args[2] : (Value)new DoubleValue(0);
-
-            ArrayValue matrix = ArrayValue.CreateDimensions(new[] { rows, cols });
-            for (int r = 0; r < rows; r++)
-                for (int c = 0; c < cols; c++)
-                    matrix.SetAt(new[] { r, c }, fill);
-
-            return matrix;
-        }
     }
 
     class Length : Function
@@ -395,6 +323,82 @@ namespace STL.LIb
             else
             {
                 return new DoubleValue(args.Length);
+            }
+        }
+    }
+
+    // Language-level payload size, not the size of CLR wrapper objects.
+    internal sealed class SizeOfFunction : Function
+    {
+        internal static ulong Size(Value value)
+        {
+            var number = value as SizedNumber;
+            if (number != null) return (ulong)SizedTypes.ByteWidth(number.Kind);
+            if (value is DoubleValue) return 8;
+            var text = value as StringValue;
+            if (text != null)
+                return (ulong)text.Length();
+            var array = value as ArrayValue;
+            if (array != null)
+            {
+                ulong count = (ulong)array.Length();
+                if (array.TypedRank == 0) return count * 16; // native legacy cell (payload + tag)
+                if (array.TypedRank > 1)
+                {
+                    ulong bytes = 0;
+                    for (int i = 0; i < array.Length(); i++)
+                        bytes = checked(bytes + Size(array.GetValue(i)));
+                    return bytes;
+                }
+                if (array.ElementKind == "uint1") return (count + 7) / 8;
+                return checked(count * (ulong)SizedTypes.ByteWidth(array.ElementKind));
+            }
+            throw SizedTypes.Error("sizeof requires a numeric value, text, array or named structure.");
+        }
+
+        internal static Value Result(ulong bytes)
+        {
+            return new SizedNumber("uint64", (decimal)bytes);
+        }
+
+        public Value Execute(Value[] args)
+        {
+            BuiltinArgs.Require(args, 1, "sizeof");
+            return Result(Size(args[0]));
+        }
+    }
+
+    internal sealed class TextFunction : Function
+    {
+        private readonly string name;
+        internal TextFunction(string name) { this.name = name; }
+        public Value Execute(Value[] args)
+        {
+            BuiltinArgs.Require(args, name == "$textView" || name == "encode" || name == "textChar" ? 2 : 1, name);
+            var text = args[0] as StringValue;
+            switch (name)
+            {
+                case "$textView": return new StringValue(TextEncoding.ReadBytes(args[0]), TextEncoding.TargetId(args[1]));
+                case "encoding":
+                    if (text == null) TextEncoding.ReadBytes(args[0]);
+                    return new SizedNumber("uint8", (decimal)(text == null ? 0 : text.EncodingId));
+                case "textBytes": return TextEncoding.Untagged(TextEncoding.ReadBytes(args[0]));
+                case "encode":
+                    if (text == null) throw SizedTypes.Error("encode requires text with a source encoding.");
+                    return new StringValue(text.ToString(), TextEncoding.TargetId(args[1]));
+                case "textLength":
+                    if (text == null) throw SizedTypes.Error("textLength requires text.");
+                    return new DoubleValue(text.ToString().Length);
+                case "textChar":
+                    if (text == null) throw SizedTypes.Error("textChar requires text.");
+                    string decoded = text.ToString();
+                    if (!(args[1] is DoubleValue || args[1] is SizedNumber))
+                        throw SizedTypes.Error("textChar requires a numeric index.");
+                    int index = args[1].ToInt();
+                    if (index < 0 || index >= decoded.Length || char.IsSurrogate(decoded[index]))
+                        throw SizedTypes.Error("Text character index outside BMP character boundaries.");
+                    return new StringValue(decoded[index]);
+                default: throw new InvalidOperationException(name);
             }
         }
     }
@@ -441,7 +445,7 @@ namespace STL.LIb
             ArrayValue array = ArrayMath.RequireArray(args[0], "array");
             int[] indices = ArrayMath.ReadIndices(args, 1, args.Length - 1);
             Value result = array.GetAt(indices);
-            if (expectString ? !(result is StringValue) : !(result is ArrayValue))
+            if (expectString ? !(result is StringValue) : !(result is ArrayValue) || result is StringValue)
                 throw new Exception(name + ": expected " + (expectString ? "string" : "array") + " element.");
 
             // Return the original reference; do not copy nested arrays.
@@ -461,147 +465,6 @@ namespace STL.LIb
             Value value = args[args.Length - 1];
             array.SetAt(indices, value);
             return array.GetAt(indices);
-        }
-    }
-
-    class MatrixGetFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            BuiltinArgs.Require(args, 3, "matrixGet");
-            ArrayValue matrix = ArrayMath.RequireArray(args[0], "matrix");
-            return matrix.GetAt(new[] { args[1].ToInt(), args[2].ToInt() });
-        }
-    }
-
-    class MatrixSetFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            BuiltinArgs.Require(args, 4, "matrixSet");
-            ArrayValue matrix = ArrayMath.RequireArray(args[0], "matrix");
-            matrix.SetAt(new[] { args[1].ToInt(), args[2].ToInt() }, args[3]);
-            return args[3];
-        }
-    }
-
-    class MatrixRowsFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            BuiltinArgs.Require(args, 1, "matrixRows");
-            ArrayValue matrix = ArrayMath.RequireArray(args[0], "matrix");
-            int[] shape = ArrayMath.GetDimensions(matrix);
-            if (shape.Length != 2)
-                throw new Exception("matrixRows expects a 2D matrix.");
-            return new DoubleValue(shape[0]);
-        }
-    }
-
-    class MatrixColsFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            BuiltinArgs.Require(args, 1, "matrixCols");
-            ArrayValue matrix = ArrayMath.RequireArray(args[0], "matrix");
-            int[] shape = ArrayMath.GetDimensions(matrix);
-            if (shape.Length != 2)
-                throw new Exception("matrixCols expects a 2D matrix.");
-            return new DoubleValue(shape[1]);
-        }
-    }
-
-    class MatrixAddFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            BuiltinArgs.Require(args, 2, "matrixAdd");
-            double[,] left = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[0], "left"));
-            double[,] right = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[1], "right"));
-
-            int rows = left.GetLength(0);
-            int cols = left.GetLength(1);
-            if (right.GetLength(0) != rows || right.GetLength(1) != cols)
-                throw new Exception("matrixAdd requires equal matrix dimensions.");
-
-            double[,] result = new double[rows, cols];
-            for (int r = 0; r < rows; r++)
-                for (int c = 0; c < cols; c++)
-                    result[r, c] = left[r, c] + right[r, c];
-
-            return ArrayMath.FromMatrix(result);
-        }
-    }
-
-    class MatrixSubFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            BuiltinArgs.Require(args, 2, "matrixSub");
-            double[,] left = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[0], "left"));
-            double[,] right = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[1], "right"));
-
-            int rows = left.GetLength(0);
-            int cols = left.GetLength(1);
-            if (right.GetLength(0) != rows || right.GetLength(1) != cols)
-                throw new Exception("matrixSub requires equal matrix dimensions.");
-
-            double[,] result = new double[rows, cols];
-            for (int r = 0; r < rows; r++)
-                for (int c = 0; c < cols; c++)
-                    result[r, c] = left[r, c] - right[r, c];
-
-            return ArrayMath.FromMatrix(result);
-        }
-    }
-
-    class MatrixMulFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            BuiltinArgs.Require(args, 2, "matrixMul");
-            double[,] left = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[0], "left"));
-            double[,] right = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[1], "right"));
-
-            int leftRows = left.GetLength(0);
-            int leftCols = left.GetLength(1);
-            int rightRows = right.GetLength(0);
-            int rightCols = right.GetLength(1);
-
-            if (leftCols != rightRows)
-                throw new Exception("matrixMul requires left.cols == right.rows.");
-
-            double[,] result = new double[leftRows, rightCols];
-            for (int r = 0; r < leftRows; r++)
-            {
-                for (int c = 0; c < rightCols; c++)
-                {
-                    double sum = 0;
-                    for (int k = 0; k < leftCols; k++)
-                        sum += left[r, k] * right[k, c];
-                    result[r, c] = sum;
-                }
-            }
-
-            return ArrayMath.FromMatrix(result);
-        }
-    }
-
-    class MatrixTransposeFunction : Function
-    {
-        public Value Execute(Value[] args)
-        {
-            BuiltinArgs.Require(args, 1, "matrixTranspose");
-            double[,] source = ArrayMath.ToMatrix(ArrayMath.RequireArray(args[0], "matrix"));
-            int rows = source.GetLength(0);
-            int cols = source.GetLength(1);
-            double[,] result = new double[cols, rows];
-
-            for (int r = 0; r < rows; r++)
-                for (int c = 0; c < cols; c++)
-                    result[c, r] = source[r, c];
-
-            return ArrayMath.FromMatrix(result);
         }
     }
 
@@ -637,6 +500,78 @@ namespace STL.LIb
         {
             File.Delete(args[0].ToString());
             return null;
+        }
+    }
+
+    // Same wide Win32 operations and error codes as the native backend.
+    internal sealed class PathFunction : Function
+    {
+        internal const string Names = "existsPath existsDir pathKind pathAttributes pathHidden pathReadOnly pathReparse " +
+            "createDir removeDir tryCopyFile tryMovePath tryDeleteFile fsError";
+        private static readonly HashSet<string> names = new HashSet<string>(Names.Split(' '), StringComparer.Ordinal);
+        private readonly string name;
+        [ThreadStatic] private static int lastError;
+        internal PathFunction(string operation) { name = operation; }
+        internal static void ResetError() { lastError = 0; }
+        internal static int Arity(string operation)
+        {
+            if (!names.Contains(operation)) return -1;
+            if (operation == "fsError") return 0;
+            return operation == "tryCopyFile" || operation == "tryMovePath" ? 2 : 1;
+        }
+
+        internal static int Mask(string operation)
+        {
+            switch (operation)
+            {
+                case "pathHidden": return 2;
+                case "pathReadOnly": return 1;
+                case "pathReparse": return 1024;
+                case "existsDir": case "pathKind": return 16;
+                default: return 0;
+            }
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern uint GetFileAttributesW(string path);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern bool CreateDirectoryW(string path, IntPtr security);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern bool RemoveDirectoryW(string path);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern bool CopyFileW(string source, string target, bool failIfExists);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern bool MoveFileW(string source, string target);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        private static extern bool DeleteFileW(string path);
+
+        public Value Execute(Value[] args)
+        {
+            if (args.Length != Arity(name)) throw new ArgumentException(name + ": incorrect argument count");
+            foreach (Value arg in args)
+                if (!(arg is StringValue)) throw new ArgumentException(name + ": expected a path string");
+            if (name == "fsError") return new DoubleValue((uint)lastError);
+            string path = args[0].ToString();
+            bool ok;
+            switch (name)
+            {
+                case "createDir": ok = CreateDirectoryW(path, IntPtr.Zero); break;
+                case "removeDir": ok = RemoveDirectoryW(path); break;
+                case "tryCopyFile": ok = CopyFileW(path, args[1].ToString(), true); break;
+                case "tryMovePath": ok = MoveFileW(path, args[1].ToString()); break;
+                case "tryDeleteFile": ok = DeleteFileW(path); break;
+                default:
+                    uint attributes = GetFileAttributesW(path);
+                    lastError = attributes == uint.MaxValue ? Marshal.GetLastWin32Error() : 0;
+                    if (attributes == uint.MaxValue) return new DoubleValue(0);
+                    if (name == "pathAttributes") return new DoubleValue(attributes);
+                    if (name == "existsPath") return new DoubleValue(1);
+                    bool flag = (attributes & (uint)Mask(name)) != 0;
+                    if (name == "pathKind") return new DoubleValue(flag ? 2 : 1);
+                    return new DoubleValue(flag);
+            }
+            lastError = ok ? 0 : Marshal.GetLastWin32Error();
+            return new DoubleValue(ok);
         }
     }
 

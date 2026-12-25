@@ -1,0 +1,15 @@
+// No network traffic: invalid name fails before credentials/network; the
+// transferred raw TCP socket must be closed and its token consumed.
+writeln tlsCount()
+writeln tlsError()
+writeln tlsErrorDomain()
+s = tcpOpen()
+writeln s != uint64 0
+writeln tcpCount()
+writeln tlsUpgrade(s "https://bad")
+writeln tcpCount()
+writeln tlsCount()
+writeln tlsErrorDomain()
+writeln tlsError()
+writeln tlsCloseAll()
+writeln tlsCount()

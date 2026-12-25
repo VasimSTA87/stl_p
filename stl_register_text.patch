@@ -1,0 +1,444 @@
+diff --git a/STL/Expressions/ExplicitTypeExpression.cs b/STL/Expressions/ExplicitTypeExpression.cs
+index af62874..3968f2c 100644
+--- a/STL/Expressions/ExplicitTypeExpression.cs
++++ b/STL/Expressions/ExplicitTypeExpression.cs
+@@ -238,7 +238,7 @@ namespace STL.LIb
+                 (literal != null && literal.NativeValue is StringValue) ||
+                 (call != null && (call.NativeName == "$textView" || call.NativeName == "encode" || call.NativeName == "textBytes" ||
+                     (call.NativeName == STL.Expressions.FunctionalExpression.ArrayLiteral &&
+-                     call.LiteralRank == 1 && call.NativeArguments.Count == 0)));
++                     call.LiteralRank > 0)));
+         }
+         internal static Value Assign(string name, Value previous, Value next, bool explicitChange)
+         {
+diff --git a/STL/Parser/Parser.cs b/STL/Parser/Parser.cs
+index ac8810f..3e34ef5 100644
+--- a/STL/Parser/Parser.cs
++++ b/STL/Parser/Parser.cs
+@@ -578,7 +578,10 @@ namespace STL.Parser
+             {
+                 int reg;
+                 int width = STL.Compiler.Native.X64Emitter.CpuWidth(name, out reg);
+-                if (Check(TokenType.LBracket) && width > 0) call.AddArguments(ReadAddress("uint" + width));
++                byte[] bytes;
++                if (op == "=" && TryReadByteTextLiteral(out bytes))
++                    call.AddArguments(PackRegisterText(name, width, bytes));
++                else if (Check(TokenType.LBracket) && width > 0) call.AddArguments(ReadAddress("uint" + width));
+                 else call.AddArguments(Expression());
+             }
+             return new FunctionalStatement(call);
+@@ -917,6 +920,93 @@ namespace STL.Parser
+             return result;
+         }
+ 
++        // A quoted byte literal is encoded once while parsing. Bare uint8[]
++        // is still an empty array; uint8[address] is still a memory read.
++        private bool TryReadByteTextLiteral(out byte[] bytes)
++        {
++            bytes = null;
++            if (!LookMatch(0, TokenType.Word) || Get(0).GetText() != "uint8" ||
++                !LookMatch(1, TokenType.LBracket) || !LookMatch(2, TokenType.RBracket))
++                return false;
++            byte encoding = 2; // UTF-8
++            int literal = 3;
++            if (LookMatch(literal, TokenType.Word))
++            {
++                encoding = TextEncoding.Id(Get(literal).GetText());
++                if (encoding == 0) return false;
++                literal++;
++            }
++            if (!LookMatch(literal, TokenType.Text)) return false;
++            pos += literal;
++            string text = Consume(TokenType.Text).GetText();
++            try { bytes = TextEncoding.Encode(text, encoding); }
++            catch (Exception ex) when (ex is System.Text.EncoderFallbackException || ex is StlException)
++            {
++                throw new StlException(StlErrorKind.Syntax, "Invalid encoded byte literal: " + ex.Message, sourceFile, pos, ex);
++            }
++            return true;
++        }
++
++        private static ExplicitTypeExpression UnsignedLiteral(int width, ulong value)
++        {
++            return new ExplicitTypeExpression("uint" + width,
++                value.ToString(System.Globalization.CultureInfo.InvariantCulture), false, false);
++        }
++
++        private int RegisterByteCapacity(string name, int width)
++        {
++            if (width != 8 && width != 16 && width != 32 && width != 64)
++                throw new StlException(StlErrorKind.Syntax, "Byte interpretation requires an 8, 16, 32 or 64-bit general-purpose register: " + name, sourceFile, pos);
++            return width / 8;
++        }
++
++        private Expression PackRegisterText(string name, int width, byte[] bytes)
++        {
++            int capacity = RegisterByteCapacity(name, width);
++            if (bytes.Length > capacity)
++                throw new StlException(StlErrorKind.Syntax, name + " fits " + capacity +
++                    " bytes; the encoded literal contains " + bytes.Length + " bytes.", sourceFile, pos);
++            ulong packed = 0;
++            for (int i = 0; i < bytes.Length; i++)
++                packed |= (ulong)bytes[i] << (8 * i);
++            // No text object, pointer, encoding tag or length is stored in the register.
++            return UnsignedLiteral(width, packed);
++        }
++
++        private static FunctionalExpression NewRawByteLiteral()
++        {
++            return new FunctionalExpression(Expressions.FunctionalExpression.ArrayLiteral)
++            {
++                LiteralElementType = "uint8",
++                LiteralRank = 1
++            };
++        }
++
++        private Expression RegisterByteSlice()
++        {
++            string name = DirectRegisterName();
++            int reg;
++            int width = STL.Compiler.Native.X64Emitter.CpuWidth(name, out reg);
++            int capacity = RegisterByteCapacity(name, width);
++            int count;
++            string token = Consume(TokenType.Number).GetText();
++            if (!int.TryParse(token, System.Globalization.NumberStyles.None,
++                    System.Globalization.CultureInfo.InvariantCulture, out count) ||
++                count < 0 || count > capacity)
++                throw new StlException(StlErrorKind.Syntax, "Byte count for " + name +
++                    " must be a decimal integer from 0 to " + capacity + ".", sourceFile, pos);
++            var result = NewRawByteLiteral();
++            for (int i = 0; i < count; i++)
++            {
++                Expression value = new ExplicitTypeExpression("uint64", new FunctionalExpression(name));
++                if (i != 0)
++                    value = new BinaryExpression(">>", value, UnsignedLiteral(64, (ulong)(8 * i)));
++                value = new BinaryExpression("&", value, UnsignedLiteral(64, 255));
++                result.AddArguments(new ExplicitTypeExpression("uint8", value));
++            }
++            return result;
++        }
++
+         private Expression Unary()
+         {
+             if (recognizeLambda && IsLambdaStart()) return ParseLambda();
+@@ -927,10 +1017,22 @@ namespace STL.Parser
+                     return new ValueExpression(new StringValue(Consume(TokenType.Text).GetText(), encoding));
+                 // Prefix interprets existing bytes, not transcodes them.
+                 var view = new FunctionalExpression("$textView");
+-                view.AddArguments(Unary());
++                // An explicit decimal byte count selects the low bytes of a register.
++                if (LookMatch(0, TokenType.Colon) && LookMatch(1, TokenType.Word) &&
++                    LookMatch(2, TokenType.Number))
++                    view.AddArguments(RegisterByteSlice());
++                else
++                    view.AddArguments(Unary());
+                 view.AddArguments(new ValueExpression(new DoubleValue(encoding)));
+                 return view;
+             }
++            byte[] rawBytes;
++            if (TryReadByteTextLiteral(out rawBytes))
++            {
++                var raw = NewRawByteLiteral();
++                foreach (byte b in rawBytes) raw.AddArguments(UnsignedLiteral(8, b));
++                return raw;
++            }
+             if (LookMatch(0, TokenType.Word) && SizedTypes.IsTypeName(Get(0).GetText()))
+             {
+                 string type = Consume(TokenType.Word).GetText();
+@@ -940,6 +1042,10 @@ namespace STL.Parser
+                 {
+                     Consume(TokenType.LBracket);
+                     Consume(TokenType.RBracket);
++                    // Untagged low-byte view of a register; no decoding.
++                    if (type == "uint8" && LookMatch(0, TokenType.Colon) &&
++                        LookMatch(1, TokenType.Word) && LookMatch(2, TokenType.Number))
++                        return RegisterByteSlice();
+                     return new FunctionalExpression(Expressions.FunctionalExpression.ArrayLiteral)
+                     {
+                         LiteralElementType = type,
+diff --git a/docs/register-text.md b/docs/register-text.md
+new file mode 100644
+index 0000000..597921b
+--- /dev/null
++++ b/docs/register-text.md
+@@ -0,0 +1,55 @@
++# Raw bytes and register text views
++
++This extension builds on the compact text-array and empty typed-array
++implementations. It does not add a register tag, a string pointer or a
++new machine type.
++
++```stl
++a = uint8[] "Hi"
++writeln a[0]          // 72
++writeln utf8 a       // Hi
++:rax = uint8[] "Hi"
++writeln :rax         // 26952 (0x6948)
++writeln utf8 :rax 2  // Hi
++raw = uint8[] :rax 2
++writeln raw[1]       // 105
++```
++
++- A plain quoted string is a UTF-8 byte array with one encoding tag.
++- `uint8[] "text"` is a raw rank-one uint8 array with no encoding tag.
++  An optional encoding prefix before the quoted literal selects its
++  bytes: `uint8[] cp1251 "text"`. UTF-8 is the default.
++- A direct register assignment from this quoted byte literal encodes
++  and packs the bytes at parse/compile time. The first encoded byte
++  occupies bits 0–7 and subsequent bytes occupy successively higher
++  positions. No terminator or length is stored. Unused bits in the
++  selected register width are zero. Existing x86-64 subregister rules
++  apply: AL/AX writes preserve higher bits; EAX writes zero the high
++  half of RAX. Literal overflow is rejected, never truncated.
++- `utf8 :rax 2` interprets a copy of the two low bytes as a UTF-8 text
++  value. `uint8[] :rax 2` copies exactly those bytes into a raw array,
++  without interpretation. The source register is unchanged.
++- Byte counts in this syntax are unsigned decimal integer literals
++  (zero through the register's capacity). A 64-bit register holds
++  eight bytes, not necessarily eight characters. Longer text belongs
++  in a normal array or memory. A count of zero creates an empty array.
++- Supported encodings: ascii, utf8, utf16/utf16le, utf32/utf32le,
++  cp1251, cp1252 and koi8u. Multi-byte encodings can contain zero
++  bytes; an explicit count means these are not terminators.
++- Existing `utf8 :al` (one byte) remains valid. In space-separated
++  argument lists, an immediate decimal number after an encoding and
++  register is the byte count. Use grouping, e.g. `f((utf8 :al) 2)`,
++  when the number is intended as a separate function argument.
++- Direct registers require the native compiler. Ordinary byte literals
++  work in both the interpreter and native compiler. This change
++  reuses the existing packed native arrays and text-view implementation;
++  it does not replace all interpreter value objects with packed storage.
++- A raw register write supports a quoted literal, not a runtime array
++  expression; variable-sized operations still use normal arrays,
++  memory and bitwise instructions. No automatic text inference occurs
++  when reading arbitrary register bits.
++- Explicit typed array literals authorize a type change, consistently
++  with numeric type prefixes and empty typed arrays.
++
++Build the updated STL assembly, then run `tests/RegisterTextSmoke.ps1`
++with its path as `-AssemblyPath` in 64-bit Windows PowerShell 5.1.
+diff --git a/tests/RawByteText.expected.txt b/tests/RawByteText.expected.txt
+new file mode 100644
+index 0000000..a0fd347
+--- /dev/null
++++ b/tests/RawByteText.expected.txt
+@@ -0,0 +1,15 @@
++2
++2
++0
++72
++105
++Hi
++Bi
++7
++Україна
++4
++0
++Hi
++0
++0
++OK
+diff --git a/tests/RawByteText.stl b/tests/RawByteText.stl
+new file mode 100644
+index 0000000..9b1b567
+--- /dev/null
++++ b/tests/RawByteText.stl
+@@ -0,0 +1,23 @@
++// Ordinary raw bytes, without an encoding marker; interpreter and native.
++raw = uint8[] "Hi"
++writeln len(raw)
++writeln sizeof(raw)
++writeln encoding(raw)
++writeln raw[0]
++writeln raw[1]
++writeln utf8 raw
++raw[0] = uint8 66
++writeln utf8 raw
++legacy = uint8[] cp1251 "Україна"
++writeln len(legacy)
++writeln cp1251 legacy
++wide = uint8[] utf16 "Hi"
++writeln len(wide)
++writeln wide[1]
++writeln utf16 wide
++empty = uint8[] ""
++writeln len(empty)
++writeln encoding(empty)
++a = uint8 42
++a = uint8[] "OK"
++writeln ascii a
+diff --git a/tests/RegisterText.expected.txt b/tests/RegisterText.expected.txt
+new file mode 100644
+index 0000000..143aa02
+--- /dev/null
++++ b/tests/RegisterText.expected.txt
+@@ -0,0 +1,28 @@
++26952
++Hi
++26952
++2
++105
++2
++2
++0
++72
++105
++Hi
++Bi
++Hi
++12345678
++4050765991979987505
++Україна
++6881352
++Hi
++ZBCDEFGH
++OK
++OKCDEFGH
++875770417
++1234
++0
++0
++0
++A
++A
+diff --git a/tests/RegisterText.stl b/tests/RegisterText.stl
+new file mode 100644
+index 0000000..b6ff75f
+--- /dev/null
++++ b/tests/RegisterText.stl
+@@ -0,0 +1,47 @@
++// All data in a direct register stays numeric. Quoted bytes are little endian.
++:rax = uint8[] "Hi"
++writeln :rax
++writeln utf8 :rax 2
++writeln :rax
++view = utf8 :rax 2
++writeln len(view)
++writeln view[1]
++writeln encoding(view)
++
++raw = uint8[] :rax 2
++writeln len(raw)
++writeln encoding(raw)
++writeln raw[0]
++writeln raw[1]
++writeln utf8 raw
++raw[0] = uint8 66
++writeln utf8 raw
++writeln utf8 :rax 2
++
++// No implicit terminator; full-width byte strings fit exactly.
++:rax = uint8[] "12345678"
++writeln ascii :rax 8
++writeln :rax
++:rax = uint8[] cp1251 "Україна"
++writeln cp1251 :rax 7
++:rax = uint8[] utf16 "Hi"
++writeln :rax
++writeln utf16 :rax 4
++
++// The same alias/width behavior as ordinary integer writes.
++:rax = uint8[] "ABCDEFGH"
++:al = uint8[] "Z"
++writeln utf8 :rax 8
++:ax = uint8[] "OK"
++writeln ascii :ax 2
++writeln utf8 :rax 8
++:eax = uint8[] "1234"
++writeln :rax
++writeln ascii :eax 4
++:rax = uint8[] ""
++writeln :rax
++writeln len(utf8 :rax 0)
++writeln len(uint8[] :rax 0)
++:al = 65
++writeln ascii :al 1
++writeln ascii :al
+diff --git a/tests/RegisterTextSmoke.ps1 b/tests/RegisterTextSmoke.ps1
+new file mode 100644
+index 0000000..3027b66
+--- /dev/null
++++ b/tests/RegisterTextSmoke.ps1
+@@ -0,0 +1,82 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-register-text-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++
++function Normalize([string]$text) { return (($text -replace "`r`n","`n").Trim()) }
++
++function Test-Interpreter([string]$source, [string]$expected, [bool]$fail=$false) {
++    $result = Invoke-StlExecute -Service $service -Source $source -BaseDirectory $root -CurrentFile '<main>'
++    if ($fail) {
++        if ($null -eq $result.Error) { throw "Interpreter unexpectedly accepted: $source" }
++    } elseif ($null -ne $result.Error -or (Normalize $result.Output) -cne $expected) {
++        throw "Interpreter mismatch for $source : $($result.Output) $($result.Error)"
++    }
++}
++
++function Test-Native([string]$source, [string]$expected, [string]$mode='ok') {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    try {
++        Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
++    } catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($mode -ne 'compileError' -or
++            ($e.GetType().FullName -ne 'STL.Compiler.CompilerException' -and
++             $e.GetType().FullName -ne 'STL.Parser.StlException')) { throw }
++        if (Test-Path -LiteralPath $exe) { throw 'Compilation failure left an executable.' }
++        return
++    }
++    if ($mode -eq 'compileError') { throw "Native unexpectedly compiled: $source" }
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(30000)) { throw 'Native test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = Normalize $out.Result
++        if ($mode -eq 'runtimeError') {
++            if ($p.ExitCode -ne 2 -or !$actual.Contains($expected)) {
++                throw "Expected Native runtime error: $expected; got exit=$($p.ExitCode), output=$actual"
++            }
++        } elseif ($p.ExitCode -ne 0 -or $actual -cne $expected) {
++            throw "Native mismatch: exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++try {
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'RawByteText.stl')
++    $expected = Normalize (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'RawByteText.expected.txt'))
++    Test-Interpreter $source $expected
++    Test-Native $source $expected
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'RegisterText.stl')
++    $expected = Normalize (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'RegisterText.expected.txt'))
++    Test-Native $source $expected
++    Test-Native ':al = uint8[] "Hi"' '' 'compileError'
++    Test-Native ':rax = uint8[] "123456789"' '' 'compileError'
++    Test-Native ':ax = 0 writeln utf8 :ax 3' '' 'compileError'
++    Test-Native ':rax = 0 writeln utf8 :rax 1.5' '' 'compileError'
++    Test-Native ':ax = 0 a = uint8[] :ax 3' '' 'compileError'
++    Test-Native ':al = uint8[] "A" writeln utf8 :al 0' '' 'ok'
++    Write-Host 'PASS raw byte literals, register packing, byte views, alias widths and compile-time range checks'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }

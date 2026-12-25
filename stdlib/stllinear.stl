@@ -1,0 +1,112 @@
+// Solve A X = B for one or more columns of B. All matrices use float64.
+// Requires stlmath from package 01. Use finite inputs in float64 range.
+// A and B are copied before elimination. dest can alias either input.
+// Failure leaves dest unchanged. A successful solve is not a condition estimate.
+import stl stlmatrix
+import stl stlmath
+
+// Zero-based in-place row exchange.
+public function matSwapRows(a first second) {
+    if first < 0 || first >= len(a) { return uint1 0 }
+    if second < 0 || second >= len(a) { return uint1 0 }
+    if first == second { return uint1 1 }
+    stlSwapJ = 0
+    while stlSwapJ < matColumnCount(a) {
+        stlSwapValue = arrGet(a first stlSwapJ)
+        arrSet(a first stlSwapJ arrGet(a second stlSwapJ))
+        arrSet(a second stlSwapJ stlSwapValue)
+        stlSwapJ++
+    }
+    return uint1 1
+}
+
+// Gauss-Jordan elimination with scaled partial pivoting.
+// Reject a pivot if abs(pivot) / original row maximum <= tolerance.
+// Set tolerance to zero to test for exact zero only.
+public function matSolveTolInto(a b tolerance dest) {
+    stlLinN = len(a)
+    stlLinM = matColumnCount(b)
+    if stlLinN != matColumnCount(a) || stlLinN != len(b) { return uint1 0 }
+    if !matSameShape(b dest) { return uint1 0 }
+    if float64 tolerance < float64 0 { return uint1 0 }
+    stlLinA = matCopy(a)
+    stlLinB = matCopy(b)
+    stlLinScale = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlLinN) stlFillIndex += uint64 1 float64 0
+    stlLinI = 0
+    while stlLinI < stlLinN {
+        stlLinJ = 0
+        while stlLinJ < stlLinN {
+            stlLinAbs = mathAbs(arrGet(stlLinA stlLinI stlLinJ))
+            if stlLinAbs > stlLinScale[stlLinI] { stlLinScale[stlLinI] = stlLinAbs }
+            stlLinJ++
+        }
+        if stlLinScale[stlLinI] == float64 0 { return uint1 0 }
+        stlLinI++
+    }
+    stlLinK = 0
+    while stlLinK < stlLinN {
+        stlLinBest = float64 0
+        stlLinRow = stlLinK
+        stlLinI = stlLinK
+        while stlLinI < stlLinN {
+            stlLinRatio = mathAbs(arrGet(stlLinA stlLinI stlLinK)) / stlLinScale[stlLinI]
+            if stlLinRatio > stlLinBest {
+                stlLinBest = stlLinRatio
+                stlLinRow = stlLinI
+            }
+            stlLinI++
+        }
+        if stlLinBest <= float64 tolerance { return uint1 0 }
+        if stlLinRow != stlLinK {
+            matSwapRows(stlLinA stlLinK stlLinRow)
+            matSwapRows(stlLinB stlLinK stlLinRow)
+            stlLinTmp = stlLinScale[stlLinK]
+            stlLinScale[stlLinK] = stlLinScale[stlLinRow]
+            stlLinScale[stlLinRow] = stlLinTmp
+        }
+        stlLinPivot = arrGet(stlLinA stlLinK stlLinK)
+        stlLinJ = stlLinK + 1
+        while stlLinJ < stlLinN {
+            arrSet(stlLinA stlLinK stlLinJ arrGet(stlLinA stlLinK stlLinJ) / stlLinPivot)
+            stlLinJ++
+        }
+        arrSet(stlLinA stlLinK stlLinK float64 1)
+        stlLinJ = 0
+        while stlLinJ < stlLinM {
+            arrSet(stlLinB stlLinK stlLinJ arrGet(stlLinB stlLinK stlLinJ) / stlLinPivot)
+            stlLinJ++
+        }
+        stlLinI = 0
+        while stlLinI < stlLinN {
+            stlLinFactor = arrGet(stlLinA stlLinI stlLinK)
+            if stlLinI != stlLinK && stlLinFactor != float64 0 {
+                arrSet(stlLinA stlLinI stlLinK float64 0)
+                stlLinJ = stlLinK + 1
+                while stlLinJ < stlLinN {
+                    stlLinDA = stlLinFactor * arrGet(stlLinA stlLinK stlLinJ)
+                    arrSet(stlLinA stlLinI stlLinJ arrGet(stlLinA stlLinI stlLinJ) - stlLinDA)
+                    stlLinJ++
+                }
+                stlLinJ = 0
+                while stlLinJ < stlLinM {
+                    stlLinDB = stlLinFactor * arrGet(stlLinB stlLinK stlLinJ)
+                    arrSet(stlLinB stlLinI stlLinJ arrGet(stlLinB stlLinI stlLinJ) - stlLinDB)
+                    stlLinJ++
+                }
+            }
+            stlLinI++
+        }
+        stlLinK++
+    }
+    return matCopyInto(stlLinB dest)
+}
+
+public function matSolveInto(a b dest) {
+    return matSolveTolInto(a b float64 0.000000000001 dest)
+}
+
+public function matInverseInto(a dest) {
+    if len(a) != matColumnCount(a) { return uint1 0 }
+    if !matSameShape(a dest) { return uint1 0 }
+    return matSolveInto(a matIdentity(len(a)) dest)
+}

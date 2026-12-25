@@ -1,0 +1,47 @@
+// Dijkstra search state. The prefix matches package 06 routeTree:
+// routePath returns the vertices, routeDistance counts edges on that path.
+// A separate final block stores total costs, including zero and INT64_MAX.
+// Only use cost queries on weighted search results.
+import stl stlroute
+import stl stlindexheap
+
+public function costTree(size source) {
+    stlCostN = int64 size
+    if stlCostN < int64 0 { stlCostN = int64 0 }
+    stlCostNew = stlFillIndex = uint64 0 stlFillIndex < uint64 (int64 1 + int64 3 * stlCostN) stlFillIndex += uint64 1 int64 0
+    stlCostNew[0] = stlCostN
+    stlCostStart = int64 source
+    if stlCostStart >= int64 0 && stlCostStart < stlCostN {
+        stlCostNew[int64 1 + stlCostStart] = stlCostStart + int64 1
+        stlCostNew[int64 1 + stlCostN + stlCostStart] = int64 1
+    }
+    return stlCostNew
+}
+
+// Invalid, unreachable or unrepresentable costs return -1.
+public function routeCost(tree vertex) {
+    if int64 len(tree) != int64 1 + int64 3 * tree[0] { return int64 -1 }
+    if routeParent(tree vertex) < int64 0 { return int64 -1 }
+    return tree[int64 1 + int64 2 * tree[0] + int64 vertex]
+}
+
+// Internal step for a settled parent. Equal costs keep the first path.
+// Strict improvements prevent parent cycles even across zero-cost arcs.
+public function costRelax(tree heap parent vertex weight) {
+    stlRelaxW = int64 weight
+    if stlRelaxW < int64 0 { return uint1 0 }
+    stlRelaxV = int64 vertex
+    if stlRelaxV < int64 0 || stlRelaxV >= tree[0] { return uint1 0 }
+    stlRelaxBase = routeCost(tree parent)
+    if stlRelaxBase < int64 0 { return uint1 0 }
+    if stlRelaxW > int64 9223372036854775807 - stlRelaxBase { return uint1 0 }
+    stlRelaxNew = stlRelaxBase + stlRelaxW
+    stlRelaxOld = routeCost(tree stlRelaxV)
+    if stlRelaxOld >= int64 0 && stlRelaxOld <= stlRelaxNew { return uint1 0 }
+    if !indexHeapOffer(heap stlRelaxV stlRelaxNew) { return uint1 0 }
+    stlRelaxSlot = int64 1 + stlRelaxV
+    tree[stlRelaxSlot] = int64 parent + int64 1
+    tree[stlRelaxSlot + tree[0]] = routeDistance(tree parent) + int64 2
+    tree[stlRelaxSlot + int64 2 * tree[0]] = stlRelaxNew
+    return uint1 1
+}

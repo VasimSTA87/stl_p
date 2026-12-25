@@ -1,0 +1,60 @@
+// Implicit UTF-8; quoted digits remain digits.
+t = "Hel108o"
+writeln t
+writeln len(t)
+writeln sizeof(t)
+writeln t[2]
+writeln sizeof(t[2])
+writeln encoding(t)
+other = t
+other[0] = uint8 89
+writeln t
+
+// Same characters, differing byte counts.
+u = "Україна"
+c = cp1251 "Україна"
+writeln len(u)
+writeln len(c)
+writeln sizeof(c)
+writeln encoding(c)
+writeln c
+writeln c[0]
+writeln c == u
+writeln textLength(u)
+writeln textChar(u 4)
+writeln c + "!"
+v = encode(c "utf8")
+writeln v
+writeln encoding(v)
+writeln len(v)
+
+target = "utf16le"
+wide = encode(v target)
+writeln wide
+writeln len(wide)
+writeln encoding(wide)
+writeln wide[1]
+writeln len(utf32 "Україна")
+writeln len(ascii "Hello")
+writeln len(cp1252 "À")
+writeln len(koi8u "Україна")
+writeln sizeof(utf8 "🙂")
+
+// Interpret raw bytes without transcoding; copy, not alias.
+raw = { uint8 72 105 }
+writeln encoding(raw)
+view = utf8 raw
+writeln view
+writeln encoding(view)
+view[0] = uint8 66
+writeln raw[0]
+writeln view
+writeln ascii uint8 65
+untagged = textBytes(c)
+writeln encoding(untagged)
+writeln cp1251 untagged
+writeln len(untagged)
+writeln toNum(cp1251 "123")
+writeln textLength(utf16 "a🙂z")
+writeln len(utf16 "a🙂z")
+writeln len(encode("" uint8 4))

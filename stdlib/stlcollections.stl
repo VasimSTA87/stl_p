@@ -165,7 +165,7 @@ public function collectionsSlice(array start stop) {
     if stop > stlColSliceEnd { stop = stlColSliceEnd }
     if stop < start { stop = start }
     stlColSliceSize = stop - start
-    stlColSliceResult = newArray(stlColSliceSize)
+    stlColSliceResult = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlColSliceSize) stlFillIndex += uint64 1 0
     stlColSliceIndex = uint64 0
     while stlColSliceIndex < stlColSliceSize {
         stlColSliceResult[stlColSliceIndex] = array[start + stlColSliceIndex]
@@ -182,7 +182,7 @@ public function collectionsCopy(array) {
 public function collectionsConcat(left right) {
     stlColConcatLeft = uint64 len(left)
     stlColConcatRight = uint64 len(right)
-    stlColConcatResult = newArray(stlColConcatLeft + stlColConcatRight)
+    stlColConcatResult = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlColConcatLeft + stlColConcatRight) stlFillIndex += uint64 1 0
     stlColConcatIndex = uint64 0
     while stlColConcatIndex < stlColConcatLeft {
         stlColConcatResult[stlColConcatIndex] = left[stlColConcatIndex]

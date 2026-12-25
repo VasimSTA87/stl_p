@@ -1,0 +1,36 @@
+// Optional public network test. Run with -Online or -Online13.
+ip = tcpResolve4("example.com")
+c = netAsyncConnect4(ip 443)
+writeln netAsyncWait(15000) == c
+writeln netAsyncStatus(c)
+s = netAsyncTake(c)
+netAsyncRelease(c)
+h = netAsyncTlsUpgrade(s "example.com")
+writeln netAsyncWait(15000) == h
+writeln netAsyncStatus(h)
+netAsyncRelease(h)
+writeln netAsyncTlsProtocol(s)
+writeln netAsyncTlsSetTimeouts(s 10000 10000)
+a = { uint8 71 uint8 69 uint8 84 uint8 32 uint8 47 uint8 32 uint8 72 uint8 84 uint8 84 uint8 80 uint8 47 uint8 49 uint8 46 uint8 49 uint8 13 uint8 10 uint8 72 uint8 111 uint8 115 uint8 116 uint8 58 uint8 32 uint8 101 uint8 120 uint8 97 uint8 109 uint8 112 uint8 108 uint8 101 uint8 46 uint8 99 uint8 111 uint8 109 uint8 13 uint8 10 uint8 67 uint8 111 uint8 110 uint8 110 uint8 101 uint8 99 uint8 116 uint8 105 uint8 111 uint8 110 uint8 58 uint8 32 uint8 99 uint8 108 uint8 111 uint8 115 uint8 101 uint8 13 uint8 10 uint8 13 uint8 10 }
+p = arrayToMem(a)
+send = netAsyncTlsWrite(s p arrayByteSize(a))
+memFree(p)
+writeln netAsyncWait(15000) == send
+writeln netAsyncStatus(send)
+writeln netAsyncBytes(send)
+netAsyncRelease(send)
+r = netAsyncTlsRead(s 4096)
+writeln netAsyncWait(15000) == r
+writeln netAsyncStatus(r)
+q = memAlloc(4096)
+writeln netAsyncCopy(r q 4096) > int64 0
+writeln memLoad8(q) == uint8 72
+memFree(q)
+netAsyncRelease(r)
+finish = netAsyncTlsShutdown(s)
+writeln netAsyncWait(15000) == finish
+writeln netAsyncRelease(finish)
+writeln netAsyncClose(s)
+writeln netAsyncOpCount()
+writeln netAsyncCount()
+writeln memLiveCount()

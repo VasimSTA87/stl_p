@@ -1,0 +1,157 @@
+// STL standard library: portable 64-bit unsigned bit operations.
+// Import with: import stl stlbits
+// All words, indexes and counts are checked as uint64; no rounding through
+// floating point, and no architecture-specific instructions in this module.
+// A bit index >=64 reads as zero; single-bit updates outside the word
+// leave it unchanged. Field widths are clamped to available bits.
+
+public function bitsCheckedWord(value) {
+    stlBitsChecked = uint64 0
+    stlBitsChecked = value
+    return stlBitsChecked
+}
+
+// Mask of the lowest width bits, including widths 0 and 64.
+public function bitsMask(width) {
+    width = uint64 bitsCheckedWord(width)
+    if width >= uint64 64 { return uint64 #FFFFFFFFFFFFFFFF }
+    if width == uint64 0 { return uint64 0 }
+    return (uint64 1 << width) - uint64 1
+}
+
+public function bitsTest(word index) {
+    word = uint64 bitsCheckedWord(word)
+    index = uint64 bitsCheckedWord(index)
+    if index >= uint64 64 { return uint1 0 }
+    if ((word >> index) & uint64 1) != uint64 0 { return uint1 1 }
+    return uint1 0
+}
+
+public function bitsSet(word index) {
+    word = uint64 bitsCheckedWord(word)
+    index = uint64 bitsCheckedWord(index)
+    if index >= uint64 64 { return word }
+    return word | (uint64 1 << index)
+}
+
+public function bitsClear(word index) {
+    word = uint64 bitsCheckedWord(word)
+    index = uint64 bitsCheckedWord(index)
+    if index >= uint64 64 { return word }
+    return word & bnot(uint64 1 << index)
+}
+
+public function bitsToggle(word index) {
+    word = uint64 bitsCheckedWord(word)
+    index = uint64 bitsCheckedWord(index)
+    if index >= uint64 64 { return word }
+    return word ^ (uint64 1 << index)
+}
+
+// Extract a field into its low bits.
+public function bitsExtract(word offset width) {
+    word = uint64 bitsCheckedWord(word)
+    offset = uint64 bitsCheckedWord(offset)
+    width = uint64 bitsCheckedWord(width)
+    if offset >= uint64 64 { return uint64 0 }
+    stlBitsExtractAvailable = uint64 64 - offset
+    if width > stlBitsExtractAvailable { width = stlBitsExtractAvailable }
+    return (word >> offset) & bitsMask(width)
+}
+
+// Replace the selected field; excess high bits of value are discarded.
+// Unselected bits of word are preserved.
+public function bitsInsert(word offset width value) {
+    word = uint64 bitsCheckedWord(word)
+    offset = uint64 bitsCheckedWord(offset)
+    width = uint64 bitsCheckedWord(width)
+    value = uint64 bitsCheckedWord(value)
+    if offset >= uint64 64 { return word }
+    stlBitsInsertAvailable = uint64 64 - offset
+    if width > stlBitsInsertAvailable { width = stlBitsInsertAvailable }
+    if width == uint64 0 { return word }
+    stlBitsInsertMask = bitsMask(width)
+    stlBitsInsertShifted = stlBitsInsertMask << offset
+    return (word & bnot(stlBitsInsertShifted)) | ((value & stlBitsInsertMask) << offset)
+}
+
+// Rotations normalize the count modulo 64.
+public function bitsRotateLeft(word count) {
+    word = uint64 bitsCheckedWord(word)
+    count = uint64 bitsCheckedWord(count)
+    count = count & uint64 63
+    if count == uint64 0 { return word }
+    return (word << count) | (word >> (uint64 64 - count))
+}
+
+public function bitsRotateRight(word count) {
+    word = uint64 bitsCheckedWord(word)
+    count = uint64 bitsCheckedWord(count)
+    count = count & uint64 63
+    if count == uint64 0 { return word }
+    return (word >> count) | (word << (uint64 64 - count))
+}
+
+// Parallel bit counting (SWAR), with no overflowing integer multiplication.
+public function bitsPopCount(word) {
+    word = uint64 bitsCheckedWord(word)
+    word = word - ((word >> uint64 1) & uint64 #5555555555555555)
+    word = (word & uint64 #3333333333333333) + ((word >> uint64 2) & uint64 #3333333333333333)
+    word = (word + (word >> uint64 4)) & uint64 #0F0F0F0F0F0F0F0F
+    word = word + (word >> uint64 8)
+    word = word + (word >> uint64 16)
+    word = word + (word >> uint64 32)
+    return word & uint64 127
+}
+
+// Both zero-count functions return 64 for the zero word.
+public function bitsLeadingZeros(word) {
+    word = uint64 bitsCheckedWord(word)
+    if word == uint64 0 { return uint64 64 }
+    stlBitsLeadingResult = uint64 0
+    while (word & uint64 #8000000000000000) == uint64 0 {
+        word = word << uint64 1
+        stlBitsLeadingResult += uint64 1
+    }
+    return stlBitsLeadingResult
+}
+
+public function bitsTrailingZeros(word) {
+    word = uint64 bitsCheckedWord(word)
+    if word == uint64 0 { return uint64 64 }
+    stlBitsTrailingResult = uint64 0
+    while (word & uint64 1) == uint64 0 {
+        word = word >> uint64 1
+        stlBitsTrailingResult += uint64 1
+    }
+    return stlBitsTrailingResult
+}
+
+public function bitsParity(word) {
+    if (bitsPopCount(word) & uint64 1) != uint64 0 { return uint1 1 }
+    return uint1 0
+}
+
+public function bitsIsPowerOfTwo(word) {
+    word = uint64 bitsCheckedWord(word)
+    if word == uint64 0 { return uint1 0 }
+    if (word & (word - uint64 1)) == uint64 0 { return uint1 1 }
+    return uint1 0
+}
+
+// Reverse all eight bytes; useful for endian conversion.
+public function bitsByteSwap(word) {
+    word = uint64 bitsCheckedWord(word)
+    word = ((word & uint64 #00FF00FF00FF00FF) << uint64 8) | ((word >> uint64 8) & uint64 #00FF00FF00FF00FF)
+    word = ((word & uint64 #0000FFFF0000FFFF) << uint64 16) | ((word >> uint64 16) & uint64 #0000FFFF0000FFFF)
+    return (word << uint64 32) | (word >> uint64 32)
+}
+
+// Reverse all 64 individual bits, not just the byte order.
+public function bitsReverse(word) {
+    word = uint64 bitsCheckedWord(word)
+    word = ((word & uint64 #5555555555555555) << uint64 1) | ((word >> uint64 1) & uint64 #5555555555555555)
+    word = ((word & uint64 #3333333333333333) << uint64 2) | ((word >> uint64 2) & uint64 #3333333333333333)
+    word = ((word & uint64 #0F0F0F0F0F0F0F0F) << uint64 4) | ((word >> uint64 4) & uint64 #0F0F0F0F0F0F0F0F)
+    return bitsByteSwap(word)
+}

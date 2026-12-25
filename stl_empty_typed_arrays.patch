@@ -1,0 +1,558 @@
+diff --git a/STL/Compiler/Native/NativeCompiler.cs b/STL/Compiler/Native/NativeCompiler.cs
+index f9958b4..32a36a0 100644
+--- a/STL/Compiler/Native/NativeCompiler.cs
++++ b/STL/Compiler/Native/NativeCompiler.cs
+@@ -2331,7 +2331,8 @@ namespace STL.Compiler.Native
+                         return LiteralKind(call);
+                     case "addToArr":
+                         if (args.Count != 2) throw BuiltinArity(call.NativeName, 2);
+-                        return ValueKind.Array;
++                        if (!known) return null;
++                        return ArrayAppendKind(types[0]);
+                     case "$textView": case "encode": case "encoding": case "textBytes": case "textLength": case "textChar":
+                         return InferTextBuiltin(call.NativeName, args.Count, known && args.Count != 0 ? (ValueKind?)types[0] : null);
+                     case "dims": case "shape": return ValueKind.Array;
+@@ -4485,13 +4486,35 @@ namespace STL.Compiler.Native
+             return result;
+         }
+ 
++        private static ValueKind ArrayAppendKind(ValueKind kind)
++        {
++            if (kind == ValueKind.Array || (IsTypedArray(kind) && TypedRank(kind) == 1))
++                return kind;
++            throw new CompilerException("Native: addToArr requires an ordinary array or a rank-one numeric typed array.", 0);
++        }
++
+         // The caller assigns the returned array. Keep both arrays rooted while
+-        // copying and use the normal element tag checks for homogeneous arrays.
++        // copying. A rank-one typed array retains its packed element kind.
+         private ValueKind EmitArrayAppend(IList<Expression> args)
+         {
+-            if (EmitExpression(args[0]) != ValueKind.Array)
+-                throw new CompilerException("Native: addToArr requires an ordinary array.", 0);
++            ValueKind kind = ArrayAppendKind(EmitExpression(args[0]));
+             int source = emitter.NewSlot(); emitter.StoreSlot(source);
++            if (IsTypedArray(kind))
++            {
++                ValueKind element = ElementKind(kind);
++                int packedTag = TypedArrayTag(element);
++                if (!EmitRuntimeRead(args[1], sourceKind => ConvertTyped(sourceKind, element, false, "typed array append")))
++                    ConvertTyped(EmitExpression(args[1]), element, false, "typed array append");
++                int appended = emitter.NewSlot(); emitter.StoreSlot(appended);
++                emitter.LoadSlot(source); emitter.ArrayLength();
++                int count = emitter.NewSlot(); emitter.StoreSlot(count);
++                emitter.LoadNumber(1); emitter.Binary("+", count); emitter.NewArray(packedTag);
++                int grown = emitter.NewSlot(); emitter.StoreSlot(grown);
++                emitter.CopyArrayPrefix(source, grown, count, packedTag);
++                emitter.ArraySet(grown, count, appended, packedTag);
++                emitter.LoadSlot(grown);
++                return kind;
++            }
+             int tag = ArrayTag(EmitExpression(args[1]));
+             int item = emitter.NewSlot(); emitter.StoreSlot(item);
+             emitter.LoadSlot(source); emitter.ArrayLength();
+diff --git a/STL/Expressions/ExplicitTypeExpression.cs b/STL/Expressions/ExplicitTypeExpression.cs
+index b86a6d7..af62874 100644
+--- a/STL/Expressions/ExplicitTypeExpression.cs
++++ b/STL/Expressions/ExplicitTypeExpression.cs
+@@ -236,7 +236,9 @@ namespace STL.LIb
+             var call = expression as STL.Expressions.FunctionalExpression;
+             return expression is STL.Expressions.ExplicitTypeExpression ||
+                 (literal != null && literal.NativeValue is StringValue) ||
+-                (call != null && (call.NativeName == "$textView" || call.NativeName == "encode" || call.NativeName == "textBytes"));
++                (call != null && (call.NativeName == "$textView" || call.NativeName == "encode" || call.NativeName == "textBytes" ||
++                    (call.NativeName == STL.Expressions.FunctionalExpression.ArrayLiteral &&
++                     call.LiteralRank == 1 && call.NativeArguments.Count == 0)));
+         }
+         internal static Value Assign(string name, Value previous, Value next, bool explicitChange)
+         {
+diff --git a/STL/LIb/ArrayValue.cs b/STL/LIb/ArrayValue.cs
+index 71dc7c7..615bab8 100644
+--- a/STL/LIb/ArrayValue.cs
++++ b/STL/LIb/ArrayValue.cs
+@@ -173,10 +173,21 @@ namespace STL.LIb
+ 
+         public virtual ArrayValue Append(Value value)
+         {
+-            if (nestedRank != 0) throw SizedTypes.Error("A dimensioned typed array has fixed lengths.");
++            if (TypedRank > 1) throw SizedTypes.Error("A multidimensional typed array cannot be appended.");
++            if (elementKind != null && elements.Length >= 10000000)
++                throw SizedTypes.Error("Array size out of range (0..10000000).");
++            // Validate before allocating. Typed append returns a replacement
++            // array, matching Native's packed allocation and alias semantics.
++            Value item = CheckElement(value);
+             Value[] next = new Value[elements.Length + 1];
+             elements.CopyTo(next, 0);
+-            next[next.Length - 1] = CheckElement(value);
++            next[next.Length - 1] = item;
++            if (elementKind != null)
++            {
++                var grown = new ArrayValue(0, elementKind, 0);
++                grown.elements = next;
++                return grown;
++            }
+             elements = next;
+             return this;
+         }
+diff --git a/STL/Parser/Parser.cs b/STL/Parser/Parser.cs
+index 6c18b5f..8061490 100644
+--- a/STL/Parser/Parser.cs
++++ b/STL/Parser/Parser.cs
+@@ -840,6 +840,17 @@ namespace STL.Parser
+             if (LookMatch(0, TokenType.Word) && SizedTypes.IsTypeName(Get(0).GetText()))
+             {
+                 string type = Consume(TokenType.Word).GetText();
++                // A numeric type followed by empty brackets is a fresh,
++                // zero-length rank-one array of that exact element type.
++                if (Match(TokenType.LBracket))
++                {
++                    Consume(TokenType.RBracket);
++                    return new FunctionalExpression(Expressions.FunctionalExpression.ArrayLiteral)
++                    {
++                        LiteralElementType = type,
++                        LiteralRank = 1
++                    };
++                }
+                 // Parse a typed literal directly, before conversion to double.
+                 // This preserves all digits of int64/uint64, including MinValue.
+                 bool negative = LookMatch(0, TokenType.Minus) &&
+diff --git a/docs/empty-typed-arrays.md b/docs/empty-typed-arrays.md
+new file mode 100644
+index 0000000..1f32528
+--- /dev/null
++++ b/docs/empty-typed-arrays.md
+@@ -0,0 +1,41 @@
++# Empty typed arrays
++
++An explicit numeric type followed by empty brackets creates an independent
++rank-one array of that element type, with zero elements.
++
++```stl
++a = int32[]
++writeln len(a)    // 0
++writeln sizeof(a) // 0
++a = addToArr(a 100)
++a = addToArr(a 200)
++writeln a[0]      // 100
++writeln len(a)    // 2
++writeln sizeof(a) // 8
++```
++
++All 17 numeric types (including bit-packed uint1 and small floating-point
++types) can be used. The brackets must be empty; sized declarations such as
++`int32[10]` are not introduced by this syntax. Array indexing is zero-based.
++Writing an index that does not exist is an error.
++
++`addToArr(array value)` supports rank-one numeric typed arrays and checks
++each appended value against the established element type, just like indexed
++writes. Append returns a new array with the same element kind. Assign the
++result back to the variable to grow it; aliases of the old array keep their
++original length and values. Text and multidimensional arrays themselves
++cannot be appended. The existing ordinary-array behavior is unchanged.
++For repeated large appends, prefer a typed array comprehension where possible
++(the append operation copies the existing payload).
++
++The empty typed literal is an explicit type change; a new instance is
++created whenever it is evaluated. A uint8[] is untagged numerical bytes,
++not text, unless an encoding prefix is applied.
++
++Native storage retains the existing packed type tag and layout; sizeof
++counts payload only. The native capacity limit is 10,000,000 elements.
++
++Apply after the sizeof and text byte array patches. Run
++tests/EmptyTypedArraysSmoke.ps1 -AssemblyPath <path-to-STL.exe> in 64-bit
++Windows PowerShell 5.1 after building STL. The test suite is also registered
++in RunNativeValidation.ps1.
+diff --git a/tests/EmptyTypedArrays.expected.txt b/tests/EmptyTypedArrays.expected.txt
+new file mode 100644
+index 0000000..cacddd9
+--- /dev/null
++++ b/tests/EmptyTypedArrays.expected.txt
+@@ -0,0 +1,105 @@
++0
++0
++1
++1
++1
++0
++0
++1
++1
++1
++0
++0
++1
++1
++1
++0
++0
++1
++2
++1
++0
++0
++1
++2
++1
++0
++0
++1
++4
++1
++0
++0
++1
++4
++1
++0
++0
++1
++8
++1
++0
++0
++1
++8
++1
++0
++0
++1
++1
++1.5
++0
++0
++1
++1
++1.5
++0
++0
++1
++2
++1.5
++0
++0
++1
++2
++1.5
++0
++0
++1
++4
++1.5
++0
++0
++1
++4
++1.5
++0
++0
++1
++8
++1.5
++0
++0
++1
++8
++1.5
++0
++-1
++2
++8
++20
++42
++0
++0
++65535
++2
++9
++2
++1
++1
++18446744073709551615
++9007199254740993
++16
++0
++2
++0
+diff --git a/tests/EmptyTypedArrays.stl b/tests/EmptyTypedArrays.stl
+new file mode 100644
+index 0000000..77bd345
+--- /dev/null
++++ b/tests/EmptyTypedArrays.stl
+@@ -0,0 +1,172 @@
++// Every numeric kind uses a zero-length typed array with an exact element kind.
++empty0 = uint1[]
++writeln len(empty0)
++writeln sizeof(empty0)
++empty0 = addToArr(empty0 1)
++writeln len(empty0)
++writeln sizeof(empty0)
++writeln empty0[0]
++empty1 = int8[]
++writeln len(empty1)
++writeln sizeof(empty1)
++empty1 = addToArr(empty1 1)
++writeln len(empty1)
++writeln sizeof(empty1)
++writeln empty1[0]
++empty2 = uint8[]
++writeln len(empty2)
++writeln sizeof(empty2)
++empty2 = addToArr(empty2 1)
++writeln len(empty2)
++writeln sizeof(empty2)
++writeln empty2[0]
++empty3 = int16[]
++writeln len(empty3)
++writeln sizeof(empty3)
++empty3 = addToArr(empty3 1)
++writeln len(empty3)
++writeln sizeof(empty3)
++writeln empty3[0]
++empty4 = uint16[]
++writeln len(empty4)
++writeln sizeof(empty4)
++empty4 = addToArr(empty4 1)
++writeln len(empty4)
++writeln sizeof(empty4)
++writeln empty4[0]
++empty5 = int32[]
++writeln len(empty5)
++writeln sizeof(empty5)
++empty5 = addToArr(empty5 1)
++writeln len(empty5)
++writeln sizeof(empty5)
++writeln empty5[0]
++empty6 = uint32[]
++writeln len(empty6)
++writeln sizeof(empty6)
++empty6 = addToArr(empty6 1)
++writeln len(empty6)
++writeln sizeof(empty6)
++writeln empty6[0]
++empty7 = int64[]
++writeln len(empty7)
++writeln sizeof(empty7)
++empty7 = addToArr(empty7 1)
++writeln len(empty7)
++writeln sizeof(empty7)
++writeln empty7[0]
++empty8 = uint64[]
++writeln len(empty8)
++writeln sizeof(empty8)
++empty8 = addToArr(empty8 1)
++writeln len(empty8)
++writeln sizeof(empty8)
++writeln empty8[0]
++empty9 = float8[]
++writeln len(empty9)
++writeln sizeof(empty9)
++empty9 = addToArr(empty9 1.5)
++writeln len(empty9)
++writeln sizeof(empty9)
++writeln empty9[0]
++empty10 = ufloat8[]
++writeln len(empty10)
++writeln sizeof(empty10)
++empty10 = addToArr(empty10 1.5)
++writeln len(empty10)
++writeln sizeof(empty10)
++writeln empty10[0]
++empty11 = float16[]
++writeln len(empty11)
++writeln sizeof(empty11)
++empty11 = addToArr(empty11 1.5)
++writeln len(empty11)
++writeln sizeof(empty11)
++writeln empty11[0]
++empty12 = ufloat16[]
++writeln len(empty12)
++writeln sizeof(empty12)
++empty12 = addToArr(empty12 1.5)
++writeln len(empty12)
++writeln sizeof(empty12)
++writeln empty12[0]
++empty13 = float32[]
++writeln len(empty13)
++writeln sizeof(empty13)
++empty13 = addToArr(empty13 1.5)
++writeln len(empty13)
++writeln sizeof(empty13)
++writeln empty13[0]
++empty14 = ufloat32[]
++writeln len(empty14)
++writeln sizeof(empty14)
++empty14 = addToArr(empty14 1.5)
++writeln len(empty14)
++writeln sizeof(empty14)
++writeln empty14[0]
++empty15 = float64[]
++writeln len(empty15)
++writeln sizeof(empty15)
++empty15 = addToArr(empty15 1.5)
++writeln len(empty15)
++writeln sizeof(empty15)
++writeln empty15[0]
++empty16 = ufloat64[]
++writeln len(empty16)
++writeln sizeof(empty16)
++empty16 = addToArr(empty16 1.5)
++writeln len(empty16)
++writeln sizeof(empty16)
++writeln empty16[0]
++
++// Typed append is copy-and-rebind; an alias still refers to the old array.
++a = int32[]
++alias = a
++negative = int32 -1
++a = addToArr(a negative)
++writeln len(alias)
++writeln a[0]
++a = addToArr(a int16 20)
++writeln len(a)
++writeln sizeof(a)
++writeln a[1]
++a[0] = 42
++writeln a[0]
++
++// A typed empty array is an explicit assignment and fresh on every evaluation.
++a = int32 5
++a = int32[]
++writeln len(a)
++function emptyArray() { return uint16[] }
++function push(array value) { return addToArr(array value) }
++first = emptyArray()
++second = emptyArray()
++first = push(first uint16 65535)
++writeln len(second)
++writeln first[0]
++writeln sizeof(first)
++
++// Packed uint1 must copy the partial last byte when crossing a byte boundary.
++bits = uint1[]
++for i = 0 i < 9 i++ {
++    bits = addToArr(bits uint1 1)
++}
++writeln len(bits)
++writeln sizeof(bits)
++writeln bits[0]
++writeln bits[8]
++
++// Preserve uint64 exactly through append and GC.
++wide = uint64[]
++wide = addToArr(wide uint64 18446744073709551615)
++wide = addToArr(wide uint64 9007199254740993)
++writeln wide[0]
++writeln wide[1]
++writeln sizeof(wide)
++
++// The text patch treats an empty uint8 array as numeric, encoding ID 0.
++bytes = uint8[]
++writeln encoding(bytes)
++text = utf8 bytes
++writeln encoding(text)
++writeln len(text)
+diff --git a/tests/EmptyTypedArraysSmoke.ps1 b/tests/EmptyTypedArraysSmoke.ps1
+new file mode 100644
+index 0000000..11d6194
+--- /dev/null
++++ b/tests/EmptyTypedArraysSmoke.ps1
+@@ -0,0 +1,86 @@
++param([Parameter(Mandatory=$true)][string]$AssemblyPath)
++$ErrorActionPreference = 'Stop'
++. (Join-Path $PSScriptRoot 'ReflectionTestHelpers.ps1')
++if ($PSVersionTable.PSEdition -ne 'Desktop' -or ![Environment]::Is64BitProcess) {
++    throw 'Use 64-bit Windows PowerShell 5.1.'
++}
++[Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
++$assembly = [Reflection.Assembly]::LoadFrom((Resolve-Path -LiteralPath $AssemblyPath).Path)
++$compile = $assembly.GetType('STL.Compiler.Native.NativeCompiler', $true).GetMethod('CompileToFileInProject')
++$service = [Activator]::CreateInstance($assembly.GetType('STL.Editor.StlExecutionService', $true), $true)
++$root = Join-Path ([IO.Path]::GetTempPath()) ('stl-empty-typed-arrays-' + [Guid]::NewGuid().ToString('N'))
++[void][IO.Directory]::CreateDirectory($root)
++
++function Normalize([string]$text) { return (($text -replace "`r`n","`n").Trim()) }
++
++function Test-Interpreter([string]$source, [string]$expected, [bool]$fail=$false) {
++    $result = Invoke-StlExecute -Service $service -Source $source -BaseDirectory $root -CurrentFile '<main>'
++    if ($fail) {
++        if ($null -eq $result.Error) { throw "Interpreter unexpectedly accepted: $source" }
++    } elseif ($null -ne $result.Error -or (Normalize $result.Output) -cne $expected) {
++        throw "Interpreter mismatch for $source : $($result.Output) $($result.Error)"
++    }
++}
++
++function Test-Native([string]$source, [string]$expected, [string]$mode='ok') {
++    $exe = Join-Path $root ([Guid]::NewGuid().ToString('N') + '.exe')
++    try {
++        Invoke-StlCompile -Method $compile -Source $source -OutputPath $exe -BaseDirectory $root
++    } catch {
++        $e = $_.Exception
++        while ($e.InnerException) { $e = $e.InnerException }
++        if ($mode -ne 'compileError' -or $e.GetType().FullName -ne 'STL.Compiler.CompilerException') { throw }
++        if (Test-Path -LiteralPath $exe) { throw 'Compilation failure left an executable.' }
++        return
++    }
++    if ($mode -eq 'compileError') { throw "Native unexpectedly compiled: $source" }
++    $info = New-Object Diagnostics.ProcessStartInfo
++    $info.FileName = $exe
++    $info.WorkingDirectory = $root
++    $info.UseShellExecute = $false
++    $info.CreateNoWindow = $true
++    $info.RedirectStandardOutput = $true
++    $info.RedirectStandardError = $true
++    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
++    $p = [Diagnostics.Process]::Start($info)
++    try {
++        $out = $p.StandardOutput.ReadToEndAsync()
++        $err = $p.StandardError.ReadToEndAsync()
++        if (!$p.WaitForExit(30000)) { throw 'Native test timeout.' }
++        if (!$out.Wait(5000) -or !$err.Wait(5000)) { throw 'Pipe drain timeout.' }
++        $actual = Normalize $out.Result
++        if ($mode -eq 'runtimeError') {
++            if ($p.ExitCode -ne 2 -or !$actual.Contains($expected)) {
++                throw "Expected Native runtime error: $expected; got exit=$($p.ExitCode), output=$actual"
++            }
++        } elseif ($p.ExitCode -ne 0 -or $actual -cne $expected) {
++            throw "Native mismatch: exit=$($p.ExitCode), output=$actual, stderr=$($err.Result)"
++        }
++    } finally {
++        if (!$p.HasExited) { $p.Kill(); [void]$p.WaitForExit(5000) }
++        $p.Dispose()
++    }
++}
++
++try {
++    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'EmptyTypedArrays.stl')
++    $expected = Normalize (Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'EmptyTypedArrays.expected.txt'))
++    Test-Interpreter $source $expected
++    Test-Native $source $expected
++    Write-Host 'PASS empty typed arrays, append, exact storage, aliasing, functions and text'
++
++    $bad = 'a = uint8[] a = addToArr(a 256)'
++    Test-Interpreter $bad '' $true
++    Test-Native $bad 'typed array append' 'runtimeError'
++
++    $bad = 'a = int32[] writeln a[0]'
++    Test-Interpreter $bad '' $true
++    Test-Native $bad 'array index out of range' 'runtimeError'
++
++    $bad = 'a = uint16[] a[0] = 1'
++    Test-Interpreter $bad '' $true
++    Test-Native $bad 'array index out of range' 'runtimeError'
++
++    Test-Interpreter 'a = int32[5]' '' $true
++    Write-Host 'PASS checked range, bounds and empty-bracket syntax'
++} finally { Remove-Item -LiteralPath $root -Recurse -Force }
+diff --git a/tests/RunNativeValidation.ps1 b/tests/RunNativeValidation.ps1
+index 6fce820..d7c12be 100644
+--- a/tests/RunNativeValidation.ps1
++++ b/tests/RunNativeValidation.ps1
+@@ -63,6 +63,7 @@ try {
+     $results += Invoke-Suite 'typed-bitwise' (Join-Path $PSScriptRoot 'TypedBitwiseSmoke.ps1') ''
+     $results += Invoke-Suite 'sizeof' (Join-Path $PSScriptRoot 'SizeOfSmoke.ps1') ''
+     $results += Invoke-Suite 'text-arrays' (Join-Path $PSScriptRoot 'TextArraysSmoke.ps1') ''
++    $results += Invoke-Suite 'empty-typed-arrays' (Join-Path $PSScriptRoot 'EmptyTypedArraysSmoke.ps1') ''
+     $results += Invoke-Suite 'ternary' (Join-Path $PSScriptRoot 'TernarySmoke.ps1') ''
+     $results += Invoke-Suite 'array-memory' (Join-Path $PSScriptRoot 'NativeArrayMemorySmoke.ps1') ''
+     $results += Invoke-Suite 'array-comprehension' (Join-Path $PSScriptRoot 'ArrayComprehensionSmoke.ps1') ''

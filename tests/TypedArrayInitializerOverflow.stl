@@ -1,1 +1,1 @@
-a = newArray(int8 10 128)
+a = { int8 10 128 }

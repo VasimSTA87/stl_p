@@ -1,0 +1,57 @@
+// Shared BFS tree for graphs and grids. Vertex IDs start at zero.
+// Layout: count, n parents plus one, n distances plus one. Zero means unseen.
+// The source is its own parent. Pass only trees produced by this module.
+import stl stldeque
+
+public function routeTree(size) {
+    stlRtN = int64 size
+    if stlRtN < int64 0 { stlRtN = int64 0 }
+    stlRtTree = stlFillIndex = uint64 0 stlFillIndex < uint64 (int64 1 + stlRtN * int64 2) stlFillIndex += uint64 1 int64 0
+    stlRtTree[0] = stlRtN
+    return stlRtTree
+}
+
+// Internal BFS step. Queue capacity must equal the number of vertices.
+// The first discovery uses parent == vertex. Subsequent parents must be seen.
+public function routeVisit(tree queue vertex parent) {
+    stlVisitV = int64 vertex
+    stlVisitP = int64 parent
+    if stlVisitV < int64 0 || stlVisitV >= tree[0] { return uint1 0 }
+    if stlVisitP < int64 0 || stlVisitP >= tree[0] { return uint1 0 }
+    if tree[stlVisitV + int64 1] != int64 0 { return uint1 0 }
+    stlVisitBase = tree[0] + int64 1
+    stlVisitDepth = tree[stlVisitBase + stlVisitP]
+    if stlVisitDepth == int64 0 && stlVisitV != stlVisitP { return uint1 0 }
+    if !dequePushBack(queue stlVisitV) { return uint1 0 }
+    tree[stlVisitV + int64 1] = stlVisitP + int64 1
+    tree[stlVisitBase + stlVisitV] = stlVisitDepth + int64 1
+    return uint1 1
+}
+
+// Invalid and unreachable vertices return -1 for both queries.
+public function routeDistance(tree vertex) {
+    stlDistV = int64 vertex
+    if stlDistV < int64 0 || stlDistV >= tree[0] { return int64 -1 }
+    return tree[tree[0] + int64 1 + stlDistV] - int64 1
+}
+
+public function routeParent(tree vertex) {
+    stlParentV = int64 vertex
+    if stlParentV < int64 0 || stlParentV >= tree[0] { return int64 -1 }
+    return tree[stlParentV + int64 1] - int64 1
+}
+
+// Result[0] is the vertex count. Result[1..count] runs source to target.
+// A missing path returns a one-slot array containing zero.
+public function routePath(tree target) {
+    stlPathV = int64 target
+    stlPathCount = routeDistance(tree stlPathV) + int64 1
+    stlPathResult = stlFillIndex = uint64 0 stlFillIndex < uint64 (stlPathCount + int64 1) stlFillIndex += uint64 1 int64 0
+    stlPathResult[0] = stlPathCount
+    while stlPathCount > int64 0 {
+        stlPathResult[stlPathCount] = stlPathV
+        stlPathV = routeParent(tree stlPathV)
+        stlPathCount -= int64 1
+    }
+    return stlPathResult
+}

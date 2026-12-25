@@ -57,7 +57,7 @@ structWrite(q "R" "code" uint32 99)
 writeln structRead(q "R" "code")
 writeln memLiveCount()
 memFree(p)
-u = newArray(uint16 1 uint16 2 uint16 3)
+u = { uint16 1 uint16 2 uint16 3 }
 p = arrayToMem(u)
 writeln memSize(p)
 writeln memLiveBytes()

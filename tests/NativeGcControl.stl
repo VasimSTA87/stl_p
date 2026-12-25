@@ -1,0 +1,41 @@
+// threadWait observes termination without consuming the token or servicing GC.
+function requestBatch(n) {
+    i = uint64 0
+    while i < n {
+        gcRequest()
+        i = i + uint64 1
+    }
+    return uint64 18446744073709551615
+}
+
+a = { ("keep" + " me") "other" }
+b = { uint16 21 42 }
+baseline = gcCollections()
+first = threadStart("requestBatch" 1000)
+second = threadStart("requestBatch" 1000)
+writeln threadWait(first 10000)
+writeln threadWait(second 10000)
+writeln gcRequested()
+writeln gcCompleted()
+writeln gcPending()
+writeln gcPoll()
+writeln gcPending()
+writeln gcPoll()
+writeln gcCompleted()
+writeln gcCollections() - baseline
+writeln threadJoin(first)
+writeln threadJoin(second)
+writeln arrGetString(a 0)
+writeln b[1]
+writeln gcLiveObjects() > uint64 0
+writeln gcPeakBytes() > uint64 0
+
+third = threadStart("requestBatch" 1)
+writeln threadJoin(third)
+writeln gcCompleted()
+writeln gcPending()
+
+threadStart("requestBatch" 2)
+writeln threadJoinAll()
+writeln gcCompleted()
+writeln gcPending()

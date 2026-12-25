@@ -52,6 +52,7 @@ function Test-Rejected([string]$bad) {
 }
 
 try {
+    Test-Run 'function closeLocal() { tcpOpen() return tcpCloseAll() } a=tcpOpen() writeln threadJoin(threadStart("closeLocal")) writeln tcpCount() tcpClose(a)' "1`n1"
     $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeTcpLoopback.stl')
     $expected = (Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'NativeTcpLoopback.expected.txt')).Trim() -replace "`r`n","`n"
     Test-Run $source $expected
@@ -84,8 +85,6 @@ try {
         'tcpListen(1)', 'tcpAccept()', 'tcpSend(1 2)', 'tcpReceive(1 2 3 4)',
         'tcpShutdown(1)', 'tcpLocalAddress()', 'tcpSetReceiveTimeout(1)', 'tcpSetSendTimeout(1 "x")',
         'tcpConnect(1 "localhost" 80)', 'tcpCloseAll(1)',
-        'function bad() { tcpOpen() return uint64 1 } threadStart("bad")',
-        'function bad(x) { tcpClose(x) return x } threadStart("bad" 1)',
         'function tcpOpen() { return uint64 1 }',
         'extern("tcpSend" "kernel32.dll" "GetTickCount64" "uint64")'
     )) { Test-Rejected $bad }
